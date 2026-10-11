@@ -17,8 +17,12 @@ GPU: RTX 3090 (24 GB), more than enough for everything here.
 2. *(next)* The zero-prior mind: the same model trained only on operation tables from an alien world (`a ⊛ b = c`).
    Hold some cells back and see whether it learns the *rule* or just memorises. This is the "grokking" setup
    (Power et al. 2022).
-3. *(later)* Opening it up: what did it learn inside? (mechanistic interpretability, e.g. Nanda et al. 2023 on
-   modular addition)
+3. **`interpret.py`**: opening the model up. The grokked model (lawful world (2a+3b) mod 97, grokked at step
+   37,500) puts **87% of its number-embedding energy into 5 of 48 Fourier frequencies**: it represents numbers as
+   points on circles ("clock arithmetic"), invented from scratch. The control model, trained on a random table,
+   spreads energy evenly (13%, against 10% for an even spread). This matches Nanda et al. 2023.
+   - **Heat:** the GPU guard paused training 28–29 times at 75 °C (it cooled to about 47 °C and resumed each time).
+     Runs took about 16 min instead of 7, and the GPU never went past 75 °C.
 
 ## Words you'll see
 - **parameter**: one adjustable number inside the model. Training = adjusting them all.

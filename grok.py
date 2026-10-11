@@ -17,6 +17,7 @@ Run:   .venv/Scripts/python grok.py                   (about 2 minutes on a 3090
 """
 import argparse, sys, time
 import torch, torch.nn as nn, torch.nn.functional as F
+from gpu_guard import Guard
 
 sys.stdout.reconfigure(encoding="utf-8")
 p = argparse.ArgumentParser()
@@ -24,6 +25,7 @@ p.add_argument("--P", type=int, default=97)
 p.add_argument("--frac", type=float, default=0.4, help="fraction of the table shown in training")
 p.add_argument("--steps", type=int, default=12000)
 p.add_argument("--worlds", default="lawful,random")
+p.add_argument("--save", default="")
 p.add_argument("--wd", type=float, default=1.0, help="weight decay: a pressure toward simple solutions")
 args = p.parse_args()
 dev = "cuda" if torch.cuda.is_available() else "cpu"
@@ -37,7 +39,7 @@ def world(kind, seed=0):
     X = torch.stack([perm[a.flatten()], perm[b.flatten()]], 1)
     Y = perm[c.flatten()]
     idx = torch.randperm(P * P, generator=g); k = int(args.frac * P * P)
-    return (X[idx[:k]].to(dev), Y[idx[:k]].to(dev)), (X[idx[k:]].to(dev), Y[idx[k:]].to(dev))
+    return (X[idx[:k]].to(dev), Y[idx[:k]].to(dev)), (X[idx[k:]].to(dev), Y[idx[k:]].to(dev)), perm
 
 class Tiny(nn.Module):
     """Two-token transformer: embed a and b, one attention layer + MLP, predict c from the last position."""
@@ -55,13 +57,15 @@ class Tiny(nn.Module):
 
 def train(kind):
     torch.manual_seed(0)
-    (Xtr, Ytr), (Xte, Yte) = world(kind)
+    (Xtr, Ytr), (Xte, Yte), perm = world(kind)
+    guard = Guard(log=lambda m: print(m, flush=True))
     m = Tiny().to(dev)
     opt = torch.optim.AdamW(m.parameters(), lr=1e-3, weight_decay=args.wd, betas=(0.9, 0.98))
     acc = lambda X, Y: (m(X).argmax(-1) == Y).float().mean().item()
     t0, memorised_at, grokked_at = time.time(), None, None
     print(f"\n=== {kind} world: {len(Ytr)} facts shown, {len(Yte)} hidden, chance = {1 / P:.1%} ===")
     for step in range(args.steps + 1):
+        if step % 200 == 0: guard.check()             # GPU heat guard: pause >= 75C, abort >= 83C
         loss = F.cross_entropy(m(Xtr), Ytr)          # the whole training set every step (it's small)
         opt.zero_grad(); loss.backward(); opt.step()
         if step % (500 if args.steps <= 20000 else 2500) == 0:
@@ -71,7 +75,8 @@ def train(kind):
             bar = "#" * int(te * 40)
             print(f"step {step:6d}  shown-facts acc {tr:6.1%}  HIDDEN-facts acc {te:6.1%}  {bar}")
     print(f"memorised the shown facts at step {memorised_at}; generalised to hidden facts at step {grokked_at} "
-          f"({time.time() - t0:.0f}s)")
+          f"({time.time() - t0:.0f}s); hottest GPU {guard.max_seen}C, heat pauses {guard.pauses}")
+    if args.save: torch.save({"model": m.state_dict(), "perm": perm, "P": P, "kind": kind}, args.save)
 
 for kind in args.worlds.split(","):
     train(kind)
