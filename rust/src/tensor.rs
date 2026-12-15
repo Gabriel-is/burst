@@ -13,7 +13,7 @@
 //! "not contiguous" errors, views that write into the original, and broadcast views you
 //! can't write to.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
@@ -21,6 +21,9 @@ use std::rc::Rc;
 pub struct Tensor {
     /// Shared by every view of the same data. Rc = shared ownership, RefCell = writable.
     storage: Rc<RefCell<Vec<f32>>>,
+    /// Bumped on every write. Shared by all views, like the buffer. Autograd checks it to catch
+    /// "you changed a number I saved for the backward pass" (lesson 4).
+    version: Rc<Cell<u64>>,
     shape: Vec<usize>,
     strides: Vec<usize>,
     offset: usize,
@@ -62,6 +65,7 @@ impl Tensor {
         assert_eq!(data.len(), n, "{} numbers can't fill shape {shape:?} ({n} slots)", data.len());
         Tensor {
             storage: Rc::new(RefCell::new(data)),
+            version: Rc::new(Cell::new(0)),
             shape: shape.to_vec(),
             strides: contiguous_strides(shape),
             offset: 0,
@@ -85,6 +89,12 @@ impl Tensor {
         Tensor::from_vec((0..n).map(|i| i as f32).collect(), &[n])
     }
 
+    /// Uniform random numbers in [lo, hi), from a seeded generator.
+    pub fn rand(shape: &[usize], lo: f32, hi: f32, rng: &mut crate::rng::Rng) -> Tensor {
+        let n = shape.iter().product();
+        Tensor::from_vec((0..n).map(|_| rng.range(lo as f64, hi as f64) as f32).collect(), shape)
+    }
+
     /// A 0-dimensional tensor holding one number. Its shape is [] (and [].product() = 1).
     pub fn scalar(value: f32) -> Tensor {
         Tensor::from_vec(vec![value], &[])
@@ -102,6 +112,11 @@ impl Tensor {
 
     pub fn offset(&self) -> usize {
         self.offset
+    }
+
+    /// How many times this buffer has been written to since it was made.
+    pub fn version(&self) -> u64 {
+        self.version.get()
     }
 
     pub fn ndim(&self) -> usize {
@@ -164,6 +179,7 @@ impl Tensor {
         );
         let i = self.storage_index(index);
         self.storage.borrow_mut()[i] = value;
+        self.version.set(self.version.get() + 1);
     }
 
     /// The single number in a one-element tensor.
@@ -207,7 +223,7 @@ impl Tensor {
     // ---------- views: new shape/strides/offset, same buffer ----------
 
     fn view_of(&self, shape: Vec<usize>, strides: Vec<usize>, offset: usize) -> Tensor {
-        Tensor { storage: Rc::clone(&self.storage), shape, strides, offset }
+        Tensor { storage: Rc::clone(&self.storage), version: Rc::clone(&self.version), shape, strides, offset }
     }
 
     /// Swap two dimensions. Swaps their sizes and strides; no data moves.
@@ -342,6 +358,46 @@ impl Tensor {
     /// Sum of every element.
     pub fn sum(&self) -> f32 {
         self.to_vec().iter().sum()
+    }
+
+    /// Add up along one dimension, keeping it as size 1 (PyTorch's sum(dim, keepdim=True)).
+    /// [2, 3].sum_dim(1) gives [2, 1]: each row's total.
+    pub fn sum_dim(&self, dim: usize) -> Tensor {
+        assert!(dim < self.ndim(), "sum_dim: no dimension {dim}");
+        let mut out_shape = self.shape.clone();
+        out_shape[dim] = 1;
+        let (in_strides, out_strides) = (contiguous_strides(&self.shape), contiguous_strides(&out_shape));
+        let mut out = vec![0.0f32; out_shape.iter().product()];
+        for (flat, v) in self.to_vec().into_iter().enumerate() {
+            // Turn the flat position back into an index, then drop the summed dimension.
+            let (mut rest, mut o) = (flat, 0);
+            for d in 0..self.ndim() {
+                let i = rest / in_strides[d];
+                rest %= in_strides[d];
+                if d != dim {
+                    o += i * out_strides[d];
+                }
+            }
+            out[o] += v;
+        }
+        Tensor::from_vec(out, &out_shape)
+    }
+
+    /// Undo broadcasting for gradients: add up every dimension that was stretched to reach this
+    /// shape, so the result has `shape`. If a [3] bias was added to every row of a [2, 3] grid,
+    /// its gradient is the column totals of the [2, 3] gradient.
+    pub fn sum_to(&self, shape: &[usize]) -> Tensor {
+        assert!(shape.len() <= self.ndim(), "sum_to: can't grow {:?} into {shape:?}", self.shape);
+        let extra = self.ndim() - shape.len();
+        let mut t = self.clone();
+        for d in 0..self.ndim() {
+            let target = if d < extra { 1 } else { shape[d - extra] };
+            if t.shape[d] != target {
+                assert_eq!(target, 1, "sum_to: {:?} doesn't broadcast to {shape:?}", self.shape);
+                t = t.sum_dim(d);
+            }
+        }
+        t.reshape(shape)
     }
 
     /// Matrix multiply, [m, k] x [k, n] = [m, n]. The plain triple loop: lesson 7 makes it fast.
@@ -516,6 +572,26 @@ mod tests {
         let a = grid(); // [2, 3]
         let aat = a.matmul(&a.t()); // [2, 2], reads the transpose without copying
         assert_eq!(aat.to_vec(), vec![5.0, 14.0, 14.0, 50.0]);
+    }
+
+    #[test]
+    fn sum_dim_and_sum_to() {
+        let a = grid(); // [[0,1,2],[3,4,5]]
+        assert_eq!(a.sum_dim(1).to_vec(), vec![3.0, 12.0]);
+        assert_eq!(a.sum_dim(0).to_vec(), vec![3.0, 5.0, 7.0]);
+        assert_eq!(a.t().sum_dim(0).to_vec(), vec![3.0, 12.0]); // works on views
+        assert_eq!(a.sum_to(&[3]).to_vec(), vec![3.0, 5.0, 7.0]);
+        assert_eq!(a.sum_to(&[2, 1]).to_vec(), vec![3.0, 12.0]);
+        assert_eq!(a.sum_to(&[]).item(), 15.0);
+    }
+
+    #[test]
+    fn writes_bump_the_shared_version() {
+        let a = grid();
+        let v = a.t();
+        assert_eq!(a.version(), 0);
+        v.set(&[0, 0], 1.0);
+        assert_eq!(a.version(), 1); // a write through a view counts for the original
     }
 
     #[test]

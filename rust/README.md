@@ -8,7 +8,8 @@ No outside libraries: the point is to write every piece yourself.
 
 ```
 cargo test                    # all the checks
-cargo run --example xor       # train a tiny network and watch the loss fall
+cargo run --example xor       # lesson 3: a tiny network learns XOR
+cargo run --release --example spiral   # lesson 4: a real training loop on tensors
 ```
 
 ## Lessons
@@ -18,8 +19,8 @@ cargo run --example xor       # train a tiny network and watch the loss fall
 | 1 | The tensor: storage, shape, strides, views | `src/tensor.rs` | done |
 | 2 | Broadcasting and element-wise math | `src/tensor.rs` | done |
 | 3 | Autograd on single numbers, plus a tiny net that learns XOR | `src/scalar.rs` | done |
-| 4 | Autograd on tensors, layers, optimizers (SGD, AdamW) | | next |
-| 5 | Gradient checks against real PyTorch | | |
+| 4 | Autograd on tensors, layers, optimizers (SGD, AdamW) | `src/autograd.rs`, `src/nn.rs`, `src/optim.rs` | done |
+| 5 | Gradient checks against real PyTorch | | next |
 | 6 | A small transformer, then the `../grok.py` experiment: does it find clock arithmetic too? | | |
 | 7 | Speed: a fast matmul, then a Metal GPU kernel | | |
 
@@ -54,6 +55,39 @@ Where a value was used twice, it adds up both contributions.
   and they keep growing.
 - A 17-parameter network learns XOR in about 200 steps (`cargo run --example xor`).
 
+### Lesson 4: autograd on tensors, layers and optimizers
+The same chain rule as lesson 3, but each step now handles a whole tensor. Every operation
+stores a small backward function (PyTorch calls it `grad_fn`). Matrix multiply's backward is
+just two more matrix multiplies. Four edges show up, each with a test in `src/autograd.rs`:
+- **Broadcasting has to be undone.** A bias of 3 numbers is added to every row of a batch, so
+  its gradient arrives as a whole batch and must be added back down to 3 numbers. Forget that
+  and the shapes are wrong; get the sum wrong and the bias trains at the wrong speed.
+- **Saved numbers can change behind autograd's back.** Multiply keeps its inputs for the
+  backward pass. Write into one before calling `backward()` and the gradient would be silently
+  wrong. burst catches it the way PyTorch does: every buffer counts its writes (a "version"),
+  and backward checks the count hasn't moved. It even gives PyTorch's error message.
+- **Cross-entropy is one fused op, not exp + sum + log.** e^x overflows past about 89 in f32,
+  so a written-out softmax returns NaN for big logits. The fused version subtracts each row's
+  largest value first (the "log-sum-exp trick"), and its gradient is simply
+  (predicted probabilities − the one-hot answer) / batch size.
+- **Gradient checks in f32 only go so far.** Nudging an input and watching the output agrees
+  with backward to about 1e-5, not 1e-12. PyTorch's `gradcheck` demands float64 for this reason.
+  A planted 1% error in matmul's backward is caught, so the check has teeth.
+
+Layers (`src/nn.rs`) are just parameters plus a forward function. `Linear` uses PyTorch's
+layout ([out, in] weights) and PyTorch's default starting values.
+Optimizers (`src/optim.rs`) turn gradients into changes:
+- **SGD with momentum** keeps a running average of past gradients, so steps stop zig-zagging.
+- **AdamW** gives each number its own step size from running averages of its gradient and
+  squared gradient, so its very first step is exactly the learning rate whatever the
+  gradient's size. The "W" is weight decay done separately: every weight shrinks a little each
+  step, gradient or not.
+
+The spiral example (`cargo run --release --example spiral`) shows it end to end. A 1,251-parameter
+network separates three interleaved spirals, from 39% to 99.3% accuracy, in 501 steps and about
+0.3 seconds. The starting loss is 1.098, which is ln 3: pure guessing among 3 classes, as it should be.
+Training is bit-for-bit repeatable: same seed, same final loss to the last bit (tested).
+
 ## What it should be good at that PyTorch isn't (later lessons)
 - **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit
   repeatable runs, and every step of the computation visible, not just the hooks PyTorch offers.
@@ -70,5 +104,9 @@ Where a value was used twice, it adds up both contributions.
 - **contiguous**: the elements sit in the buffer in reading order, with no gaps.
 - **leaf**: a number you made directly (an input or a weight), not computed from others.
 - **gradient**: how much the output moves when you nudge this number. Training moves numbers against it.
+- **constant / parameter**: constants (data, answers) never get gradients; parameters do, and
+  only operations that touch a parameter get recorded in the graph.
+- **logits**: a network's raw scores per class, before softmax turns them into probabilities.
+- **cross-entropy**: the loss for classification: minus the log of the probability given to the right answer.
 
 License: AGPL-3.0-or-later (see `LICENSE`).
