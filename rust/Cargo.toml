@@ -1,0 +1,9 @@
+[package]
+name = "burst"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "A small PyTorch-style library built from scratch, to learn how PyTorch works and where its edges are."
+
+# No dependencies on purpose: the point is to write every piece yourself.
+[dependencies]

@@ -1,0 +1,529 @@
+//! Lessons 1-2: the tensor.
+//!
+//! A tensor is NOT a nested array. It is:
+//!   1. **storage**: one flat buffer of numbers,
+//!   2. **shape**: how many entries along each dimension,
+//!   3. **strides**: how far to jump in the buffer to take one step along each dimension,
+//!   4. **offset**: where in the buffer element [0, 0, ...] lives.
+//!
+//! Element [i, j] lives at `offset + i*strides[0] + j*strides[1]`.
+//!
+//! Transpose, slicing and broadcasting only change shape, strides and offset. No numbers move,
+//! which is why they're instant in PyTorch. It's also where PyTorch's surprises come from:
+//! "not contiguous" errors, views that write into the original, and broadcast views you
+//! can't write to.
+
+use std::cell::RefCell;
+use std::fmt;
+use std::rc::Rc;
+
+#[derive(Clone)]
+pub struct Tensor {
+    /// Shared by every view of the same data. Rc = shared ownership, RefCell = writable.
+    storage: Rc<RefCell<Vec<f32>>>,
+    shape: Vec<usize>,
+    strides: Vec<usize>,
+    offset: usize,
+}
+
+/// Strides for a freshly made tensor, laid out row by row ("row-major", PyTorch's default).
+/// Shape [2, 3, 4] gives strides [12, 4, 1]: the last dimension is next-door neighbours.
+pub fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
+    let mut strides = vec![0; shape.len()];
+    let mut step = 1;
+    for d in (0..shape.len()).rev() {
+        strides[d] = step;
+        step *= shape[d];
+    }
+    strides
+}
+
+/// The shape two tensors broadcast to. Line the shapes up from the right; each pair of sizes
+/// must be equal, or one of them must be 1 (which then stretches). Missing dims count as 1.
+/// [2, 3] with [3] gives [2, 3]; [3, 1] with [1, 4] gives [3, 4].
+pub fn broadcast_shapes(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let n = a.len().max(b.len());
+    let size_at = |s: &[usize], i: usize| if i < n - s.len() { 1 } else { s[i - (n - s.len())] };
+    (0..n)
+        .map(|i| match (size_at(a, i), size_at(b, i)) {
+            (x, y) if x == y => x,
+            (1, y) => y,
+            (x, 1) => x,
+            (x, y) => panic!("can't broadcast shapes {a:?} and {b:?}: sizes {x} and {y} clash"),
+        })
+        .collect()
+}
+
+impl Tensor {
+    // ---------- making tensors ----------
+
+    pub fn from_vec(data: Vec<f32>, shape: &[usize]) -> Tensor {
+        let n: usize = shape.iter().product();
+        assert_eq!(data.len(), n, "{} numbers can't fill shape {shape:?} ({n} slots)", data.len());
+        Tensor {
+            storage: Rc::new(RefCell::new(data)),
+            shape: shape.to_vec(),
+            strides: contiguous_strides(shape),
+            offset: 0,
+        }
+    }
+
+    pub fn full(shape: &[usize], value: f32) -> Tensor {
+        Tensor::from_vec(vec![value; shape.iter().product()], shape)
+    }
+
+    pub fn zeros(shape: &[usize]) -> Tensor {
+        Tensor::full(shape, 0.0)
+    }
+
+    pub fn ones(shape: &[usize]) -> Tensor {
+        Tensor::full(shape, 1.0)
+    }
+
+    /// 0, 1, 2, ..., n-1 as a 1-D tensor.
+    pub fn arange(n: usize) -> Tensor {
+        Tensor::from_vec((0..n).map(|i| i as f32).collect(), &[n])
+    }
+
+    /// A 0-dimensional tensor holding one number. Its shape is [] (and [].product() = 1).
+    pub fn scalar(value: f32) -> Tensor {
+        Tensor::from_vec(vec![value], &[])
+    }
+
+    // ---------- looking at a tensor ----------
+
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    pub fn strides(&self) -> &[usize] {
+        &self.strides
+    }
+
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub fn ndim(&self) -> usize {
+        self.shape.len()
+    }
+
+    pub fn numel(&self) -> usize {
+        self.shape.iter().product()
+    }
+
+    /// True if both tensors read and write the same buffer (one is a view of the other).
+    pub fn shares_storage_with(&self, other: &Tensor) -> bool {
+        Rc::ptr_eq(&self.storage, &other.storage)
+    }
+
+    /// Contiguous = stepping through the elements in order walks the buffer in order with no
+    /// gaps or repeats. Size-1 dims are ignored (you never step along them), as in PyTorch.
+    pub fn is_contiguous(&self) -> bool {
+        let mut expected = 1;
+        for d in (0..self.ndim()).rev() {
+            if self.shape[d] == 1 {
+                continue;
+            }
+            if self.strides[d] != expected {
+                return false;
+            }
+            expected *= self.shape[d];
+        }
+        true
+    }
+
+    fn storage_index(&self, index: &[usize]) -> usize {
+        assert_eq!(
+            index.len(),
+            self.ndim(),
+            "index {index:?} has {} coordinates but the tensor has {} dimensions",
+            index.len(),
+            self.ndim()
+        );
+        let mut pos = self.offset;
+        for d in 0..index.len() {
+            assert!(index[d] < self.shape[d], "index {index:?} is out of bounds for shape {:?}", self.shape);
+            pos += index[d] * self.strides[d];
+        }
+        pos
+    }
+
+    pub fn get(&self, index: &[usize]) -> f32 {
+        self.storage.borrow()[self.storage_index(index)]
+    }
+
+    /// Write one element. If this is a view, the original sees the change too: same buffer.
+    pub fn set(&self, index: &[usize], value: f32) {
+        let broadcast = self.shape.iter().zip(&self.strides).any(|(&n, &s)| n > 1 && s == 0);
+        assert!(
+            !broadcast,
+            "can't write to a broadcast view: a stride is 0, so one stored number stands for many \
+             elements and writing it would change them all. PyTorch refuses this too. \
+             Call .contiguous() first to get a real copy."
+        );
+        let i = self.storage_index(index);
+        self.storage.borrow_mut()[i] = value;
+    }
+
+    /// The single number in a one-element tensor.
+    pub fn item(&self) -> f32 {
+        assert_eq!(self.numel(), 1, "item() needs exactly one element, this has {}", self.numel());
+        self.storage.borrow()[self.offset]
+    }
+
+    /// Where each element lives in the buffer, in logical (row-by-row) order. Works for any
+    /// strides, so it's how every op reads a view without caring how it's laid out.
+    fn storage_positions(&self) -> Vec<usize> {
+        let n = self.numel();
+        let mut out = Vec::with_capacity(n);
+        if n == 0 {
+            return out;
+        }
+        // An odometer: bump the last digit; when it rolls over, reset it and bump the next.
+        let mut index = vec![0usize; self.ndim()];
+        let mut pos = self.offset;
+        for _ in 0..n {
+            out.push(pos);
+            for d in (0..self.ndim()).rev() {
+                index[d] += 1;
+                pos += self.strides[d];
+                if index[d] < self.shape[d] {
+                    break;
+                }
+                pos -= self.strides[d] * self.shape[d];
+                index[d] = 0;
+            }
+        }
+        out
+    }
+
+    /// All elements, in order, as a plain Vec (always a copy).
+    pub fn to_vec(&self) -> Vec<f32> {
+        let s = self.storage.borrow();
+        self.storage_positions().into_iter().map(|i| s[i]).collect()
+    }
+
+    // ---------- views: new shape/strides/offset, same buffer ----------
+
+    fn view_of(&self, shape: Vec<usize>, strides: Vec<usize>, offset: usize) -> Tensor {
+        Tensor { storage: Rc::clone(&self.storage), shape, strides, offset }
+    }
+
+    /// Swap two dimensions. Swaps their sizes and strides; no data moves.
+    pub fn transpose(&self, d0: usize, d1: usize) -> Tensor {
+        assert!(d0 < self.ndim() && d1 < self.ndim(), "transpose({d0}, {d1}) on a {}-D tensor", self.ndim());
+        let (mut shape, mut strides) = (self.shape.clone(), self.strides.clone());
+        shape.swap(d0, d1);
+        strides.swap(d0, d1);
+        self.view_of(shape, strides, self.offset)
+    }
+
+    /// Matrix transpose (2-D only).
+    pub fn t(&self) -> Tensor {
+        assert_eq!(self.ndim(), 2, "t() is for 2-D tensors; use transpose() or permute()");
+        self.transpose(0, 1)
+    }
+
+    /// Reorder all dimensions. permute(&[2, 0, 1]) puts the old dim 2 first.
+    pub fn permute(&self, dims: &[usize]) -> Tensor {
+        let mut sorted = dims.to_vec();
+        sorted.sort_unstable();
+        assert!(
+            sorted == (0..self.ndim()).collect::<Vec<_>>(),
+            "permute({dims:?}) must list each of the {} dims exactly once",
+            self.ndim()
+        );
+        let shape = dims.iter().map(|&d| self.shape[d]).collect();
+        let strides = dims.iter().map(|&d| self.strides[d]).collect();
+        self.view_of(shape, strides, self.offset)
+    }
+
+    /// Keep `len` entries of dimension `dim`, starting at `start` (PyTorch's narrow, or x[2:5]).
+    /// Just moves the offset forward and shrinks one size.
+    pub fn narrow(&self, dim: usize, start: usize, len: usize) -> Tensor {
+        assert!(dim < self.ndim(), "narrow: no dimension {dim}");
+        assert!(start + len <= self.shape[dim], "narrow: {start}..{} is past size {}", start + len, self.shape[dim]);
+        let mut shape = self.shape.clone();
+        shape[dim] = len;
+        self.view_of(shape, self.strides.clone(), self.offset + start * self.strides[dim])
+    }
+
+    /// Same numbers, new shape, no copy. Only possible when the data is in order (contiguous).
+    pub fn view(&self, shape: &[usize]) -> Tensor {
+        let n: usize = shape.iter().product();
+        assert_eq!(n, self.numel(), "view: shape {shape:?} has {n} elements but the tensor has {}", self.numel());
+        assert!(
+            self.is_contiguous(),
+            "view: this tensor isn't contiguous (its elements aren't in order in the buffer), so it \
+             can't take a new shape without copying. PyTorch gives the same error. Use reshape(), \
+             which copies when it has to, or contiguous().view()."
+        );
+        self.view_of(shape.to_vec(), contiguous_strides(shape), self.offset)
+    }
+
+    /// Like view, but copies first if it must. So you can't tell from the result whether it
+    /// shares storage with the input: a famous PyTorch gotcha (check shares_storage_with).
+    pub fn reshape(&self, shape: &[usize]) -> Tensor {
+        if self.is_contiguous() {
+            self.view(shape)
+        } else {
+            self.contiguous().view(shape)
+        }
+    }
+
+    /// The same tensor laid out in order. Free if it already is, otherwise a fresh copy.
+    pub fn contiguous(&self) -> Tensor {
+        if self.is_contiguous() {
+            self.clone()
+        } else {
+            Tensor::from_vec(self.to_vec(), &self.shape)
+        }
+    }
+
+    /// Broadcasting as a view: a size-1 dim (or a missing leading dim) is stretched by giving
+    /// it stride 0, so every step along it reads the same number again. No copying at all.
+    pub fn expand(&self, shape: &[usize]) -> Tensor {
+        assert!(shape.len() >= self.ndim(), "expand: can't go from {:?} down to {shape:?}", self.shape);
+        let extra = shape.len() - self.ndim();
+        let strides = (0..shape.len())
+            .map(|d| {
+                if d < extra {
+                    return 0; // a new leading dim: every step re-reads the same data
+                }
+                let (n, s) = (self.shape[d - extra], self.strides[d - extra]);
+                if n == shape[d] {
+                    s
+                } else if n == 1 {
+                    0
+                } else {
+                    panic!("expand: dimension {} has size {n}; only size-1 dims can stretch to {}", d - extra, shape[d])
+                }
+            })
+            .collect();
+        self.view_of(shape.to_vec(), strides, self.offset)
+    }
+
+    // ---------- math: these make new tensors ----------
+
+    /// Apply f to every element.
+    pub fn map(&self, f: impl Fn(f32) -> f32) -> Tensor {
+        Tensor::from_vec(self.to_vec().into_iter().map(f).collect(), &self.shape)
+    }
+
+    /// Combine two tensors element by element, broadcasting them to a common shape first.
+    /// This is the whole of broadcasting: expand both (stride-0 views), then walk them together.
+    pub fn zip_with(&self, other: &Tensor, f: impl Fn(f32, f32) -> f32) -> Tensor {
+        let shape = broadcast_shapes(&self.shape, &other.shape);
+        let (a, b) = (self.expand(&shape), other.expand(&shape));
+        let data = {
+            let (sa, sb) = (a.storage.borrow(), b.storage.borrow());
+            a.storage_positions().into_iter().zip(b.storage_positions()).map(|(i, j)| f(sa[i], sb[j])).collect()
+        };
+        Tensor::from_vec(data, &shape)
+    }
+
+    pub fn add(&self, other: &Tensor) -> Tensor {
+        self.zip_with(other, |x, y| x + y)
+    }
+
+    pub fn sub(&self, other: &Tensor) -> Tensor {
+        self.zip_with(other, |x, y| x - y)
+    }
+
+    pub fn mul(&self, other: &Tensor) -> Tensor {
+        self.zip_with(other, |x, y| x * y)
+    }
+
+    pub fn div(&self, other: &Tensor) -> Tensor {
+        self.zip_with(other, |x, y| x / y)
+    }
+
+    /// Sum of every element.
+    pub fn sum(&self) -> f32 {
+        self.to_vec().iter().sum()
+    }
+
+    /// Matrix multiply, [m, k] x [k, n] = [m, n]. The plain triple loop: lesson 7 makes it fast.
+    /// Reads through strides, so it works on transposed views without copying them.
+    pub fn matmul(&self, other: &Tensor) -> Tensor {
+        assert!(self.ndim() == 2 && other.ndim() == 2, "matmul here is 2-D only");
+        let (m, k, n) = (self.shape[0], self.shape[1], other.shape[1]);
+        assert_eq!(k, other.shape[0], "matmul: {:?} x {:?}, inner sizes differ", self.shape, other.shape);
+        let (sa, sb) = (self.storage.borrow(), other.storage.borrow());
+        let (a0, a1, b0, b1) = (self.strides[0], self.strides[1], other.strides[0], other.strides[1]);
+        let mut out = vec![0.0f32; m * n];
+        for i in 0..m {
+            for p in 0..k {
+                let a = sa[self.offset + i * a0 + p * a1];
+                for j in 0..n {
+                    out[i * n + j] += a * sb[other.offset + p * b0 + j * b1];
+                }
+            }
+        }
+        Tensor::from_vec(out, &[m, n])
+    }
+}
+
+impl std::ops::Add for &Tensor {
+    type Output = Tensor;
+    fn add(self, rhs: &Tensor) -> Tensor {
+        Tensor::add(self, rhs)
+    }
+}
+
+impl std::ops::Sub for &Tensor {
+    type Output = Tensor;
+    fn sub(self, rhs: &Tensor) -> Tensor {
+        Tensor::sub(self, rhs)
+    }
+}
+
+impl std::ops::Mul for &Tensor {
+    type Output = Tensor;
+    fn mul(self, rhs: &Tensor) -> Tensor {
+        Tensor::mul(self, rhs)
+    }
+}
+
+impl std::ops::Div for &Tensor {
+    type Output = Tensor;
+    fn div(self, rhs: &Tensor) -> Tensor {
+        Tensor::div(self, rhs)
+    }
+}
+
+impl fmt::Debug for Tensor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Tensor(shape={:?}, strides={:?}, offset={}, data={:?})",
+            self.shape,
+            self.strides,
+            self.offset,
+            self.to_vec()
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grid() -> Tensor {
+        // [[0, 1, 2],
+        //  [3, 4, 5]]
+        Tensor::arange(6).view(&[2, 3])
+    }
+
+    #[test]
+    fn strides_are_row_major() {
+        assert_eq!(contiguous_strides(&[2, 3, 4]), vec![12, 4, 1]);
+        assert_eq!(grid().get(&[1, 2]), 5.0);
+    }
+
+    #[test]
+    fn transpose_is_a_view_and_not_contiguous() {
+        let a = grid();
+        let t = a.t();
+        assert_eq!(t.shape(), &[3, 2]);
+        assert_eq!(t.strides(), &[1, 3]);
+        assert!(t.shares_storage_with(&a));
+        assert!(!t.is_contiguous());
+        assert_eq!(t.to_vec(), vec![0.0, 3.0, 1.0, 4.0, 2.0, 5.0]);
+    }
+
+    #[test]
+    fn writing_through_a_view_changes_the_original() {
+        let a = grid();
+        a.t().set(&[2, 1], 99.0); // t[2,1] is a[1,2]
+        assert_eq!(a.get(&[1, 2]), 99.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "isn't contiguous")]
+    fn view_refuses_a_transposed_tensor() {
+        grid().t().view(&[6]);
+    }
+
+    #[test]
+    fn reshape_copies_only_when_it_must() {
+        let a = grid();
+        assert!(a.reshape(&[3, 2]).shares_storage_with(&a));
+        let r = a.t().reshape(&[6]);
+        assert!(!r.shares_storage_with(&a));
+        assert_eq!(r.to_vec(), vec![0.0, 3.0, 1.0, 4.0, 2.0, 5.0]);
+    }
+
+    #[test]
+    fn narrow_moves_the_offset() {
+        let col = grid().narrow(1, 1, 2); // columns 1..3
+        assert_eq!(col.offset(), 1);
+        assert_eq!(col.to_vec(), vec![1.0, 2.0, 4.0, 5.0]);
+        assert!(!col.is_contiguous()); // there's a gap where column 0 was
+    }
+
+    #[test]
+    fn permute_three_dims() {
+        let a = Tensor::arange(24).view(&[2, 3, 4]);
+        let p = a.permute(&[2, 0, 1]);
+        assert_eq!(p.shape(), &[4, 2, 3]);
+        assert_eq!(p.get(&[3, 1, 2]), a.get(&[1, 2, 3]));
+    }
+
+    #[test]
+    fn expand_uses_stride_zero() {
+        let row = Tensor::from_vec(vec![10.0, 20.0, 30.0], &[3]);
+        let e = row.expand(&[4, 3]);
+        assert_eq!(e.strides(), &[0, 1]);
+        assert_eq!(e.get(&[3, 2]), 30.0);
+        assert!(e.shares_storage_with(&row));
+    }
+
+    #[test]
+    #[should_panic(expected = "broadcast view")]
+    fn cannot_write_to_a_broadcast_view() {
+        Tensor::ones(&[3]).expand(&[2, 3]).set(&[0, 0], 5.0);
+    }
+
+    #[test]
+    fn broadcasting_add() {
+        let row = Tensor::from_vec(vec![10.0, 20.0, 30.0], &[3]);
+        assert_eq!((&grid() + &row).to_vec(), vec![10.0, 21.0, 32.0, 13.0, 24.0, 35.0]);
+
+        let col = Tensor::from_vec(vec![1.0, 2.0, 3.0], &[3, 1]);
+        let r = Tensor::from_vec(vec![10.0, 20.0, 30.0, 40.0], &[1, 4]);
+        let out = &col * &r; // an outer product, by broadcasting alone
+        assert_eq!(out.shape(), &[3, 4]);
+        assert_eq!(out.get(&[2, 3]), 120.0);
+    }
+
+    #[test]
+    fn broadcast_shape_rules() {
+        assert_eq!(broadcast_shapes(&[2, 3], &[3]), vec![2, 3]);
+        assert_eq!(broadcast_shapes(&[5, 1, 4], &[3, 1]), vec![5, 3, 4]);
+        assert_eq!(broadcast_shapes(&[], &[2, 2]), vec![2, 2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "clash")]
+    fn broadcast_mismatch_panics() {
+        broadcast_shapes(&[2, 3], &[2]);
+    }
+
+    #[test]
+    fn matmul_works_on_views() {
+        let a = grid(); // [2, 3]
+        let aat = a.matmul(&a.t()); // [2, 2], reads the transpose without copying
+        assert_eq!(aat.to_vec(), vec![5.0, 14.0, 14.0, 50.0]);
+    }
+
+    #[test]
+    fn scalar_tensor_has_no_dims() {
+        let s = Tensor::scalar(3.5);
+        assert_eq!(s.ndim(), 0);
+        assert_eq!(s.numel(), 1);
+        assert_eq!(s.item(), 3.5);
+        assert_eq!((&grid() * &s).get(&[1, 1]), 14.0);
+    }
+}

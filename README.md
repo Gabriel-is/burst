@@ -24,6 +24,9 @@ GPU: RTX 3090 (24 GB), more than enough for everything here.
    - **Heat:** the GPU guard paused training 28–29 times at 75 °C (it cooled to about 47 °C and resumed each time).
      Runs took about 16 min instead of 7, and the GPU never went past 75 °C.
 
+4. **`rust/` (burst)**: rebuilding PyTorch in Rust, one piece at a time. Lessons 1-3 so far: the tensor (strides,
+   views, broadcasting) and autograd on single numbers. See `rust/README.md`.
+
 ## Words you'll see
 - **parameter**: one adjustable number inside the model. Training = adjusting them all.
 - **loss**: how wrong the guesses were. Lower is better. Pure guessing over V characters gives ln(V).
