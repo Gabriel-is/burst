@@ -11,6 +11,7 @@
 //!   and expert capacity (for Starlab / Cone).
 //! - [`evolve`]: lesson 9, a population of tiny nets evolved without gradients, run as one batch (for Lifelab).
 //! - [`exact`]: lesson 10, exact arithmetic mod a prime, and law checks on operation tables (for Mathlab).
+//! - [`precision`]: lesson 12, bf16 and fp16 emulated in software, and where low precision breaks training.
 //! - [`data`]: small seeded toy datasets.
 //! - [`rng`]: a seeded random number generator, so every run is reproducible.
 
@@ -25,6 +26,7 @@ pub mod metal;
 pub mod moe;
 pub mod nn;
 pub mod optim;
+pub mod precision;
 pub mod rng;
 pub mod scalar;
 pub mod tensor;

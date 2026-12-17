@@ -16,6 +16,7 @@ cargo run --release --example moe -- switch 1.0   # lesson 8: experts vs a dense
 cargo run --release --example evolve   # lesson 9: evolve XOR, then 4,096 nets one by one vs batched
 cargo run --release --example exact    # lesson 10: exact law checks on operation tables
 cargo run --release --example moe_capacity   # lesson 11: top-k routing and expert capacity (about 10 s)
+cargo run --release --example precision      # lesson 12: bf16 weights and fp16 gradients (about 15 s)
 ```
 
 ## Lessons
@@ -33,6 +34,7 @@ cargo run --release --example moe_capacity   # lesson 11: top-k routing and expe
 | 9 | Evolution without gradients: a population of tiny nets run as one batch, for Lifelab / Genesis | `src/evolve.rs`, `tests/lesson9.rs` | done |
 | 10 | Exact arithmetic mod a prime, and law checks on operation tables, for Mathlab | `src/exact.rs`, `tests/lesson10.rs` | done |
 | 11 | MoE at scale's edges: top-2 routing, expert capacity, dropped tokens, for Starlab / Cone | `src/moe.rs`, `tests/lesson11.rs` | done |
+| 12 | Low precision: bf16 and fp16 in software, vanishing updates, gradient underflow, loss scaling | `src/precision.rs`, `tests/lesson12.rs` | done |
 
 ### Lesson 1: a tensor is a flat list plus a rule for reading it
 A tensor isn't a grid of numbers. It's **one flat buffer** plus a **shape** and **strides**.
@@ -383,6 +385,101 @@ What it shows:
   For k = 2 with 4 experts, factor 2.0 gives a capacity of 512 = every token, so it can never
   drop: those two rows are identical.
 - Runtime about 10 s for all 50 runs (shared machine, so times wobble).
+
+### Lesson 12: low precision
+A float is three fields of bits: a sign, an **exponent** (which power of 2) and a **mantissa**
+(the digits after the leading 1). Fewer mantissa bits means coarser steps between neighbouring
+numbers. Fewer exponent bits means a smaller range before numbers overflow to infinity or
+underflow to 0. Big models train in 16-bit formats to halve memory and run faster:
+
+| format | exponent bits | mantissa bits | largest | smallest normal | step just above 1 |
+|---|---|---|---|---|---|
+| f32 | 8 | 23 | 3.4e38 | 1.2e-38 | 2^-23 |
+| bf16 | 8 | 7 | 3.4e38 | 1.2e-38 | 2^-7 = 0.0078 |
+| fp16 | 5 | 10 | 65,504 | 6.1e-5 | 2^-10 = 0.00098 |
+
+bf16 is f32 with the bottom 16 bits cut off: the same range, little precision. fp16 has more
+precision but a tiny range. Below its smallest normal number come **subnormals**: the exponent
+is stuck at its minimum, the leading 1 becomes a 0, and precision fades out in steps of 2^-24
+(about 6e-8). Anything under half of that becomes 0.
+
+Rounding is **round to nearest, ties to even**: take the closer neighbour, and on an exact tie
+take the one whose last bit is 0 (always rounding ties up would bias long sums upward).
+
+**The cheap way.** burst has no 16-bit tensors. Numbers stay f32, but get rounded to exactly
+what the format can hold at the points where a real run would store them (`src/precision.rs`):
+`round_to(tensor, format)` after each optimizer step, and `Var::cast(format)`, which rounds the
+values going forward and the gradient coming back (the gradient of an fp16 tensor is fp16
+too, like `.half()` in PyTorch). What this doesn't emulate: the arithmetic inside a matmul is
+still f32 (tensor cores also add up in f32), and nothing gets faster.
+
+Tests (`tests/lesson12.rs`), all worked out by hand:
+- bf16: 1 + 2^-8 is an exact tie and rounds to 1.0 (even); 1 + 3·2^-8 rounds up to 1 + 2^-6;
+  0.1 becomes 0x3DCD; f32's largest number rounds to infinity in bf16.
+- fp16: the largest is 65,504; 65,519 rounds down to it, but 65,520 is a tie and rounds to
+  infinity; the smallest subnormal is 2^-24; 2^-25 is a tie and rounds to 0; 3·2^-25 rounds to
+  2·2^-24; a gradient of 1e-8 becomes 0.
+- All 65,536 bit patterns of each format survive the trip to f32 and back.
+- 200,000 random numbers rounded both ways match a brute-force search for the nearest value.
+  A planted bug (rounding ties up instead of to even) fails this test.
+
+**Edge 1: bf16 weights can't take small steps.** Between 0.25 and 0.5 the step between bf16
+numbers is 2^-9 ≈ 0.002, so an update smaller than 0.001 rounds straight back to the old weight. AdamW's
+steps are about the learning rate in size. From `cargo run --release --example precision`
+(lesson 4's spiral net, AdamW):
+
+| learning rate | steps | weights stored in | final loss | accuracy | updates that vanished |
+|---|---|---|---|---|---|
+| 0.01 | 500 | f32 | 0.015 | 99.3% | 0 |
+| 0.01 | 500 | bf16 | 0.018 | 99.3% | 78.6% |
+| 0.01 | 500 | bf16 + f32 master copy | 0.015 | 99.3% | 0 |
+| 0.001 | 3,000 | f32 | 0.016 | 99.3% | 0 |
+| 0.001 | 3,000 | bf16 | **0.225** | 95.0% | 92.5% |
+| 0.001 | 3,000 | bf16 + f32 master copy | 0.016 | 99.3% | 0 |
+| 0.0001 | 3,000 | f32 | 0.297 | 88.0% | 0 |
+| 0.0001 | 3,000 | bf16 | **1.080** | 38.0% | 98.6% |
+| 0.0001 | 3,000 | bf16 + f32 master copy | 0.297 | 88.0% | 0 |
+
+At learning rate 0.01, bf16 threw away 79% of the updates and still trained: the ones big
+enough to survive did the work. At 0.0001 it threw away 99% and barely moved from guessing
+(ln 3 = 1.099). The fix is what PyTorch's mixed precision does: keep an f32 **master copy** of
+the weights, apply every update to it, and make the bf16 weights from it each step. Small
+updates then pile up in f32 until they're big enough to show. It matched f32 within 2% in every row.
+
+**Edge 2: fp16 gradients underflow.** A loss averaged over a big batch gives each example a
+tiny share of the gradient. The spiral has 300 points; multiplying its loss by 3e-4 gives them
+the gradients they'd get as 300 of a million tokens. Forward and backward in fp16 (inputs,
+weights and outputs of every layer cast), f32 master weights, AdamW at 0.01, 1,000 steps:
+
+| loss weight (as if a batch of) | run | final loss | accuracy | gradient numbers flushed to 0 |
+|---|---|---|---|---|
+| 1 (300) | f32 | 0.012 | 99.3% | 0 |
+| 1 (300) | fp16, no scaling | 0.012 | 99.3% | 7.5% |
+| 3e-4 (1 million) | fp16, no scaling | 0.014 | 99.3% | 32.7% |
+| 3e-5 (10 million) | fp16, no scaling | 0.083 | 98.0% | 48.6% |
+| 3e-6 (100 million) | f32 | 0.017 | 99.3% | 0 |
+| 3e-6 (100 million) | fp16, no scaling | **1.098** | 38.3% | **100%** |
+| 3e-6 (100 million) | fp16, loss × 1024 | 0.018 | 99.3% | 17.8% |
+| 3e-6 (100 million) | fp16, dynamic scaling | 0.017 | 99.3% | 3.5% |
+
+At 3e-6 every gradient number was at most 2^-25 and became 0: the net never learned at all (loss
+ln 3, a pure guess). **Loss scaling** fixes it: multiply the loss by a big number S before
+backward, so every gradient is S times bigger and clears the bottom of fp16, then divide by S
+in f32 before the step. **Dynamic scaling** (PyTorch's `GradScaler`) picks S itself: start at
+65,536, halve it and skip the step whenever a gradient overflows to infinity, double it after
+200 good steps (PyTorch waits 2,000). It climbed to 2^21 here and matched f32. At weight 1 it
+overflowed once and settled at 2^19.
+
+Two things this showed that weren't expected:
+- **Classification shrugs off a lot of underflow.** With 33% of gradient numbers flushed, the
+  loss only went from 0.012 to 0.014. The numbers that vanish belong to examples that are
+  already right; the wrong ones have big gradients that survive. It only broke once nearly
+  everything was gone.
+- **f32 suffers at tiny gradients too**, a little (0.017 against 0.012 at weight 3e-6). That's
+  AdamW's eps (1e-8), added to √v to avoid dividing by 0, becoming as big as the gradients
+  themselves. Scaled fp16 ends up just as good as f32, not better.
+
+Times: each run here is 0.2 to 1 s on a shared, loaded machine, so they wobble.
 
 ## What it should be good at that PyTorch isn't (later lessons)
 - **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit

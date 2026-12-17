@@ -79,7 +79,7 @@ impl Var {
     }
 
     /// The result of an op. Records the backward function only if an input needs a gradient.
-    fn from_op(value: Tensor, inputs: Vec<Var>, backward: impl Fn(&Tensor) -> Vec<Tensor> + 'static) -> Var {
+    pub(crate) fn from_op(value: Tensor, inputs: Vec<Var>, backward: impl Fn(&Tensor) -> Vec<Tensor> + 'static) -> Var {
         let requires_grad = inputs.iter().any(Var::requires_grad);
         let node = if requires_grad {
             Node { value, grad: None, requires_grad, backward: Some(Box::new(backward)), inputs }
@@ -119,6 +119,15 @@ impl Var {
     /// Forget the gradient. Like PyTorch 2's zero_grad(set_to_none=True): None, not zeros.
     pub fn zero_grad(&self) {
         self.0.borrow_mut().grad = None;
+    }
+
+    /// Overwrite the gradient (PyTorch lets you assign `p.grad` too). Lesson 12 uses it to undo
+    /// loss scaling before the optimizer step.
+    pub fn set_grad(&self, grad: Option<Tensor>) {
+        if let Some(g) = &grad {
+            assert_eq!(g.shape(), self.shape().as_slice(), "set_grad can't change the shape");
+        }
+        self.0.borrow_mut().grad = grad;
     }
 
     /// The same numbers, cut off from the graph: gradients stop here (PyTorch's .detach()).
