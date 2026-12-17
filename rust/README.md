@@ -22,6 +22,7 @@ cargo run --release --example gpu_train -- 512 4 3   # lesson 13 at width 512 (a
 cargo run --release --example gpt            # lesson 14: a small GPT on this repo's text (about 3 minutes)
 cargo run --release --example gpt -- 1500 gpu   # the same with the matmuls on the GPU (about 2.5 minutes)
 cargo run --release --example regularise -- 1500 gpu 10   # lesson 15: 10 ways to fight overfitting, all at once (about 5.5 minutes)
+cargo run --release --example vs_pytorch     # lesson 16: burst against PyTorch, both against float64 (instant)
 ```
 
 ## Lessons
@@ -32,7 +33,7 @@ cargo run --release --example regularise -- 1500 gpu 10   # lesson 15: 10 ways t
 | 2 | Broadcasting and element-wise math | `src/tensor.rs` | done |
 | 3 | Autograd on single numbers, plus a tiny net that learns XOR | `src/scalar.rs` | done |
 | 4 | Autograd on tensors, layers, optimizers (SGD, AdamW) | `src/autograd.rs`, `src/nn.rs`, `src/optim.rs` | done |
-| 5 | Is it right? Gradient checks four ways (PyTorch comparison still to come) | `tests/lesson5.rs` | done |
+| 5 | Is it right? Gradient checks four ways (the PyTorch comparison is lesson 16) | `tests/lesson5.rs` | done |
 | 6 | Attention, a small transformer, then the `../grok.py` experiment: does it find clock arithmetic too? | `src/grok.rs`, `tests/lesson6.rs` | done: grokked at step 30,000 (79% vs 13% Fourier energy) |
 | 7 | Speed: a fast CPU matmul, then the same on the GPU through Metal | `src/kernels.rs`, `src/metal.rs` | done |
 | 8 | A tiny mixture of experts, for Starlab / Cone | `src/moe.rs`, `tests/lesson8.rs` | done |
@@ -43,6 +44,7 @@ cargo run --release --example regularise -- 1500 gpu 10   # lesson 15: 10 ways t
 | 13 | Training on the GPU: every matmul on Metal, a profiler, and where a step's time really goes | `src/device.rs`, `src/profile.rs`, `src/metal.rs`, `tests/lesson13.rs` | done: 1.7x at width 128, 2.6x at width 512 |
 | 14 | A small GPT: LayerNorm, GELU, the causal mask, pre-norm blocks, character-level training and sampling | `src/gpt.rs`, `tests/lesson14.rs`, `examples/gpt.rs` | done: 2.62 bits per character held out, against 3.81 for a bigram |
 | 15 | Fighting overfitting: dropout with a train/eval switch, early stopping, weight decay, GPT-2's starting values | `src/regularise.rs`, `tests/lesson15.rs`, `examples/regularise.rs` | done: dropout 0.2 takes held-out from 2.62 to 2.42 bits per character |
+| 16 | Side by side with PyTorch: the same inputs, every gradient of a whole GPT and 5 optimizer steps, measured against float64 | `src/compare.rs`, `tests/lesson16.rs`, `pytorch/reference.py` | done: agrees to 2e-6; AdamW turns the key biases' rounding noise into steps |
 
 ### Lesson 1: a tensor is a flat list plus a rule for reading it
 A tensor isn't a grid of numbers. It's **one flat buffer** plus a **shape** and **strides**.
@@ -845,6 +847,103 @@ What it shows:
   start (it is 0.06 above, because each position's own input token scores about 1), against
   more than 5 times that with PyTorch's.
 
+### Lesson 16: side by side with PyTorch
+Lesson 5 checked burst against itself: finite differences, a second engine, hand-worked
+answers. All of that can agree and still differ from PyTorch, if burst made a different choice
+somewhere. This lesson runs the same computations in both, from the same inputs, and compares.
+
+**How, with no dependencies.** burst can't call PyTorch. So `pytorch/reference.py` (the only
+Python in the crate, needed only to remake the file) ran every case once and wrote every
+input, output and gradient to `tests/fixtures/pytorch.txt`, 250 KB of text. The tests read
+that file and rebuild each case in burst (`src/compare.rs`). Inputs are written in the fewest
+digits that read back to the same float32 and read straight into float32 (not via f64: going
+through f64 rounds twice, and twice can land on a different number), so both start from the
+very same bits.
+
+**What counts as right.** Each case ran in PyTorch twice: float32, like burst, and float64,
+about 16 digits. The float64 run is the truth: its own rounding is about a billion times
+smaller than anything measured here. That turns "do they agree?" into the better question
+"which one is closer to the truth?". The error is the worst gap in an array divided by the
+array's largest value, so a gradient that is nearly 0 can't look huge over a difference
+nobody could see.
+
+The cases:
+1. **ops**: multiply with broadcasting, tanh, exp, divide, softmax, log, a cube, cross-entropy,
+   ReLU, sums along a dimension, a mean.
+2. **norm**: LayerNorm with random scale and shift, then exact GELU and tanh GELU.
+3. **gpt**: lesson 14's whole model (7 characters, 6 positions, width 8, 2 blocks of 2
+   heads), every one of its 30 gradients. Not PyTorch's usual start: LayerNorm at 1 and 0 and
+   zero biases would hide mistakes in their gradients, so everything gets random values.
+4. **gpt_tied**: the same with the token table reused as the output layer, so its gradient is
+   the sum of two paths.
+5. **adamw** and **sgd**: 5 steps of `torch.optim.AdamW` (lr 1e-2, decay 0.1) and
+   `torch.optim.SGD` (lr 0.1, momentum 0.9) on the gpt case, comparing the 5 losses and every
+   parameter at the end.
+
+From `cargo run --release --example vs_pytorch` (instant):
+
+| case | arrays | numbers | burst's worst error | PyTorch float32's worst error | burst vs PyTorch float32 |
+|---|---|---|---|---|---|
+| ops | 3 | 17 | 2.7e-7 | 1.2e-6 | 1.5e-6 |
+| norm | 4 | 57 | 1.7e-7 | 1.8e-7 | 2.2e-7 |
+| gpt | 31 | 1,928 | 6.4e-7 | 1.5e-6 | 1.9e-6 |
+| gpt_tied | 29 | 1,865 | 5.6e-7 | 7.9e-7 | 1.1e-6 |
+| adamw, key biases left out | 31 | 1,916 | 6.9e-7 | 5.8e-7 | 6.2e-7 |
+| adamw, key biases only | 2 | 16 | **1.2e-1** | **8.6e-2** | **1.9e-1** |
+| sgd, key biases left out | 31 | 1,916 | 1.4e-7 | 1.7e-7 | 1.9e-7 |
+| sgd, key biases only | 2 | 16 | 3.3e-8 | 2.2e-8 | 5.5e-8 |
+
+One float32 step at 1 is 1.2e-7, so apart from the two key-bias rows for AdamW, every error
+above is a few steps of rounding.
+
+What it shows:
+- **burst computes what PyTorch computes.** Every gradient of a whole GPT agrees with
+  PyTorch's to within 2e-6, and both are within that of the truth. No different choice was
+  hiding anywhere: not in the layout of attention's weights, the LayerNorm variance (divided by
+  n, not n − 1), GELU's erf, the cross-entropy mean, AdamW's bias correction or SGD's momentum.
+- **burst is a little closer to the truth than PyTorch, on these cases.** Worst errors 2.7e-7
+  to 6.4e-7 against PyTorch's 1.8e-7 to 1.5e-6. Some of that is a choice made in lesson 14:
+  LayerNorm's mean and variance are added up in f64. PyTorch probably trades a little accuracy
+  for speed in places (vectorised float32 maths); this lesson didn't trace where. Part is luck: the
+  biggest gap is ops' loss, a total of terms that nearly cancel, where 1 step either way
+  counts a lot. Both are well inside float32's noise; neither is wrong.
+- **The surprise: AdamW and the key biases.** Leave them out and AdamW agrees to 7e-7. Look at
+  them alone and burst, PyTorch float32 and the truth all disagree, by up to 0.19 of their
+  size. The reason (lesson 13 met it too): adding a bias to every key adds the same number to
+  all of one query's scores, and softmax ignores a shift shared by a whole row. So the true
+  gradient of the key biases is exactly 0. PyTorch float64 gets about 1e-17; float32, burst or
+  PyTorch, gets about 1e-9, pure rounding noise. **AdamW divides each gradient by its own
+  running size**, √v + eps. In float64 the noise is far below eps (1e-8), so the step is about
+  0 and the key biases only feel the weight decay. In float32 the noise is close to eps, so
+  AdamW blows it up into real steps of up to about lr, in random directions. Over 5 steps the
+  key biases travel more than 5 times further in float32 than in float64, in burst and PyTorch
+  alike. SGD's step is lr times the gradient, so for SGD noise stays noise (3e-8).
+  Harmless here (a shift softmax ignores), but it is a real thing to know: AdamW will happily
+  turn rounding noise into motion for any number the loss doesn't actually depend on.
+- **One real difference, kept on purpose.** PyTorch's AdamW skips a parameter whose gradient
+  is None entirely, weight decay included. burst's still decays it (lesson 4 chose "decoupled"
+  decay that doesn't depend on the gradient). It only matters for a parameter the loss never
+  touched in a step, like an expert no token was routed to (lesson 8). Now it's written down
+  and tested both ways.
+
+**Is it right?** (`tests/lesson16.rs`, 10 tests, about 0.01 s together): every case above
+array by array, each within 2e-6 of the truth, and over each case burst's worst error at most
+twice PyTorch's worst (array by array that would be too strict: one step against three is
+still just rounding). Also: the fixture's float32 numbers read back to the same bits; the key
+biases' gradient is below 1e-15 in float64 and 1e-7 in burst, while the query biases next to
+them are above 1e-3; AdamW moves the key biases more than 5 times further in float32 (burst and
+PyTorch) than in float64, and SGD doesn't move them at all; and the no-gradient difference, both
+sides.
+
+To remake the fixture (needs PyTorch; nothing in the crate does):
+```
+uv venv --python 3.12 /tmp/burst-torch
+VIRTUAL_ENV=/tmp/burst-torch uv pip install torch numpy --index-url https://download.pytorch.org/whl/cpu
+/tmp/burst-torch/bin/python pytorch/reference.py
+```
+This one was written with PyTorch 2.16.0 on the CPU, one thread. It is about 620 MB installed,
+so delete `/tmp/burst-torch` afterwards.
+
 ## What it should be good at that PyTorch isn't (later lessons)
 - **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit
   repeatable runs, and every step of the computation visible, not just the hooks PyTorch offers.
@@ -885,6 +984,8 @@ What it shows:
 - **early stopping**: keep the parameters from the best held-out evaluation and use those, whatever happened after.
 - **weight decay**: shrink every weight a little each step (AdamW: multiply by 1 − lr · wd), so weights the loss doesn't need fade away.
 - **checkpoint**: a saved copy of every parameter, to go back to.
+- **float64 reference**: the same computation in 64-bit floats, about 16 digits, used as the true answer when checking 32-bit results.
+- **eps (in Adam)**: a tiny number added to √v so the division never blows up; it also sets how small a gradient must be before Adam stops amplifying it.
 - **launch / wait**: handing work to the GPU and waiting for it to say it's done. It costs time even when the work is tiny (here about 0.2 ms each).
 
 License: AGPL-3.0-or-later (see `LICENSE`).
