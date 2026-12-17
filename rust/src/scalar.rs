@@ -25,6 +25,7 @@ enum Op {
     Mul,
     Pow(f64),
     Exp,
+    Ln,
     Tanh,
     Relu,
 }
@@ -93,6 +94,10 @@ impl Value {
 
     pub fn exp(&self) -> Value {
         Value::node(self.data().exp(), Op::Exp, vec![self.clone()])
+    }
+
+    pub fn ln(&self) -> Value {
+        Value::node(self.data().ln(), Op::Ln, vec![self.clone()])
     }
 
     pub fn tanh(&self) -> Value {
@@ -172,6 +177,11 @@ impl Value {
                 Op::Exp => {
                     // d(e^a)/da = e^a, which is this node's own value
                     node.inputs[0].add_grad(g * node.data);
+                }
+                Op::Ln => {
+                    // d(ln a)/da = 1/a
+                    let a = &node.inputs[0];
+                    a.add_grad(g / a.data());
                 }
                 Op::Tanh => {
                     // d(tanh a)/da = 1 - tanh(a)^2
@@ -354,7 +364,7 @@ mod tests {
     #[test]
     fn gradients_match_finite_differences() {
         fn f(x: &Value, y: &Value) -> Value {
-            (x * y + x.powf(2.0)).tanh() * y.exp() / (y + 3.0) - (x - y).relu()
+            (x * y + x.powf(2.0)).tanh() * y.exp() / (y + 3.0) - (x - y).relu() + (x.powf(2.0) + 1.0).ln()
         }
         let h = 1e-6;
         for &(x0, y0) in &[(0.5, 0.25), (-1.2, 0.7), (2.0, -0.4), (0.3, 1.9)] {

@@ -1,0 +1,211 @@
+//! Lesson 5: is it actually right? Checking gradients without PyTorch.
+//!
+//! Four independent kinds of check, because each one can miss things the others catch:
+//! 1. **Hand-worked answers**: small cases worked out on paper.
+//! 2. **Two engines agree**: the lesson 3 engine (one number at a time, f64, itself checked
+//!    against finite differences) and the lesson 4 engine (tensors, f32) compute the same
+//!    network's gradients. Separate code, same answers.
+//! 3. **Fuzzing**: hundreds of random shapes, broadcasts and transposed views, each checked
+//!    against finite differences. Shape bugs hide in the cases nobody writes by hand.
+//! 4. **Numerics**: where f32 itself goes wrong, and how sums are kept accurate.
+
+use burst::autograd::gradcheck;
+use burst::nn::Mlp;
+use burst::optim::{AdamW, Optimizer};
+use burst::rng::Rng;
+use burst::tensor::pairwise_sum;
+use burst::{Tensor, Value, Var};
+
+fn close(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol * (1.0 + b.abs())
+}
+
+fn assert_all_close(got: &[f32], want: &[f32], tol: f32, what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: lengths differ");
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        assert!(close(*g, *w, tol), "{what}[{i}]: got {g}, want {w}");
+    }
+}
+
+// ---------- 1. hand-worked answers ----------
+
+#[test]
+fn cross_entropy_of_a_blank_guess() {
+    // All logits 0 = a uniform guess over 3 classes: loss ln 3.
+    // Gradient = softmax - one_hot = [1/3 - 1, 1/3, 1/3].
+    let logits = Var::param(Tensor::zeros(&[1, 3]));
+    let loss = logits.cross_entropy(&[0]);
+    assert!(close(loss.value().item(), 3f32.ln(), 1e-6));
+    loss.backward();
+    assert_all_close(&logits.grad().unwrap().to_vec(), &[-2.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], 1e-6, "dlogits");
+}
+
+#[test]
+fn matmul_gradient_by_hand() {
+    // L = sum(A B). dL/dA = ones · Bᵀ (each row = B's row sums); dL/dB = Aᵀ · ones (A's column sums).
+    let a = Var::param(Tensor::from_vec(vec![1.0, 2.0, 3.0, 4.0], &[2, 2]));
+    let b = Var::param(Tensor::from_vec(vec![5.0, 6.0, 7.0, 8.0], &[2, 2]));
+    a.matmul(&b).sum().backward();
+    assert_eq!(a.grad().unwrap().to_vec(), vec![11.0, 15.0, 11.0, 15.0]);
+    assert_eq!(b.grad().unwrap().to_vec(), vec![4.0, 4.0, 6.0, 6.0]);
+}
+
+#[test]
+fn adamw_two_steps_by_hand() {
+    // Loss = p, so the gradient is always 1. lr 0.1, weight decay 0.01.
+    // Step 1: m = 0.1, v = 0.001; corrected m/√v = 1. p = 1·(1 - 0.001) - 0.1 = 0.899.
+    // Step 2: m = 0.19, v = 0.001999; corrected still 1.  p = 0.899·0.999 - 0.1 = 0.798101.
+    let p = Var::param(Tensor::from_vec(vec![1.0], &[1]));
+    let mut opt = AdamW::new(vec![p.clone()], 0.1);
+    let mut seen = vec![];
+    for _ in 0..2 {
+        opt.zero_grad();
+        p.sum().backward();
+        opt.step();
+        seen.push(p.value().item());
+    }
+    assert_all_close(&seen, &[0.899, 0.798101], 1e-6, "AdamW trajectory");
+}
+
+#[test]
+fn broadcast_scale_gradient_by_hand() {
+    // y = x * s with x [2, 3] and s a single number: dL/ds = sum of x.
+    let x = Var::constant(Tensor::arange(6).view(&[2, 3]));
+    let s = Var::param(Tensor::scalar(2.0));
+    (&x * &s).sum().backward();
+    assert_eq!(s.grad().unwrap().shape(), &[] as &[usize]);
+    assert_eq!(s.grad().unwrap().item(), 15.0);
+}
+
+// ---------- 2. two engines agree ----------
+
+/// The same network and loss, written one number at a time with lesson 3's Values.
+fn scalar_mlp_loss(weights: &[(Vec<f64>, Vec<f64>, usize, usize)], x: &[Vec<f64>], y: &[usize]) -> (Value, Vec<(Vec<Value>, Vec<Value>)>) {
+    let params: Vec<(Vec<Value>, Vec<Value>)> = weights
+        .iter()
+        .map(|(w, b, _, _)| (w.iter().map(|&v| Value::new(v)).collect(), b.iter().map(|&v| Value::new(v)).collect()))
+        .collect();
+    let mut total = Value::new(0.0);
+    for (row, &target) in x.iter().zip(y) {
+        let mut h: Vec<Value> = row.iter().map(|&v| Value::new(v)).collect();
+        for (layer, ((w, b), &(_, _, inp, out))) in params.iter().zip(weights).enumerate() {
+            h = (0..out)
+                .map(|j| {
+                    let z = (0..inp).fold(b[j].clone(), |acc, i| acc + &w[j * inp + i] * &h[i]);
+                    if layer + 1 < weights.len() {
+                        z.relu()
+                    } else {
+                        z
+                    }
+                })
+                .collect();
+        }
+        let log_total = h.iter().fold(Value::new(0.0), |acc, z| acc + z.exp()).ln();
+        total = total + (log_total - &h[target]);
+    }
+    (total / y.len() as f64, params)
+}
+
+#[test]
+fn tensor_engine_matches_scalar_engine() {
+    let mut rng = Rng::new(5);
+    let net = Mlp::new(&[3, 5, 4], &mut rng);
+    let x = Tensor::rand(&[6, 3], -1.0, 1.0, &mut rng);
+    let y = vec![0, 3, 1, 2, 2, 0];
+
+    let loss = net.forward(&Var::constant(x.clone())).cross_entropy(&y);
+    loss.backward();
+
+    let weights: Vec<_> = net
+        .layers
+        .iter()
+        .map(|l| {
+            let s = l.weight.shape();
+            let w = l.weight.value().to_vec().iter().map(|&v| v as f64).collect();
+            let b = l.bias.value().to_vec().iter().map(|&v| v as f64).collect();
+            (w, b, s[1], s[0])
+        })
+        .collect();
+    let xs: Vec<Vec<f64>> = x.to_vec().chunks(3).map(|r| r.iter().map(|&v| v as f64).collect()).collect();
+    let (sloss, sparams) = scalar_mlp_loss(&weights, &xs, &y);
+    sloss.backward();
+
+    assert!(close(loss.value().item(), sloss.data() as f32, 1e-5), "losses differ");
+    for (layer, (w, b)) in net.layers.iter().zip(&sparams) {
+        let want_w: Vec<f32> = w.iter().map(|v| v.grad() as f32).collect();
+        let want_b: Vec<f32> = b.iter().map(|v| v.grad() as f32).collect();
+        assert_all_close(&layer.weight.grad().unwrap().to_vec(), &want_w, 1e-4, "weight grad");
+        assert_all_close(&layer.bias.grad().unwrap().to_vec(), &want_b, 1e-4, "bias grad");
+    }
+}
+
+// ---------- 3. fuzzing ----------
+
+fn random_shape(rng: &mut Rng) -> Vec<usize> {
+    let dims = 1 + (rng.next_u64() % 3) as usize;
+    (0..dims).map(|_| 1 + (rng.next_u64() % 4) as usize).collect()
+}
+
+/// A shape that broadcasts to `full`: drop some leading dims, set some sizes to 1.
+fn broadcastable_to(full: &[usize], rng: &mut Rng) -> Vec<usize> {
+    let drop = (rng.next_u64() % full.len() as u64) as usize;
+    full[drop..].iter().map(|&n| if rng.next_u64() % 3 == 0 { 1 } else { n }).collect()
+}
+
+#[test]
+fn fuzz_broadcasting_and_views() {
+    let mut rng = Rng::new(2026);
+    for case in 0..300 {
+        let full = random_shape(&mut rng);
+        let b_shape = broadcastable_to(&full, &mut rng);
+        let op = rng.next_u64() % 4;
+        // Half the time the first input arrives transposed: stored with its last two dims
+        // swapped and viewed back with transpose, so the ops see a non-contiguous tensor.
+        let transposed = full.len() >= 2 && rng.next_u64() % 2 == 0;
+        let n = full.len();
+        let mut a_stored = full.clone();
+        if transposed {
+            a_stored.swap(n - 2, n - 1);
+        }
+        let a = Tensor::rand(&a_stored, -1.0, 1.0, &mut rng);
+        let b = if op == 3 { Tensor::rand(&b_shape, 0.5, 2.0, &mut rng) } else { Tensor::rand(&b_shape, -1.0, 1.0, &mut rng) };
+        // Random fixed weights, so each output element matters differently.
+        let weights = Var::constant(Tensor::rand(&full, -1.0, 1.0, &mut rng));
+
+        let f = move |v: &[Var]| {
+            let a = if transposed { v[0].transpose(n - 2, n - 1) } else { v[0].clone() };
+            let y = match op {
+                0 => &a + &v[1],
+                1 => &a - &v[1],
+                2 => &a * &v[1],
+                _ => &a / &v[1],
+            };
+            (&y * &weights).sum()
+        };
+        let err = gradcheck(f, &[a, b]);
+        assert!(err < 5e-4, "case {case}: op {op}, shapes {full:?} and {b_shape:?}, transposed {transposed}: error {err}");
+    }
+}
+
+// ---------- 4. numerics ----------
+
+#[test]
+fn pairwise_sum_stays_accurate_where_left_to_right_fails() {
+    let xs = vec![0.1f32; 1 << 24]; // 16,777,216 copies
+    let truth = 0.1f64 * (1u64 << 24) as f64; // 1,677,721.6
+    let left_to_right: f32 = xs.iter().fold(0.0, |acc, x| acc + x);
+    let pairs = pairwise_sum(&xs);
+    let err = |v: f32| ((v as f64 - truth) / truth).abs();
+    assert!(err(left_to_right) > 0.1, "left to right was unexpectedly fine: {left_to_right}");
+    assert!(err(pairs) < 1e-6, "pairwise sum off by {}", err(pairs));
+}
+
+#[test]
+fn f32_runs_out_of_digits() {
+    // f32 keeps about 7 significant digits. Past 2^24, adding 1 does nothing at all.
+    let big = 16_777_216f32; // 2^24
+    assert_eq!(big + 1.0, big);
+    // And 0.1 isn't stored exactly, so ten of them don't make exactly 1.
+    let ten: f32 = (0..10).map(|_| 0.1f32).fold(0.0, |a, b| a + b);
+    assert_ne!(ten, 1.0);
+}

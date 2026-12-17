@@ -20,7 +20,7 @@ cargo run --release --example spiral   # lesson 4: a real training loop on tenso
 | 2 | Broadcasting and element-wise math | `src/tensor.rs` | done |
 | 3 | Autograd on single numbers, plus a tiny net that learns XOR | `src/scalar.rs` | done |
 | 4 | Autograd on tensors, layers, optimizers (SGD, AdamW) | `src/autograd.rs`, `src/nn.rs`, `src/optim.rs` | done |
-| 5 | Gradient checks against real PyTorch | | next |
+| 5 | Is it right? Gradient checks four ways (PyTorch comparison still to come) | `tests/lesson5.rs` | done |
 | 6 | A small transformer, then the `../grok.py` experiment: does it find clock arithmetic too? | | |
 | 7 | Speed: a fast matmul, then a Metal GPU kernel | | |
 
@@ -87,6 +87,25 @@ The spiral example (`cargo run --release --example spiral`) shows it end to end.
 network separates three interleaved spirals, from 39% to 99.3% accuracy, in 501 steps and about
 0.3 seconds. The starting loss is 1.098, which is ln 3: pure guessing among 3 classes, as it should be.
 Training is bit-for-bit repeatable: same seed, same final loss to the last bit (tested).
+
+### Lesson 5: is it actually right?
+PyTorch isn't on the Mini yet, so lesson 5 checks burst four independent ways. Each can miss
+things the others catch:
+1. **Answers worked out on paper**: cross-entropy of a blank guess (ln 3), matmul gradients,
+   two AdamW steps (1 → 0.899 → 0.798101).
+2. **Two engines agree.** Lesson 3's engine (one number at a time, 64-bit, itself checked
+   against nudging) and lesson 4's engine (tensors, 32-bit) compute the same network's gradients.
+   Different code, same answers to 4 decimal places.
+3. **Fuzzing**: 300 random shapes, broadcasts and transposed views, each checked by nudging.
+   Shape bugs hide in the cases nobody writes by hand.
+4. **Numerics**: where 32-bit floats themselves go wrong. Past 16,777,216, adding 1 does
+   nothing, and ten 0.1s don't make exactly 1. Adding 16.7 million 0.1s left to right comes out
+   **25% too high**. Adding in pairs (what `Tensor::sum` now does, like PyTorch's CPU sum) is
+   within 0.0001%. The grouping is also why the same sum differs in its last digits between CPU
+   and GPU.
+
+The comparison against real PyTorch (same inputs, compare every number) is still to do, once
+PyTorch is installed.
 
 ## What it should be good at that PyTorch isn't (later lessons)
 - **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit

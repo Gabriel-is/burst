@@ -57,6 +57,21 @@ pub fn broadcast_shapes(a: &[usize], b: &[usize]) -> Vec<usize> {
         .collect()
 }
 
+/// Add numbers by splitting the list in half, summing each half, then adding the two.
+///
+/// Adding left to right in f32 goes wrong for long lists: once the running total is big, each
+/// small number is rounded away. 16.7 million copies of 0.1 should total 1,677,721.6; left to
+/// right gives about 2,097,152, which is 25% off. Pairs keep the partial sums similar in size,
+/// so the error grows like log(n) instead of n. PyTorch's CPU sum does a version of this. It's
+/// also why the same sum can differ in the last digits between CPU and GPU: different grouping.
+pub fn pairwise_sum(xs: &[f32]) -> f32 {
+    if xs.len() <= 8 {
+        return xs.iter().sum();
+    }
+    let mid = xs.len() / 2;
+    pairwise_sum(&xs[..mid]) + pairwise_sum(&xs[mid..])
+}
+
 impl Tensor {
     // ---------- making tensors ----------
 
@@ -355,9 +370,9 @@ impl Tensor {
         self.zip_with(other, |x, y| x / y)
     }
 
-    /// Sum of every element.
+    /// Sum of every element, added in pairs (see [`pairwise_sum`]).
     pub fn sum(&self) -> f32 {
-        self.to_vec().iter().sum()
+        pairwise_sum(&self.to_vec())
     }
 
     /// Add up along one dimension, keeping it as size 1 (PyTorch's sum(dim, keepdim=True)).
