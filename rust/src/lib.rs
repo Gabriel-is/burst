@@ -9,12 +9,14 @@
 //! - [`metal`]: lesson 7b, the same matmul on the Mac GPU through Metal (macOS only).
 //! - [`moe`]: lesson 8, a tiny mixture of experts with hard routing (for Starlab / Cone).
 //! - [`evolve`]: lesson 9, a population of tiny nets evolved without gradients, run as one batch (for Lifelab).
+//! - [`exact`]: lesson 10, exact arithmetic mod a prime, and law checks on operation tables (for Mathlab).
 //! - [`data`]: small seeded toy datasets.
 //! - [`rng`]: a seeded random number generator, so every run is reproducible.
 
 pub mod autograd;
 pub mod data;
 pub mod evolve;
+pub mod exact;
 pub mod grok;
 pub mod kernels;
 #[cfg(target_os = "macos")]

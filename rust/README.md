@@ -14,6 +14,7 @@ cargo run --release --example grok     # lesson 6: the grokking experiment (abou
 cargo run --release --example bench    # lesson 7: lesson 1 loop vs CPU kernel vs Metal GPU
 cargo run --release --example moe -- switch 1.0   # lesson 8: experts vs a dense MLP
 cargo run --release --example evolve   # lesson 9: evolve XOR, then 4,096 nets one by one vs batched
+cargo run --release --example exact    # lesson 10: exact law checks on operation tables
 ```
 
 ## Lessons
@@ -29,6 +30,7 @@ cargo run --release --example evolve   # lesson 9: evolve XOR, then 4,096 nets o
 | 7 | Speed: a fast CPU matmul, then the same on the GPU through Metal | `src/kernels.rs`, `src/metal.rs` | done |
 | 8 | A tiny mixture of experts, for Starlab / Cone | `src/moe.rs`, `tests/lesson8.rs` | done |
 | 9 | Evolution without gradients: a population of tiny nets run as one batch, for Lifelab / Genesis | `src/evolve.rs`, `tests/lesson9.rs` | done |
+| 10 | Exact arithmetic mod a prime, and law checks on operation tables, for Mathlab | `src/exact.rs`, `tests/lesson10.rs` | done |
 
 ### Lesson 1: a tensor is a flat list plus a rule for reading it
 A tensor isn't a grid of numbers. It's **one flat buffer** plus a **shape** and **strides**.
@@ -236,10 +238,57 @@ of 31 runs, with the grokking runs going in the background (so the times wobble 
 | plain Rust loops, no tensors | 1.2 ms | 2.9x to 3.2x faster |
 
 The gap is smaller than you'd see in PyTorch, and that's a finding too. burst's fixed cost per
-op is only about 0.07 to 0.1 µs (mostly a small memory allocation), so here the math dominates, mostly the
-131,072 tanh calls. PyTorch's cost per op is much larger (not measured here: PyTorch isn't
+op is only about 0.07 to 0.1 µs (mostly a small memory allocation), so here the math
+dominates, mostly the 131,072 tanh calls. PyTorch's cost per op is much larger (not measured here: PyTorch isn't
 installed on the Mini), so batching matters even more there. Plain loops with no tensors at all
 are fastest, which is the point made below about Lifelab.
+
+### Lesson 10: exact arithmetic (for Mathlab)
+Mathlab studies **operation tables**: a set {0, ..., n-1} with a table saying what a ⊛ b is.
+(A set with such a table is called a **magma**.) Questions like "is it associative?" have exact
+yes-or-no answers, so float rounding is not acceptable (`src/exact.rs`).
+
+**Arithmetic mod p.** Keep only the remainder after dividing by a prime p, like a clock with p
+hours. Every number stays in 0..p, so nothing rounds. `ModTensor` holds whole numbers mod p with
+add, subtract, multiply and matmul. Because p is prime, every number except 0 has an
+**inverse** (a number to multiply by to get 1). **Fermat's little theorem** says a^(p-1) ≡ 1
+(mod p), so a^(p-2) is a's inverse. With inverses you can divide, so `solve` does Gaussian
+elimination exactly: 3x + 5y = 1, 2x + 7y = 4 (mod 97) gives x = 87, y = 45. A random 12 × 12
+system mod 97 comes back with exactly the planted answer (tested 20 times).
+
+**Edge: PyTorch's matmul and solve are built for floats.** It has integer tensors but no
+arithmetic mod p, and f32 can't hold every whole number past 2^24 = 16,777,216. Measured
+(`tests/lesson10.rs`): a 16 × 64 times 64 × 16 matmul of integers below 2^20 (each stored
+exactly in f32) got **all 256 entries wrong** in f32, the worst by 6,278,281. The mod-p version
+matched a 128-bit exact answer in every entry. In the example, one dot product of 64 pairs of
+numbers near a million came out 13,807,264 too high in f32 (361,877,804,679,168 instead of
+361,877,790,871,904).
+
+**Law checks.** Each check tries every case and, if the law fails, returns one case that breaks it
+(a **counterexample**). The tests then confirm each counterexample really does break the law.
+- **Associative**: (a ⊛ b) ⊛ c = a ⊛ (b ⊛ c) for all a, b, c (n³ cases).
+- **Commutative**: a ⊛ b = b ⊛ a for all a, b.
+- **Identity**: some e with e ⊛ x = x ⊛ e = x for every x (like 0 for +).
+- **Inverses**: every a has a b with a ⊛ b = b ⊛ a = e.
+- A table with all of these except commutativity is a **group**.
+
+From `cargo run --release --example exact`:
+
+| table | associative | commutative | identity | inverses |
+|---|---|---|---|---|
+| (2a + 3b) mod 97 (the grokking law) | no: (0⊛0)⊛1 = 3, 0⊛(0⊛1) = 9 | no: 0⊛1 = 3, 1⊛0 = 2 | no | no |
+| (2a + 3b) mod 2 | **yes** | no | no | no |
+| (a + b) mod 97 | yes | yes | 0 | yes (a group) |
+| a · b mod 7 | yes | yes | 1 | no: 0 has none |
+| (a - b) mod 5 | no | no | no | no |
+| shuffles of 3 things | yes | no: 1⊛2 = 4, 2⊛1 = 3 | yes | yes (a group) |
+
+The grokking law worked through, both checked for every n from 1 to 40:
+- a ⊛ b − b ⊛ a = b − a, so it's **commutative only when 2 ≡ 3 (mod n)**, which means n = 1.
+- (a ⊛ b) ⊛ c = 4a + 6b + 3c but a ⊛ (b ⊛ c) = 2a + 6b + 9c. These agree for all a, c only
+  when n divides 2. So it's **not associative, except mod 1 and mod 2**. Mod 2 it is: 2a + 3b
+  is just b there, and "return the right input" is associative. The test caught this; the
+  first draft of the claim said "never associative".
 
 ## What it should be good at that PyTorch isn't (later lessons)
 - **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit
@@ -259,6 +308,7 @@ are fastest, which is the point made below about Lifelab.
 - **gradient**: how much the output moves when you nudge this number. Training moves numbers against it.
 - **constant / parameter**: constants (data, answers) never get gradients; parameters do, and
   only operations that touch a parameter get recorded in the graph.
+- **mod p**: keep only the remainder after dividing by p. 9 mod 7 = 2. "a ≡ b (mod p)" means a and b leave the same remainder.
 - **fitness**: in evolution, a network's score on the task. Selection favours higher fitness.
 - **logits**: a network's raw scores per class, before softmax turns them into probabilities.
 - **cross-entropy**: the loss for classification: minus the log of the probability given to the right answer.
