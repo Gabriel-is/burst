@@ -11,7 +11,7 @@ cargo test                    # all the checks
 cargo run --example xor       # lesson 3: a tiny network learns XOR
 cargo run --release --example spiral   # lesson 4: a real training loop on tensors
 cargo run --release --example grok     # lesson 6: the grokking experiment (about 1.5 hours)
-cargo run --release --example bench    # lesson 7: naive vs fast matrix multiply
+cargo run --release --example bench    # lesson 7: lesson 1 loop vs CPU kernel vs Metal GPU
 cargo run --release --example moe -- switch 1.0   # lesson 8: experts vs a dense MLP
 ```
 
@@ -25,7 +25,7 @@ cargo run --release --example moe -- switch 1.0   # lesson 8: experts vs a dense
 | 4 | Autograd on tensors, layers, optimizers (SGD, AdamW) | `src/autograd.rs`, `src/nn.rs`, `src/optim.rs` | done |
 | 5 | Is it right? Gradient checks four ways (PyTorch comparison still to come) | `tests/lesson5.rs` | done |
 | 6 | Attention, a small transformer, then the `../grok.py` experiment: does it find clock arithmetic too? | `src/grok.rs`, `tests/lesson6.rs` | built; full run in progress |
-| 7 | Speed: a fast matmul (done), then a Metal GPU kernel | `src/kernels.rs` | CPU done |
+| 7 | Speed: a fast CPU matmul, then the same on the GPU through Metal | `src/kernels.rs`, `src/metal.rs` | done |
 | 8 | A tiny mixture of experts, for Starlab / Cone | `src/moe.rs`, `tests/lesson8.rs` | done |
 
 ### Lesson 1: a tensor is a flat list plus a rule for reading it
@@ -155,8 +155,30 @@ Matrix multiply, from `cargo run --release --example bench` (measured with other
 | 1024 × 1024 | 1.1 GFLOP/s | 94 GFLOP/s | 87x |
 
 Both give exactly the same numbers (largest difference 0), because both add in the same order.
-The grokking step went from 2.5 s to 0.12 s (20x). Next in lesson 7: the same matmul as a Metal
-GPU kernel.
+The grokking step went from 2.5 s to 0.12 s (20x).
+
+**On the GPU (lesson 7b, `src/metal.rs`).** Metal is an Objective-C API, and every Objective-C
+call is really a C function call (`objc_msgSend`), so Rust can drive it with no libraries.
+The kernel splits the output into 16 × 16 tiles, one group of 256 threads per tile. Each
+group copies a tile of A and a tile of B into fast on-chip memory, waits for all its threads,
+multiplies, and moves along. Every number fetched from main memory gets used 16 times.
+
+| size | lesson 1 loop | CPU kernel | GPU (Metal) |
+|---|---|---|---|
+| 128 × 128 | 2.0 GFLOP/s | 16 GFLOP/s | 6.4 GFLOP/s (too small: the setup costs more than the work) |
+| 512 × 512 | 1.2 | 74 | 89 |
+| 1024 × 1024 | 1.0 | 148 | 298 |
+| 2048 × 2048 | too slow | 156 | **605** (about 600x the lesson 1 loop) |
+
+(These include copying the data to the GPU and back, and were measured with the grokking runs
+going in the background.) The GPU gives the same answer every run (tested to the bit), but not
+the CPU's answer: the largest difference was 0.00003. It uses fused multiply-add, which rounds
+once where the CPU rounds twice. So CPU and GPU results need a tolerance to compare, which is
+exactly what happens with PyTorch on CPU vs CUDA.
+
+Not done yet: tensors don't pick the GPU automatically. A training step would have to keep its
+data on the GPU between ops to really benefit; copying back and forth for every matmul wastes most
+of the gain.
 
 ### Lesson 8: a tiny mixture of experts (for Starlab / Cone)
 Instead of one MLP, keep several small ones ("experts") and a router that sends each token to
