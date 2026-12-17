@@ -21,6 +21,7 @@
 
 use crate::autograd::Var;
 use crate::nn::{Attention, Embedding, Linear};
+use crate::regularise::Dropout;
 use crate::rng::Rng;
 use crate::tensor::Tensor;
 
@@ -268,6 +269,16 @@ impl Block {
         &x + &self.proj.forward(&h)
     }
 
+    /// Lesson 15: the same block with dropout where nanoGPT puts it: on the attention weights,
+    /// on attention's output just before it is added back (`resid_dropout`), and on the MLP's
+    /// output just before it is added back. The residual path itself is never dropped.
+    pub fn forward_dropout(&self, x: &Var, drop: &Dropout) -> Var {
+        let a = self.att.forward_causal_dropout(&self.ln1.forward(x), drop);
+        let x = x + &drop.apply(&a);
+        let h = self.fc.forward(&self.ln2.forward(&x)).gelu();
+        &x + &drop.apply(&self.proj.forward(&h))
+    }
+
     pub fn parameters(&self) -> Vec<Var> {
         [self.ln1.parameters(), self.att.parameters(), self.ln2.parameters(), self.fc.parameters(), self.proj.parameters()].concat()
     }
@@ -295,6 +306,8 @@ pub struct Gpt {
     pub ln_f: LayerNorm,
     /// None when tied: the logits are then h · tokᵀ.
     pub head: Option<Linear>,
+    /// Lesson 15: dropout (p = 0, off, unless set with [`Gpt::set_dropout`]).
+    pub drop: Dropout,
 }
 
 impl Gpt {
@@ -303,7 +316,18 @@ impl Gpt {
         let pos = Embedding::new(cfg.ctx, cfg.width, rng).weight;
         let blocks = (0..cfg.layers).map(|_| Block::new(cfg.width, cfg.heads, rng)).collect();
         let head = (!cfg.tied).then(|| Linear::new(cfg.width, cfg.vocab, rng));
-        Gpt { cfg, tok, pos, blocks, ln_f: LayerNorm::new(cfg.width), head }
+        Gpt { cfg, tok, pos, blocks, ln_f: LayerNorm::new(cfg.width), head, drop: Dropout::off() }
+    }
+
+    /// Lesson 15: turn on dropout with probability p, its masks drawn from a stream seeded
+    /// with `seed`. p = 0 turns it off.
+    pub fn set_dropout(&mut self, p: f32, seed: u64) {
+        self.drop = Dropout::new(p, seed);
+    }
+
+    /// PyTorch's `model.train()` (true) and `model.eval()` (false). Only dropout cares.
+    pub fn set_training(&self, on: bool) {
+        self.drop.set_training(on);
     }
 
     /// ids: a [batch, len] grid of tokens, row by row (len ≤ ctx). Returns logits
@@ -311,9 +335,11 @@ impl Gpt {
     pub fn forward(&self, ids: &[usize], batch: usize, len: usize) -> Var {
         assert!(len <= self.cfg.ctx, "{len} tokens, but the model only has {} positions", self.cfg.ctx);
         let w = self.cfg.width;
-        let mut x = &self.tok.forward(ids, batch, len) + &self.pos.narrow(0, 0, len);
+        // Dropout (lesson 15) also goes on the token + position vectors, as nanoGPT's
+        // `transformer.drop`. With dropout off, every apply hands back its input unchanged.
+        let mut x = self.drop.apply(&(&self.tok.forward(ids, batch, len) + &self.pos.narrow(0, 0, len)));
         for b in &self.blocks {
-            x = b.forward(&x);
+            x = b.forward_dropout(&x, &self.drop);
         }
         let h = self.ln_f.forward(&x).reshape(&[batch * len, w]);
         match &self.head {
@@ -398,8 +424,11 @@ pub fn random_windows(data: &[usize], len: usize, batch: usize, rng: &mut Rng) -
 }
 
 /// Average bits per token over the given window starts (each window: `len` inputs, `len`
-/// targets), run `chunk` windows at a time. Bits = nats / ln 2.
+/// targets), run `chunk` windows at a time. Bits = nats / ln 2. Runs in eval mode (no
+/// dropout) and puts the mode back afterwards.
 pub fn bits_per_token(model: &Gpt, data: &[usize], starts: &[usize], len: usize, chunk: usize) -> f64 {
+    let was = model.drop.training();
+    model.set_training(false);
     let mut total = 0.0f64;
     for group in starts.chunks(chunk) {
         let (mut x, mut y) = (Vec::new(), Vec::new());
@@ -410,6 +439,7 @@ pub fn bits_per_token(model: &Gpt, data: &[usize], starts: &[usize], len: usize,
         let loss = model.loss(&x, &y, group.len(), len).value().item() as f64;
         total += loss * (group.len() * len) as f64;
     }
+    model.set_training(was);
     total / (starts.len() * len) as f64 / std::f64::consts::LN_2
 }
 
@@ -457,6 +487,8 @@ pub fn bigram_bits(train: &[usize], eval: &[usize], vocab: usize, k: f64) -> f64
 /// high flattens it. Same seed, same text. Returns prompt + the new tokens.
 pub fn sample(model: &Gpt, prompt: &[usize], n: usize, temperature: f32, rng: &mut Rng) -> Vec<usize> {
     assert!(!prompt.is_empty(), "sampling needs at least one token to start from");
+    let was = model.drop.training();
+    model.set_training(false); // sampling is always in eval mode
     let mut ids = prompt.to_vec();
     let v = model.cfg.vocab;
     for _ in 0..n {
@@ -481,5 +513,6 @@ pub fn sample(model: &Gpt, prompt: &[usize], n: usize, temperature: f32, rng: &m
         };
         ids.push(next);
     }
+    model.set_training(was);
     ids
 }

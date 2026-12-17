@@ -61,6 +61,8 @@ pub struct AdamW {
     pub betas: (f32, f32),
     pub eps: f32,
     pub weight_decay: f32,
+    /// Which parameters weight decay touches (all of them unless [`AdamW::decay_matrices_only`]).
+    decay: Vec<bool>,
     m: Vec<Tensor>,
     v: Vec<Tensor>,
     t: i32,
@@ -71,7 +73,17 @@ impl AdamW {
     pub fn new(params: Vec<Var>, lr: f32) -> AdamW {
         let m = params.iter().map(|p| Tensor::zeros(&p.shape())).collect::<Vec<_>>();
         let v = m.clone();
-        AdamW { params, lr, betas: (0.9, 0.999), eps: 1e-8, weight_decay: 0.01, m, v, t: 0 }
+        let decay = vec![true; params.len()];
+        AdamW { params, lr, betas: (0.9, 0.999), eps: 1e-8, weight_decay: 0.01, decay, m, v, t: 0 }
+    }
+
+    /// Lesson 15: decay only the parameters with 2 or more dimensions (matmul weights and
+    /// embedding tables), not biases or LayerNorm's scale and shift. nanoGPT and most GPT
+    /// training does this with two PyTorch parameter groups. PyTorch's plain
+    /// `AdamW(model.parameters())` decays everything, which is what lesson 14 did.
+    pub fn decay_matrices_only(mut self) -> AdamW {
+        self.decay = self.params.iter().map(|p| p.shape().len() >= 2).collect();
+        self
     }
 }
 
@@ -83,6 +95,7 @@ impl Optimizer for AdamW {
         let (fix1, fix2) = (1.0 - b1.powi(self.t), 1.0 - b2.powi(self.t));
         for (i, p) in self.params.iter().enumerate() {
             // Decoupled weight decay: applies even when this step has no gradient for p.
+            let wd = if self.decay[i] { wd } else { 0.0 };
             let decayed = p.value().map(|x| x * (1.0 - lr * wd));
             let Some(g) = p.grad() else {
                 p.set_value(decayed);

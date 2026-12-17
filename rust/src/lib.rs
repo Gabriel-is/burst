@@ -16,6 +16,8 @@
 //!   step's time goes.
 //! - [`gpt`]: lesson 14, a small GPT: LayerNorm, GELU, the causal mask, pre-norm blocks, and
 //!   character-level training with baselines and sampling.
+//! - [`regularise`]: lesson 15, dropout (with a train/eval switch), early stopping and GPT-2's
+//!   starting values, against lesson 14's overfitting.
 //! - [`data`]: small seeded toy datasets.
 //! - [`rng`]: a seeded random number generator, so every run is reproducible.
 
@@ -34,6 +36,7 @@ pub mod nn;
 pub mod optim;
 pub mod precision;
 pub mod profile;
+pub mod regularise;
 pub mod rng;
 pub mod scalar;
 pub mod tensor;

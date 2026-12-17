@@ -21,6 +21,7 @@ cargo run --release --example gpu_train      # lesson 13: a grokking step, CPU v
 cargo run --release --example gpu_train -- 512 4 3   # lesson 13 at width 512 (about 30 s)
 cargo run --release --example gpt            # lesson 14: a small GPT on this repo's text (about 3 minutes)
 cargo run --release --example gpt -- 1500 gpu   # the same with the matmuls on the GPU (about 2.5 minutes)
+cargo run --release --example regularise -- 1500 gpu 10   # lesson 15: 10 ways to fight overfitting, all at once (about 5.5 minutes)
 ```
 
 ## Lessons
@@ -41,6 +42,7 @@ cargo run --release --example gpt -- 1500 gpu   # the same with the matmuls on t
 | 12 | Low precision: bf16 and fp16 in software, vanishing updates, gradient underflow, loss scaling | `src/precision.rs`, `tests/lesson12.rs` | done |
 | 13 | Training on the GPU: every matmul on Metal, a profiler, and where a step's time really goes | `src/device.rs`, `src/profile.rs`, `src/metal.rs`, `tests/lesson13.rs` | done: 1.7x at width 128, 2.6x at width 512 |
 | 14 | A small GPT: LayerNorm, GELU, the causal mask, pre-norm blocks, character-level training and sampling | `src/gpt.rs`, `tests/lesson14.rs`, `examples/gpt.rs` | done: 2.62 bits per character held out, against 3.81 for a bigram |
+| 15 | Fighting overfitting: dropout with a train/eval switch, early stopping, weight decay, GPT-2's starting values | `src/regularise.rs`, `tests/lesson15.rs`, `examples/regularise.rs` | done: dropout 0.2 takes held-out from 2.62 to 2.42 bits per character |
 
 ### Lesson 1: a tensor is a flat list plus a rule for reading it
 A tensor isn't a grid of numbers. It's **one flat buffer** plus a **shape** and **strides**.
@@ -717,6 +719,132 @@ What it shows:
 - Times are on a shared, loaded machine (load average 5 to 7.6 on 12 cores), so expect them to
   wobble.
 
+### Lesson 15: fighting overfitting
+Lesson 14's GPT was best on held-out text at step 900 (2.623 bits per character), then got
+worse (2.986 at step 1,500) while its training loss kept falling. It was memorising its 72,000
+training characters. This lesson tries the standard fixes and measures each one
+(`src/regularise.rs`).
+
+**Dropout**, as PyTorch's `nn.Dropout` does it. In training, each number is set to 0 with
+chance p, and the numbers that survive are multiplied by 1/(1 − p). That second part is
+"inverted" dropout: on average each number is unchanged, so nothing needs rescaling later.
+In eval mode (`model.set_training(false)`, PyTorch's `model.eval()`) dropout does nothing at
+all: the input comes back as it was, no op is recorded and no random numbers are drawn.
+Evaluation and sampling switch to eval mode by themselves and switch back after. The masks come
+from a seeded random stream owned by the model, so a run with dropout repeats bit for bit.
+p = 1 gives all zeros, as in PyTorch.
+
+Where it goes. `../gpt.py` has no dropout, so the places are nanoGPT's (Karpathy's GPT-2 in
+PyTorch), all with the same p:
+1. on the token + position vectors, before the first block (`transformer.drop`);
+2. on the attention weights, after softmax and before they mix the values (`attn_dropout`), so
+   each position sees a random subset of the earlier ones;
+3. on attention's output, just before it is added back into the residual stream (`resid_dropout`);
+4. on the MLP's output, just before it is added back.
+
+The residual stream itself is never dropped: x + dropout(f(x)), not dropout(x + f(x)).
+
+**Early stopping**: save a copy of every parameter at each new best held-out score
+(`Checkpoint`), and put the best one back at the end. The example also reports where a
+"patient" stop would have quit: after 3 evaluations (300 steps) without a new best.
+
+**Weight decay**: AdamW multiplies every weight by 1 − lr · wd each step. Lesson 14 used
+PyTorch's default, wd 0.01 on every parameter. GPT training usually decays only the matrices
+(matmul weights and embedding tables), not biases or LayerNorm's scale and shift;
+`AdamW::decay_matrices_only()` does that.
+
+**GPT-2's starting values** (`gpt2_init`, as nanoGPT writes them): every weight and both
+embedding tables normal with spread 0.02, biases 0, LayerNorm left at 1 and 0. The two layers
+in each block that add into the residual stream (attention's output and the MLP's second
+Linear) get 0.02 / √(2 · layers), here 0.0071. Each block adds two things to the stream; adding
+2 · layers independent numbers grows the spread by √(2 · layers), and this cancels it.
+
+**The run.** `cargo run --release --example regularise -- 1500 gpu 10`: lesson 14's model,
+text, split, seeds and training windows, so the only difference is the setting. Ten settings
+train at once, one thread each, every matmul on the GPU. That took 5.4 minutes, against about
+2.3 for one run alone in lesson 14: ten at once is about 4x the throughput, because each run's
+element-wise work is one CPU thread and ten runs keep ten cores busy. The machine is shared and
+was loaded (load average 3 to 15 on 12 cores, 31 for a moment while I timed the CPU), so the
+times wobble. Setting A reproduces lesson 14's numbers exactly (2.623 at step 900, 2.986 at
+1,500). Held-out bits per character:
+
+| | setting | start | best (step) | step 1,500 | train at 1,500 | gap |
+|---|---|---|---|---|---|---|
+| A | lesson 14 as it was (decay 0.01 on everything) | 6.893 | 2.623 (900) | 2.986 | 1.185 | 1.80 |
+| B | dropout 0.1 | 6.893 | 2.495 (1,500) | 2.495 | 1.739 | 0.76 |
+| C | dropout 0.2 | 6.893 | 2.584 (1,500) | 2.584 | 2.052 | 0.53 |
+| D | dropout 0.3 | 6.893 | 2.734 (1,500) | 2.734 | 2.314 | 0.42 |
+| E | no weight decay | 6.893 | 2.624 (900) | 2.985 | 1.179 | 1.81 |
+| F | decay 0.1, matrices only | 6.893 | 2.625 (900) | 2.980 | 1.169 | 1.81 |
+| G | decay 1.0, matrices only | 6.893 | 2.608 (1,100) | 2.707 | 1.449 | 1.26 |
+| H | GPT-2 init | 6.678 | 2.612 (1,100) | 2.726 | 1.484 | 1.24 |
+| I | GPT-2 init, tied head | 6.673 | 2.668 (1,100) | 2.817 | 1.360 | 1.46 |
+| J | GPT-2 init, dropout 0.2, decay 0.1 matrices | 6.678 | 2.641 (1,500) | 2.641 | 2.190 | 0.45 |
+
+"Gap" is held-out minus train at the end: how much the model knows about its training text
+that doesn't carry over. The dropout runs were still improving at step 1,500, so they ran again
+to 3,000 steps (`-- 3000 gpu 4 128 4 BCDJ`, 8.3 minutes; their first 1,500 steps matched the
+first run to every printed digit):
+
+| | setting | best (step) | step 3,000 | train at 3,000 | gap |
+|---|---|---|---|---|---|
+| B | dropout 0.1 | 2.448 (1,900) | 2.528 | 1.196 | 1.33 |
+| C | dropout 0.2 | **2.419** (3,000) | 2.419 | 1.568 | 0.85 |
+| D | dropout 0.3 | 2.489 (3,000) | 2.489 | 1.854 | 0.64 |
+| J | GPT-2 init, dropout 0.2, decay 0.1 matrices | **2.416** (3,000) | 2.416 | 1.648 | 0.77 |
+
+What it shows:
+- **Dropout is the fix that works.** 0.1 beats lesson 14's best by 0.13 bits per character by
+  step 1,500 and by 0.18 at its own best (2.448, step 1,900), then it too starts to overfit.
+  0.2 learns slower but reaches 2.419 at step 3,000, 0.2 bits better than lesson 14, and was
+  still falling. 0.3 is slower again (2.489 at 3,000). The more you drop, the slower it learns
+  and the later it overfits: the gap at step 1,500 shrinks from 1.80 (none) to 0.76, 0.53 and
+  0.42. The cost: about 4% more time per step (325 s against 313 for the whole run).
+- **Early stopping is free and keeps lesson 14's best.** It turns A's 2.986 back into 2.623 at
+  no cost, and the patient version would have stopped at step 1,200 and saved a fifth of the
+  run. It doesn't make the model any better than its best moment, which dropout does. Every
+  restored checkpoint re-scored exactly its best number (the example checks this).
+- **Weight decay at the usual strengths does nothing here.** None, 0.01 on everything and 0.1
+  on matrices only all give 2.62 at step 900 and 2.98 at 1,500, within 0.006 of each other.
+  The reason is arithmetic: at lr 1e-3, decay 0.1 shrinks a weight by (1 − 1e-4)^1,500 = 0.86
+  over the whole run, while AdamW moves each weight by about lr every step. Only decay 1.0
+  (shrinking by 0.22 over the run) shows anything: best 2.608 a little later, and much less
+  damage by the end (2.707). It slows the memorising; it doesn't stop it.
+- **GPT-2's start helps a bit on its own** (best 2.612 at step 1,100, and 2.726 at the end, not
+  2.986), but it is not a regulariser: it overfits too, just later.
+- **The tied head is fixed from the start, but still loses.** With spread 0.02 the tied head's
+  first loss is 6.673 bits per character, a hair from pure guessing (6.658), not lesson 14's
+  120. But tied is still behind untied: 2.668 against 2.612 (both GPT-2 start), and lesson 14's
+  tied run with PyTorch's start was 2.847 at step 1,500. One table doing two jobs, reading
+  characters in and scoring them out, costs this small model more than the 13,000 numbers it
+  saves.
+- **The nanoGPT recipe (J) wins by a hair, eventually.** GPT-2 start + dropout 0.2 + decay 0.1
+  is slowest early (2.960 at step 900, against 2.820 for C) and reaches 2.416 at step 3,000,
+  level with dropout alone (2.419). Within that noise, the dropout did the work.
+
+**Is it right?** (`tests/lesson15.rs`, 11 tests, about 0.02 s together):
+- **Dropout keeps the expected value**: on 200,000 numbers for p = 0.1, 0.3, 0.5 and 0.9, the
+  sum of the outputs is within 5 spreads of the sum of the inputs (the spread of the sum is
+  √(Σx² · p/(1 − p)), worked out in the test), and the share zeroed is within 5 spreads of p.
+  A correct dropout fails 5 spreads about once in 1.7 million; forgetting the 1/(1 − p) misses
+  by hundreds. Survivors equal x · 1/(1 − p) exactly.
+- **Eval mode is exactly the identity**: the same bits, and no op recorded. A whole model with
+  dropout 0.5 in eval mode gives the same logits, to the bit, as one with no dropout.
+- **Same seed, same mask**; a different seed, a different one; reseeding a model's dropout
+  replays its masks. Training with dropout repeats bit for bit, and evaluating between steps
+  doesn't use up dropout's random numbers or leave eval mode on.
+- **The gradient through dropout is mask · 1/(1 − p) exactly**: 0 where dropped, the incoming
+  gradient times 1/(1 − p) where kept, compared bit for bit.
+- **Gradcheck with the mask fixed**: dropout itself, and a whole block with dropout in all
+  three of its places (reseeded before every nudged run, so each run sees the same masks).
+- p = 1 gives zeros and p = 0 changes nothing; a checkpoint brings back the model's held-out
+  score to the bit; decaying matrices only leaves every bias and LayerNorm number untouched
+  (bit for bit) and shrinks every matrix by exactly 1 − lr · wd; GPT-2's spreads are right
+  (0.02, and 0.02/√16 = 0.005 for the residual projections of an 8-layer model, within 6%) with
+  zero biases; and the tied head's first loss is within 0.1 nats of pure guessing with GPT-2's
+  start (it is 0.06 above, because each position's own input token scores about 1), against
+  more than 5 times that with PyTorch's.
+
 ## What it should be good at that PyTorch isn't (later lessons)
 - **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit
   repeatable runs, and every step of the computation visible, not just the hooks PyTorch offers.
@@ -751,6 +879,12 @@ What it shows:
 - **unigram / bigram**: guessing a character from counts alone, or from counts of what followed the previous character.
 - **temperature**: divide the scores by T before softmax when sampling. Low T plays safe, high T takes risks, 0 always takes the top choice.
 - **tied head**: using the token table again as the output layer, instead of a separate one.
+- **overfitting**: getting better on the training text while getting worse on text held out; learning the examples instead of the pattern.
+- **dropout**: in training, zero each number with chance p and multiply the rest by 1/(1 − p) ("inverted"), so on average nothing changes; in eval mode, do nothing.
+- **train / eval mode**: PyTorch's `model.train()` and `model.eval()`. A switch that only layers like dropout look at.
+- **early stopping**: keep the parameters from the best held-out evaluation and use those, whatever happened after.
+- **weight decay**: shrink every weight a little each step (AdamW: multiply by 1 − lr · wd), so weights the loss doesn't need fade away.
+- **checkpoint**: a saved copy of every parameter, to go back to.
 - **launch / wait**: handing work to the GPU and waiting for it to say it's done. It costs time even when the work is tiny (here about 0.2 ms each).
 
 License: AGPL-3.0-or-later (see `LICENSE`).
