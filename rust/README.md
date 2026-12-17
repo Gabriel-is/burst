@@ -10,7 +10,7 @@ No outside libraries: the point is to write every piece yourself.
 cargo test                    # all the checks
 cargo run --example xor       # lesson 3: a tiny network learns XOR
 cargo run --release --example spiral   # lesson 4: a real training loop on tensors
-cargo run --release --example grok     # lesson 6: the grokking experiment (about 1.5 hours)
+cargo run --release --example grok     # lesson 6: the grokking experiment (about 40 minutes now; 1.5 hours at first)
 cargo run --release --example bench    # lesson 7: lesson 1 loop vs CPU kernel vs Metal GPU
 cargo run --release --example moe -- switch 1.0   # lesson 8: experts vs a dense MLP
 cargo run --release --example evolve   # lesson 9: evolve XOR, then 4,096 nets one by one vs batched
@@ -19,6 +19,8 @@ cargo run --release --example moe_capacity   # lesson 11: top-k routing and expe
 cargo run --release --example precision      # lesson 12: bf16 weights and fp16 gradients (about 15 s)
 cargo run --release --example gpu_train      # lesson 13: a grokking step, CPU vs GPU, and where the time goes (about 10 s)
 cargo run --release --example gpu_train -- 512 4 3   # lesson 13 at width 512 (about 30 s)
+cargo run --release --example gpt            # lesson 14: a small GPT on this repo's text (about 3 minutes)
+cargo run --release --example gpt -- 1500 gpu   # the same with the matmuls on the GPU (about 2.5 minutes)
 ```
 
 ## Lessons
@@ -38,6 +40,7 @@ cargo run --release --example gpu_train -- 512 4 3   # lesson 13 at width 512 (a
 | 11 | MoE at scale's edges: top-2 routing, expert capacity, dropped tokens, for Starlab / Cone | `src/moe.rs`, `tests/lesson11.rs` | done |
 | 12 | Low precision: bf16 and fp16 in software, vanishing updates, gradient underflow, loss scaling | `src/precision.rs`, `tests/lesson12.rs` | done |
 | 13 | Training on the GPU: every matmul on Metal, a profiler, and where a step's time really goes | `src/device.rs`, `src/profile.rs`, `src/metal.rs`, `tests/lesson13.rs` | done: 1.7x at width 128, 2.6x at width 512 |
+| 14 | A small GPT: LayerNorm, GELU, the causal mask, pre-norm blocks, character-level training and sampling | `src/gpt.rs`, `tests/lesson14.rs`, `examples/gpt.rs` | done: 2.62 bits per character held out, against 3.81 for a bigram |
 
 ### Lesson 1: a tensor is a flat list plus a rule for reading it
 A tensor isn't a grid of numbers. It's **one flat buffer** plus a **shape** and **strides**.
@@ -138,8 +141,10 @@ New pieces, each checked by nudging (`tests/lesson6.rs`):
 - **Fourier check** (`fourier_energy`): the same measurement as `../interpret.py`. Test: a
   planted circle puts all its energy at the right frequency.
 
-A full run takes 40,000 steps at about 0.12 seconds each, roughly 1.5 hours on the M6 when the machine is otherwise idle:
-`cargo run --release --example grok`. After 100 steps the model had memorised all 4,704 shown
+A full run is 40,000 steps. When this lesson was written a step took about 0.12 seconds, so a run
+took roughly 1.5 hours on the M6 with the machine otherwise idle. Lesson 13 later cut the step to
+about 60 ms on the CPU, so a run should now take about 40 minutes (worked out from the step time,
+not timed end to end): `cargo run --release --example grok`. After 100 steps the model had memorised all 4,704 shown
 facts but got 0% of the hidden ones (chance is 1%): the memorising phase, as in PyTorch.
 
 **Result: it groks.** Two full runs of 40,000 steps, side by side, about 1.7 hours each with
@@ -191,7 +196,7 @@ Matrix multiply, from `cargo run --release --example bench` (measured with other
 | 1024 × 1024 | 1.1 GFLOP/s | 94 GFLOP/s | 87x |
 
 Both give exactly the same numbers (largest difference 0), because both add in the same order.
-The grokking step went from 2.5 s to 0.12 s (20x).
+The grokking step went from 2.5 s to 0.12 s (20x). (Lesson 13 later got it to about 60 ms.)
 
 **On the GPU (lesson 7b, `src/metal.rs`).** Metal is an Objective-C API, and every Objective-C
 call is really a C function call (`objc_msgSend`), so Rust can drive it with no libraries.
@@ -607,6 +612,111 @@ before either change, it was 69 ms.
 - **The choice stays on its thread and goes away with the guard**: another thread, and the same
   thread after `use_gpu`'s guard is dropped, get the CPU's answer to the bit.
 
+### Lesson 14: a small GPT
+Lesson 6's transformer read two tokens and gave one answer. A language model reads a stretch of
+text and, at **every** position, guesses the next character. Four missing pieces make that work
+(`src/gpt.rs`), each one op with its own fused backward rule:
+- **LayerNorm**: shift and scale each token's vector so its numbers have mean 0 and spread 1,
+  then multiply and add learned numbers (weight starts at 1, bias at 0). Same as PyTorch's
+  `nn.LayerNorm`: eps = 1e-5 inside the square root, and the **biased** variance (divide by n,
+  not n − 1). The backward is short: with d = gradient × weight, dx = (d − mean(d) − x̂ ·
+  mean(d · x̂)) / σ. The two means undo what the normalisation took out.
+- **GELU**, the smooth ReLU GPTs use: x · Φ(x), where Φ(x) is the chance a normal random number
+  is below x. This is the **exact** form, PyTorch's default `approximate='none'`, as in
+  `../gpt.py`. Φ needs erf, which Rust's standard library lacks, so burst has two: a slow one
+  from the definition (a series below 2, a continued fraction above, matching libm to 1e-15),
+  and a fast one (one exp and a polynomial, Numerical Recipes' `erfcc`) that the slow one
+  checks: largest relative error 1.04e-7 (at x = 4.74) on 12,001 points from −6 to 6, inside the
+  1.2e-7 it promises. The tanh form
+  (`approximate='tanh'`, GPT-2's) is there too. At x = 1 they differ by 1.5e-4, which is how the
+  test tells them apart.
+- **The causal mask**: a position may only look at itself and earlier positions, or guessing
+  the next character would just mean reading it. Scores for later positions become −inf before
+  softmax, and e^−inf is exactly 0.
+- **Pre-norm blocks**: x + attention(LayerNorm(x)), then x + MLP(LayerNorm(x)), with the MLP
+  Linear(w → 4w), GELU, Linear(4w → w). Then a stack of N blocks, a final LayerNorm, and the
+  output head. As in `../gpt.py` the head is **untied**: its own Linear layer. "Tied" (GPT-2)
+  reuses the token table as the head, saving vocab × width numbers; burst has both.
+  Everything starts from PyTorch's default values, like gpt.py.
+
+Tests (`tests/lesson14.rs`, 18 of them, under half a second together):
+- LayerNorm on [1, 2, 3, 4] against values worked out by hand (x̂ = ±1.3416354, ±0.4472118).
+  Leaving out eps would move the first one by 5.4e-6 and dividing by n − 1 by 0.18; both are
+  caught. Hand gradients: with weight 1, the gradient of Σy with respect to x is 0 (x̂ always
+  sums to 0). The fused LayerNorm also matches one built from mean, subtract, square and divide,
+  forward and every gradient, to 2e-5.
+- Gradient checks by nudging: LayerNorm (input, weight and bias), both GELUs, mask + softmax,
+  causal attention, a whole block, and every parameter tensor of a whole 2-block GPT, tied and
+  untied.
+- **The mask, exactly**: change the token at position k, and every output before k stays the
+  same **to the bit**, while position k changes. The same check on plain attention fails, so
+  it has teeth.
+- Unigram and bigram counting by hand; the train/held-out split; tokenizer round trip.
+- Sampling: same seed, same text; a different seed, different text; temperature 0 is greedy
+  (checked step by step against the top score).
+- A 2-block GPT learns "the cat sat on the mat. " in 150 steps and writes it back. Training is
+  bit-for-bit repeatable, tied or not.
+
+**The run.** `cargo run --release --example gpt`. The text is this README as it stood at lesson
+13 (a frozen copy, `text/burst_readme_lesson13.md`, so the numbers don't move when the README
+does) followed by `LICENSE`, the AGPL: 79,857 characters, 101 distinct. The text is cut into
+blocks of 1,000 characters and every 10th is held out (7,857 characters), so held-out text
+comes from all through the file, not just its end. The model: 4 blocks, width 128, 4 heads, 64
+characters of context, 827,493 parameters. Each step trains on 32 random windows of 64
+characters with AdamW (lr 1e-3, PyTorch's defaults otherwise). Loss is in **bits per
+character**: how many yes/no questions, on average, the model still needs to pin down the next
+character. Pure guessing among 101 is log2 101 = 6.66.
+
+Baselines, by counting (exact counts; held-out uses add-k smoothing with the best k of five
+tried on the held-out text itself, which flatters them):
+
+| model | train bits/char | held-out bits/char |
+|---|---|---|
+| unigram (how common each character is) | 4.844 | 4.770 (k = 1) |
+| bigram (each character from the one before) | 3.684 | 3.814 (k = 0.1) |
+| GPT, step 900 (best held-out) | 1.771 | **2.623** |
+| GPT, step 1,500 (the end) | 1.185 | 2.986 |
+
+| step | 0 | 100 | 200 | 300 | 500 | 700 | 900 | 1,100 | 1,300 | 1,500 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| train | 6.890 | 3.756 | 3.451 | 3.021 | 2.385 | 2.057 | 1.771 | 1.553 | 1.371 | 1.185 |
+| held out | 6.893 | 3.845 | 3.605 | 3.245 | 2.829 | 2.663 | **2.623** | 2.655 | 2.787 | 2.986 |
+
+What it shows:
+- **It beats the bigram by 1.2 bits per character on held-out text**, so it uses more than the
+  last character. It passed the bigram between steps 100 and 200.
+- **Then it memorises.** 72,000 training characters is tiny for 827,493 parameters. From step
+  900 the training loss keeps falling (1.77 to 1.19) while held-out rises (2.62 to 2.99). The
+  model is learning these particular sentences, not English. There is no dropout and no early
+  stopping here; either would keep the step-900 model.
+- **Samples** (temperature 0.8, seed 0, prompt "The ", after step 1,500):
+
+  > The GPU at width 512 (300).
+  >
+  > | the mod 2 tokens courts are about the little applicable under your violates are parthent
+  > part worth.  This License mate if you hoddit in done.  This License to last the publies to
+  > the preferms to infrom free software used on table the GNU Affero General Public License
+  > which permants.
+
+  Real words, both sources mixed (a GPU table, then the licence), the licence's double spaces
+  after full stops, and made-up words in between. At temperature 0 (always the top choice) it
+  falls into the licence's most worn groove: "The GNU Affero General Public License and any
+  other provisible precision of the community."
+- **Tied head, from PyTorch's default start: a bad idea.** nn.Embedding starts its numbers with
+  spread 1, so the tied head's first scores are dot products of 128 such numbers: far too big
+  and confident. The first loss was **120 bits per character** (untied: 6.9, near guessing).
+  It recovered by step 100 but stayed behind the whole run: held-out 2.847 at step 1,500, still
+  falling, against 2.623 for untied. GPT-2 ties its head and starts the table with spread 0.02,
+  which avoids this.
+- **The GPU helps a little.** Only matmuls move (lesson 13), and at width 128 with 2,048
+  tokens per step the element-wise work (LayerNorm, GELU, mask, softmax, adding gradients)
+  stays on the CPU. Full runs: 118 ms per step on the CPU, 89 ms with GPU matmuls (1.33x);
+  3 minutes against 2.3. A quick 10-step comparison at the start of each run said only 1.08x
+  to 1.11x, so the short measurement undersold it. The GPU run gave the same losses to the
+  printed 3 decimals and the same sample text.
+- Times are on a shared, loaded machine (load average 5 to 7.6 on 12 cores), so expect them to
+  wobble.
+
 ## What it should be good at that PyTorch isn't (later lessons)
 - **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit
   repeatable runs, and every step of the computation visible, not just the hooks PyTorch offers.
@@ -632,6 +742,15 @@ before either change, it was 69 ms.
 - **FMA (fused multiply-add)**: a · b + c in one instruction with one rounding at the end, instead of two. GPUs use it everywhere; it's why their last digits differ from the CPU's.
 - **Amdahl's law**: speeding up one part of a job by any amount can't make the whole job faster than the time the other parts take. If 75% of a step is matmul, a perfect GPU matmul gives at most 4x.
 - **profiler**: a tool that measures where a program's time goes, so you speed up the part that matters.
+- **LayerNorm**: rescale each token's vector to mean 0 and spread 1, then apply a learned scale and shift.
+- **GELU**: x · Φ(x), a smooth version of ReLU. "Exact" uses erf; the "tanh" form approximates it.
+- **erf**: the error function, 2/√π · ∫₀ˣ e^(−t²) dt. Φ(x) = (1 + erf(x/√2)) / 2.
+- **causal mask**: forbids each position from looking at later ones, so the model can't read the answer.
+- **residual**: adding a layer's input back onto its output (x + f(x)), so the gradient has a straight path back.
+- **bits per character**: the loss measured in bits (nats ÷ ln 2): the average number of yes/no questions still needed to guess the next character.
+- **unigram / bigram**: guessing a character from counts alone, or from counts of what followed the previous character.
+- **temperature**: divide the scores by T before softmax when sampling. Low T plays safe, high T takes risks, 0 always takes the top choice.
+- **tied head**: using the token table again as the output layer, instead of a separate one.
 - **launch / wait**: handing work to the GPU and waiting for it to say it's done. It costs time even when the work is tiny (here about 0.2 ms each).
 
 License: AGPL-3.0-or-later (see `LICENSE`).

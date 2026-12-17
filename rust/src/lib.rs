@@ -14,6 +14,8 @@
 //! - [`precision`]: lesson 12, bf16 and fp16 emulated in software, and where low precision breaks training.
 //! - [`device`], [`profile`]: lesson 13, training on the GPU (matmuls only), and where a training
 //!   step's time goes.
+//! - [`gpt`]: lesson 14, a small GPT: LayerNorm, GELU, the causal mask, pre-norm blocks, and
+//!   character-level training with baselines and sampling.
 //! - [`data`]: small seeded toy datasets.
 //! - [`rng`]: a seeded random number generator, so every run is reproducible.
 
@@ -22,6 +24,7 @@ pub mod data;
 pub mod device;
 pub mod evolve;
 pub mod exact;
+pub mod gpt;
 pub mod grok;
 pub mod kernels;
 #[cfg(target_os = "macos")]

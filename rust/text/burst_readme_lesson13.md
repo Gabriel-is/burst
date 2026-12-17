@@ -1,0 +1,637 @@
+# burst
+
+PyTorch rebuilt from scratch in Rust, one piece at a time. It has two jobs:
+1. Learn what PyTorch is, how it works and where its edges are by building each part.
+2. Become a research tool for Mathlab, Lifelab and Starlab where PyTorch gets in the way.
+
+No outside libraries: the point is to write every piece yourself.
+
+```
+cargo test                    # all the checks
+cargo run --example xor       # lesson 3: a tiny network learns XOR
+cargo run --release --example spiral   # lesson 4: a real training loop on tensors
+cargo run --release --example grok     # lesson 6: the grokking experiment (about 1.5 hours)
+cargo run --release --example bench    # lesson 7: lesson 1 loop vs CPU kernel vs Metal GPU
+cargo run --release --example moe -- switch 1.0   # lesson 8: experts vs a dense MLP
+cargo run --release --example evolve   # lesson 9: evolve XOR, then 4,096 nets one by one vs batched
+cargo run --release --example exact    # lesson 10: exact law checks on operation tables
+cargo run --release --example moe_capacity   # lesson 11: top-k routing and expert capacity (about 10 s)
+cargo run --release --example precision      # lesson 12: bf16 weights and fp16 gradients (about 15 s)
+cargo run --release --example gpu_train      # lesson 13: a grokking step, CPU vs GPU, and where the time goes (about 10 s)
+cargo run --release --example gpu_train -- 512 4 3   # lesson 13 at width 512 (about 30 s)
+```
+
+## Lessons
+
+| # | Lesson | File | Status |
+|---|---|---|---|
+| 1 | The tensor: storage, shape, strides, views | `src/tensor.rs` | done |
+| 2 | Broadcasting and element-wise math | `src/tensor.rs` | done |
+| 3 | Autograd on single numbers, plus a tiny net that learns XOR | `src/scalar.rs` | done |
+| 4 | Autograd on tensors, layers, optimizers (SGD, AdamW) | `src/autograd.rs`, `src/nn.rs`, `src/optim.rs` | done |
+| 5 | Is it right? Gradient checks four ways (PyTorch comparison still to come) | `tests/lesson5.rs` | done |
+| 6 | Attention, a small transformer, then the `../grok.py` experiment: does it find clock arithmetic too? | `src/grok.rs`, `tests/lesson6.rs` | done: grokked at step 30,000 (79% vs 13% Fourier energy) |
+| 7 | Speed: a fast CPU matmul, then the same on the GPU through Metal | `src/kernels.rs`, `src/metal.rs` | done |
+| 8 | A tiny mixture of experts, for Starlab / Cone | `src/moe.rs`, `tests/lesson8.rs` | done |
+| 9 | Evolution without gradients: a population of tiny nets run as one batch, for Lifelab / Genesis | `src/evolve.rs`, `tests/lesson9.rs` | done |
+| 10 | Exact arithmetic mod a prime, and law checks on operation tables, for Mathlab | `src/exact.rs`, `tests/lesson10.rs` | done |
+| 11 | MoE at scale's edges: top-2 routing, expert capacity, dropped tokens, for Starlab / Cone | `src/moe.rs`, `tests/lesson11.rs` | done |
+| 12 | Low precision: bf16 and fp16 in software, vanishing updates, gradient underflow, loss scaling | `src/precision.rs`, `tests/lesson12.rs` | done |
+| 13 | Training on the GPU: every matmul on Metal, a profiler, and where a step's time really goes | `src/device.rs`, `src/profile.rs`, `src/metal.rs`, `tests/lesson13.rs` | done: 1.7x at width 128, 2.6x at width 512 |
+
+### Lesson 1: a tensor is a flat list plus a rule for reading it
+A tensor isn't a grid of numbers. It's **one flat buffer** plus a **shape** and **strides**.
+The stride for a dimension says how far to jump in the buffer to take one step along it.
+A 2 × 3 grid stored row by row has strides [3, 1]: down a row is 3 places, across a column is 1.
+
+**Transposing just swaps the strides** ([3, 1] becomes [1, 3]). No number moves, so it's instant.
+That has consequences, and each one is a test in `src/tensor.rs`:
+- **The transpose is a view.** Write into it and the original changes too: same buffer.
+- **It's no longer "contiguous".** Reading it in order now hops around the buffer.
+  `view()` refuses it, exactly like PyTorch's famous error; `reshape()` silently copies instead.
+  So whether `reshape` gives you a copy or a view depends on the input. That's a real PyTorch gotcha.
+- **Slicing (`narrow`) just moves the starting point** (the offset) and shrinks one size.
+
+### Lesson 2: broadcasting is a stride of 0
+Adding a row [10, 20, 30] to every row of a 2 × 3 grid copies nothing. The row is viewed with
+shape [2, 3] and strides **[0, 1]**. A stride of 0 means "step down a row and stay in place",
+so every row reads the same three numbers. That's all broadcasting is.
+- An outer product falls out for free: [3, 1] × [1, 4] gives [3, 4].
+- **Edge:** you can't write into a broadcast view, because one stored number stands for many
+  elements. PyTorch refuses this too.
+
+### Lesson 3: autograd is the chain rule, run backwards over a recorded graph
+Every `Value` remembers which operation made it, and from what. `backward()` walks that record
+from the answer back to the inputs. At each step it multiplies by the local slope (the chain rule).
+Where a value was used twice, it adds up both contributions.
+- Each slope rule is checked against the definition of a derivative: nudge the input a tiny bit,
+  see how much the output moves. They agree to 6 decimal places.
+- **Edge (same as PyTorch):** gradients add up across `backward()` calls. Forget `zero_grad()`
+  and they keep growing.
+- A 17-parameter network learns XOR in about 200 steps (`cargo run --example xor`).
+
+### Lesson 4: autograd on tensors, layers and optimizers
+The same chain rule as lesson 3, but each step now handles a whole tensor. Every operation
+stores a small backward function (PyTorch calls it `grad_fn`). Matrix multiply's backward is
+just two more matrix multiplies. Four edges show up, each with a test in `src/autograd.rs`:
+- **Broadcasting has to be undone.** A bias of 3 numbers is added to every row of a batch, so
+  its gradient arrives as a whole batch and must be added back down to 3 numbers. Forget that
+  and the shapes are wrong; get the sum wrong and the bias trains at the wrong speed.
+- **Saved numbers can change behind autograd's back.** Multiply keeps its inputs for the
+  backward pass. Write into one before calling `backward()` and the gradient would be silently
+  wrong. burst catches it the way PyTorch does: every buffer counts its writes (a "version"),
+  and backward checks the count hasn't moved. It even gives PyTorch's error message.
+- **Cross-entropy is one fused op, not exp + sum + log.** e^x overflows past about 89 in f32,
+  so a written-out softmax returns NaN for big logits. The fused version subtracts each row's
+  largest value first (the "log-sum-exp trick"), and its gradient is simply
+  (predicted probabilities − the one-hot answer) / batch size.
+- **Gradient checks in f32 only go so far.** Nudging an input and watching the output agrees
+  with backward to about 1e-5, not 1e-12. PyTorch's `gradcheck` demands float64 for this reason.
+  A planted 1% error in matmul's backward is caught, so the check has teeth.
+
+Layers (`src/nn.rs`) are just parameters plus a forward function. `Linear` uses PyTorch's
+layout ([out, in] weights) and PyTorch's default starting values.
+Optimizers (`src/optim.rs`) turn gradients into changes:
+- **SGD with momentum** keeps a running average of past gradients, so steps stop zig-zagging.
+- **AdamW** gives each number its own step size from running averages of its gradient and
+  squared gradient, so its very first step is exactly the learning rate whatever the
+  gradient's size. The "W" is weight decay done separately: every weight shrinks a little each
+  step, gradient or not.
+
+The spiral example (`cargo run --release --example spiral`) shows it end to end. A 1,251-parameter
+network separates three interleaved spirals, from 39% to 99.3% accuracy, in 501 steps and about
+0.3 seconds. The starting loss is 1.098, which is ln 3: pure guessing among 3 classes, as it should be.
+Training is bit-for-bit repeatable: same seed, same final loss to the last bit (tested).
+
+### Lesson 5: is it actually right?
+PyTorch isn't on the Mini yet, so lesson 5 checks burst four independent ways. Each can miss
+things the others catch:
+1. **Answers worked out on paper**: cross-entropy of a blank guess (ln 3), matmul gradients,
+   two AdamW steps (1 → 0.899 → 0.798101).
+2. **Two engines agree.** Lesson 3's engine (one number at a time, 64-bit, itself checked
+   against nudging) and lesson 4's engine (tensors, 32-bit) compute the same network's gradients.
+   Different code, same answers to 4 decimal places.
+3. **Fuzzing**: 300 random shapes, broadcasts and transposed views, each checked by nudging.
+   Shape bugs hide in the cases nobody writes by hand.
+4. **Numerics**: where 32-bit floats themselves go wrong. Past 16,777,216, adding 1 does
+   nothing, and ten 0.1s don't make exactly 1. Adding 16.7 million 0.1s left to right comes out
+   **25% too high**. Adding in pairs (what `Tensor::sum` now does, like PyTorch's CPU sum) is
+   within 0.0001%. The grouping is also why the same sum differs in its last digits between CPU
+   and GPU.
+
+The comparison against real PyTorch (same inputs, compare every number) is still to do, once
+PyTorch is installed.
+
+### Lesson 6: attention and the grokking model
+New pieces, each checked by nudging (`tests/lesson6.rs`):
+- **Embedding**: a lookup table from token to vector. Its backward adds each gradient back
+  into the row it came from, and a row looked up twice gets both.
+- **Softmax**, fused and made safe the same way as cross-entropy.
+- **Attention**: each token makes a query (what it's looking for), a key (what it has) and a
+  value (what it passes on). Its output is an average of the values, weighted by how well its
+  query matches each key. Multi-head splits the width so different heads can look for
+  different things. It's built from batched matmul, permute, narrow and softmax, all with their
+  own backward rules. Test: if every token is identical, attention must return the shared value.
+- **The grok.py model**: embed a and b, add a position vector, one attention layer, one MLP,
+  predict c. Same sizes, optimizer and settings as the PyTorch version: width 128, 4 heads,
+  AdamW lr 1e-3 with weight decay 1.0, half the table shown.
+- **Fourier check** (`fourier_energy`): the same measurement as `../interpret.py`. Test: a
+  planted circle puts all its energy at the right frequency.
+
+A full run takes 40,000 steps at about 0.12 seconds each, roughly 1.5 hours on the M6 when the machine is otherwise idle:
+`cargo run --release --example grok`. After 100 steps the model had memorised all 4,704 shown
+facts but got 0% of the hidden ones (chance is 1%): the memorising phase, as in PyTorch.
+
+**Result: it groks.** Two full runs of 40,000 steps, side by side, about 1.7 hours each with
+other jobs on the machine (logs in `grok_lawful.log` and `grok_random.log`, not committed):
+
+| | lawful world, c = (2a + 3b) mod 97 | random world (same table, answers shuffled) |
+|---|---|---|
+| memorised the shown half | step 500 | step 500 |
+| hidden half, step 25,000 | 0.7% | 1.0% |
+| hidden half, step 40,000 | **100%** | 1.0% (chance) |
+| generalised (hidden ≥ 95%) | step 30,000 | never |
+| embedding energy in the top 5 of 48 frequencies | **79%** | 13% (spread evenly: 10%) |
+
+The lawful run sat at 100% shown and 0% hidden for about 27,000 steps, then went from 3% to
+100% hidden in 2,500 steps (27,500 to 30,000). The Fourier share climbed slowly the whole time
+(14% at step 3,500, 22% at 23,500, 31% at 27,500) and kept climbing after the jump (56% at
+30,000, 79% by 35,000). So the circle was being built quietly underneath the memorised
+answers before the hidden score moved, and weight decay is what pushed it there.
+
+Compared with PyTorch (lesson 3 in `../`): PyTorch grokked at step 37,500 with 87% of the
+energy in the top 5 frequencies, against 13% for the random world. burst grokked at step
+30,000 with 79% against 13%. The two use different random numbers (different initial
+weights, different split of the table), so the exact step differs, but the story is the same:
+memorise early, sit there, jump suddenly, and the jump comes with clock arithmetic in the
+embedding. The random world, with no law to find, never jumps. The top frequencies (k = 31, 2,
+23, 44, 17) are an arbitrary handful, as in PyTorch: any frequency makes a valid clock.
+
+### Lesson 7: speed
+The first version of lesson 6 took **2.5 seconds per step**, so 40,000 steps would have taken
+28 hours. Nothing about the math changed; only the order of the work (`src/kernels.rs`):
+1. **Walk memory in order.** Loop so the innermost step reads a row, not a column. The CPU
+   fetches memory 64 bytes at a time, and in-order loops let the compiler use SIMD (4
+   multiply-adds per instruction).
+2. **Reuse what's loaded.** Each row of B is used for 4 rows of A while it's in registers.
+3. **Use every core**, one block of output rows per thread. Each row is always computed by the
+   same code in the same order, so the answer is **bit-for-bit identical** however many threads
+   run. Many GPU kernels split the inner sum across threads instead, which is one reason
+   PyTorch on a GPU isn't exactly repeatable.
+
+Also, element-wise ops now walk a tensor a row at a time instead of an element at a time, and
+`sum_dim` adds whole rows.
+
+Matrix multiply, from `cargo run --release --example bench` (measured with other jobs running):
+
+| size | lesson 1 loop | lesson 7 kernel | speed-up |
+|---|---|---|---|
+| 128 × 128 | 3.7 GFLOP/s | 2.8 GFLOP/s | 0.8x (too small: starting threads costs more than it saves) |
+| 512 × 512 | 1.1 GFLOP/s | 35 GFLOP/s | 31x |
+| 1024 × 1024 | 1.1 GFLOP/s | 94 GFLOP/s | 87x |
+
+Both give exactly the same numbers (largest difference 0), because both add in the same order.
+The grokking step went from 2.5 s to 0.12 s (20x).
+
+**On the GPU (lesson 7b, `src/metal.rs`).** Metal is an Objective-C API, and every Objective-C
+call is really a C function call (`objc_msgSend`), so Rust can drive it with no libraries.
+The kernel splits the output into 16 × 16 tiles, one group of 256 threads per tile. Each
+group copies a tile of A and a tile of B into fast on-chip memory, waits for all its threads,
+multiplies, and moves along. Every number fetched from main memory gets used 16 times.
+
+| size | lesson 1 loop | CPU kernel | GPU (Metal) |
+|---|---|---|---|
+| 128 × 128 | 2.0 GFLOP/s | 16 GFLOP/s | 6.4 GFLOP/s (too small: the setup costs more than the work) |
+| 512 × 512 | 1.2 | 74 | 89 |
+| 1024 × 1024 | 1.0 | 148 | 298 |
+| 2048 × 2048 | too slow | 156 | **605** (about 600x the lesson 1 loop) |
+
+(These include copying the data to the GPU and back, and were measured with the grokking runs
+going in the background.) The GPU gives the same answer every run (tested to the bit), but not
+the CPU's answer: the largest difference was 0.00003. It uses fused multiply-add, which rounds
+once where the CPU rounds twice. So CPU and GPU results need a tolerance to compare, which is
+exactly what happens with PyTorch on CPU vs CUDA.
+
+Not done here: tensors don't pick the GPU automatically. Lesson 13 does that for training, and
+measures how much of the gain the copying back and forth eats.
+
+### Lesson 8: a tiny mixture of experts (for Starlab / Cone)
+Instead of one MLP, keep several small ones ("experts") and a router that sends each token to
+just one. Every token pays for one expert, but the model holds all of them. Which expert weights
+a token needs loaded is Cone's question; here you can step through it by hand (`src/moe.rs`).
+- **Hard routing has no slope.** Picking the top expert is an argmax: nudge the router and the
+  choice usually doesn't change, so its gradient is zero. Two fixes, both built:
+  - *Switch gating*: scale the chosen expert's output by its router probability. The router
+    learns, but the output is scaled, not exactly the expert's.
+  - *Straight-through*: forward, the output **is** exactly the chosen expert's (tested to the
+    bit). Backward, it pretends the scale was the probability. A deliberate white lie, so a
+    gradient check can't be used on it. For a linear loss both fixes give the router the
+    identical gradient (tested).
+- **Grouped expert matmul**: each expert's tokens are gathered, run through it as one batch,
+  and put back in order. An expert with no tokens does no work.
+- **Dead experts.** With the usual small load-balancing weight (0.01), one of 4 experts got
+  **zero tokens** by step 100 and never came back: no tokens, no gradient, no way back. With
+  weight 1.0, all four survive, each takes exactly one of the four clusters (100% routing
+  purity), and the mixture beats a dense MLP of the same cost per token (loss 0.035 vs 0.048).
+- Every forward pass returns its routes and per-expert counts, i.e. a routing trace of the kind
+  Cone feeds into its cache simulations.
+
+### Lesson 9: evolution without gradients (for Lifelab / Genesis)
+No backward pass at all (`src/evolve.rs`). Make a **population** of small networks with random
+weights. Score each on a task; the score is its **fitness** (here, minus its mean squared error,
+so higher is better and perfect is 0). Pick parents, copy them, add noise, repeat:
+- **Tournament selection**: pick 4 networks at random; the fittest of them is a parent. Good
+  networks win more tournaments, so they get more children.
+- **Elitism**: the best 4 are copied into the next generation unchanged, so the best score can
+  never get worse (tested).
+- **Gaussian mutation**: every weight of every child gets 0.1 × a normal random number added.
+
+A population of 200 tiny 2-4-1 networks (2 inputs, 4 hidden, 1 output) solved XOR to a mean
+squared error under 0.001 in **19 generations**, in about 1 millisecond. Same seed, same run, to
+the bit (tested).
+
+**Edge: PyTorch pays a fixed cost for every operation.** Before it does any math, each op checks
+shapes, picks a kernel and makes a new output tensor. A 2-8-1 network on 4 examples does about
+100 multiply-adds, far less than that overhead. So thousands of tiny networks run one at a time
+are mostly overhead. The fix is to **stack** the population: layer 1's weights become one
+[P, in, hidden] tensor instead of P separate [in, hidden] ones. Then one batched matmul (`bmm`)
+runs every network at once: 5 ops for the whole population instead of 5 per network. The
+batched answer equals running each network alone **to the bit** (tested, including when the
+work is split across threads), because each network's numbers are added in the same order.
+
+From `cargo run --release --example evolve`, 4,096 networks (2-8-1) on the 4 XOR inputs, median
+of 31 runs, with the grokking runs going in the background (so the times wobble between runs):
+
+| method | time | |
+|---|---|---|
+| one network at a time (20,480 tensor ops) | 3.6 to 3.8 ms | 0.9 µs per network |
+| one batched call (5 tensor ops) | 1.7 to 2.3 ms | 1.7x to 2.2x faster |
+| plain Rust loops, no tensors | 1.2 ms | 2.9x to 3.2x faster |
+
+The gap is smaller than you'd see in PyTorch, and that's a finding too. burst's fixed cost per
+op is only about 0.07 to 0.1 µs (mostly a small memory allocation), so here the math
+dominates, mostly the 131,072 tanh calls. PyTorch's cost per op is much larger (not measured here: PyTorch isn't
+installed on the Mini), so batching matters even more there. Plain loops with no tensors at all
+are fastest, which is the point made below about Lifelab.
+
+### Lesson 10: exact arithmetic (for Mathlab)
+Mathlab studies **operation tables**: a set {0, ..., n-1} with a table saying what a ⊛ b is.
+(A set with such a table is called a **magma**.) Questions like "is it associative?" have exact
+yes-or-no answers, so float rounding is not acceptable (`src/exact.rs`).
+
+**Arithmetic mod p.** Keep only the remainder after dividing by a prime p, like a clock with p
+hours. Every number stays in 0..p, so nothing rounds. `ModTensor` holds whole numbers mod p with
+add, subtract, multiply and matmul. Because p is prime, every number except 0 has an
+**inverse** (a number to multiply by to get 1). **Fermat's little theorem** says a^(p-1) ≡ 1
+(mod p), so a^(p-2) is a's inverse. With inverses you can divide, so `solve` does Gaussian
+elimination exactly: 3x + 5y = 1, 2x + 7y = 4 (mod 97) gives x = 87, y = 45. A random 12 × 12
+system mod 97 comes back with exactly the planted answer (tested 20 times).
+
+**Edge: PyTorch's matmul and solve are built for floats.** It has integer tensors but no
+arithmetic mod p, and f32 can't hold every whole number past 2^24 = 16,777,216. Measured
+(`tests/lesson10.rs`): a 16 × 64 times 64 × 16 matmul of integers below 2^20 (each stored
+exactly in f32) got **all 256 entries wrong** in f32, the worst by 6,278,281. The mod-p version
+matched a 128-bit exact answer in every entry. In the example, one dot product of 64 pairs of
+numbers near a million came out 13,807,264 too high in f32 (361,877,804,679,168 instead of
+361,877,790,871,904).
+
+**Law checks.** Each check tries every case and, if the law fails, returns one case that breaks it
+(a **counterexample**). The tests then confirm each counterexample really does break the law.
+- **Associative**: (a ⊛ b) ⊛ c = a ⊛ (b ⊛ c) for all a, b, c (n³ cases).
+- **Commutative**: a ⊛ b = b ⊛ a for all a, b.
+- **Identity**: some e with e ⊛ x = x ⊛ e = x for every x (like 0 for +).
+- **Inverses**: every a has a b with a ⊛ b = b ⊛ a = e.
+- A table with all of these except commutativity is a **group**.
+
+From `cargo run --release --example exact`:
+
+| table | associative | commutative | identity | inverses |
+|---|---|---|---|---|
+| (2a + 3b) mod 97 (the grokking law) | no: (0⊛0)⊛1 = 3, 0⊛(0⊛1) = 9 | no: 0⊛1 = 3, 1⊛0 = 2 | no | no |
+| (2a + 3b) mod 2 | **yes** | no | no | no |
+| (a + b) mod 97 | yes | yes | 0 | yes (a group) |
+| a · b mod 7 | yes | yes | 1 | no: 0 has none |
+| (a - b) mod 5 | no | no | no | no |
+| shuffles of 3 things | yes | no: 1⊛2 = 4, 2⊛1 = 3 | yes | yes (a group) |
+
+The grokking law worked through, both checked for every n from 1 to 40:
+- a ⊛ b − b ⊛ a = b − a, so it's **commutative only when 2 ≡ 3 (mod n)**, which means n = 1.
+- (a ⊛ b) ⊛ c = 4a + 6b + 3c but a ⊛ (b ⊛ c) = 2a + 6b + 9c. These agree for all a, c only
+  when n divides 2. So it's **not associative, except mod 1 and mod 2**. Mod 2 it is: 2a + 3b
+  is just b there, and "return the right input" is associative. The test caught this; the
+  first draft of the claim said "never associative".
+
+### Lesson 11: MoE at scale's edges (for Starlab / Cone)
+Lesson 8 sent each token to one expert and let an expert take any number of tokens. Real MoE
+layers (GShard, Switch, Mixtral) differ in two ways, both now in `Moe::forward_topk`:
+- **Top-k routing.** Each token goes to its k best experts (here k = 2), and its output is a
+  weighted mix of theirs. The weights ("gates") are the two router probabilities
+  **renormalised** to add up to 1. For k = 1 the gate stays the raw probability, as in Switch:
+  renormalising a single number always gives exactly 1, and then the router gets no gradient
+  at all (lesson 8's argmax problem again).
+- **Expert capacity.** On real hardware every expert runs as a fixed-size block, so each one
+  takes at most **C = ceil(capacity_factor · tokens · k / experts)** assignments per batch.
+  With 512 tokens, k = 2, 4 experts and factor 1.25, that's 320. The factor is the slack: 1.0
+  means "exactly a fair share", so any imbalance overflows.
+- **Overflow is dropped.** First choices are placed before second choices, each in token order
+  (GShard's order). A slot that doesn't fit contributes **zero**, and the surviving gate is not
+  renormalised. Inside a transformer the MoE block sits in a residual connection (x + moe(x)),
+  so a fully dropped token still carries x forward unchanged. This toy has no residual, so a
+  fully dropped token outputs zero and its whole error shows in the loss. Either way, the
+  dropped token never reaches an expert, so it gives the experts **exactly zero gradient**
+  (tested to the bit). That is the real cost of dropping: those tokens teach nothing that step.
+
+Tests (`tests/lesson11.rs`): the capacity formula by hand (2.5 rounds up to 3); two rigged
+cases, where 4 tokens want expert 0 and 1 wants expert 1, checked slot by slot (top-1 with
+factor 1.0 drops 1 of 5; top-2 with factor 0.5 drops 4 of 10); a gradient check through the
+top-2 gates with some slots dropped; dropped tokens give exactly zero gradient; and top-1 with
+no limit gives **exactly** lesson 8's Switch output, routes and balance loss, to the bit.
+
+**Edge: a gradient check only works away from ties.** Routing is a step function. On two of
+the three seeds tried, a nudge of 0.01 flipped some token's second choice, and the check
+failed (errors 0.97 and 0.02). The test now first confirms no nudge changes any route.
+
+From `cargo run --release --example moe_capacity` (lesson 8's clustered task: 512 tokens from 4
+clusters of sizes 127, 124, 138 and 123, 4 experts, 600 steps, balance weight 1.0, each row the
+mean of 5 starting seeds; a dense MLP with the same work per token as k = 1 reaches 0.057):
+
+| k | capacity factor | capacity | loss with the cap: mean (range) | loss, cap removed | dropped at step 0 | dropped, all steps | dropped at the end | tokens fully dropped at the end |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 0.5 | 64 | 5.80 (5.79 to 5.81) | 0.042 | 65% | 50.2% | 50.0% | 256 |
+| 1 | 1.0 | 128 | 0.168 (0.129 to 0.184) | 0.026 | 33% | 3.3% | 1.8% | 9.2 |
+| 1 | 1.25 | 160 | 0.025 (0.018 to 0.038) | 0.025 | 24% | 1.3% | 0 | 0 |
+| 1 | 2.0 | 256 | 0.030 (0.023 to 0.038) | 0.030 | 5.1% | 0.1% | 0 | 0 |
+| 1 | no limit | none | 0.028 (0.023 to 0.035) | 0.028 | 0 | 0 | 0 | 0 |
+| 2 | 0.5 | 128 | 1.22 (0.16 to 2.89) | 0.131 | 52% | 50.0% | 50.0% | 55.8 |
+| 2 | 1.0 | 256 | 0.016 (0.011 to 0.026) | 0.016 | 13% | 2.8% | 0.9% | 0 |
+| 2 | 1.25 | 320 | 0.012 (0.012 to 0.015) | 0.012 | 4.6% | 0.6% | 0 | 0 |
+| 2 | 2.0 | 512 | 0.015 (0.011 to 0.026) | 0.015 | 0 | 0 | 0 | 0 |
+| 2 | no limit | none | 0.015 (0.011 to 0.026) | 0.015 | 0 | 0 | 0 | 0 |
+
+What it shows:
+- **Factor 1.0 isn't enough even with perfect balance.** The clusters aren't equal (138 tokens
+  in one, room for 128), so with k = 1 about 9 tokens are dropped every step however well the
+  router learns. Dropping 1.8% of assignments made the loss **6 times worse** (0.168 against
+  0.025), because each dropped token outputs zero. Factor 1.25 removed the drops by the end,
+  which is why a little slack is the usual choice (the Switch paper tried 1.0, 1.25 and 2.0).
+- **Factor 0.5 drops half by construction.** There's room for only half the assignments, so 50%
+  go whatever the router does. With k = 1 the experts still learned their clusters from the
+  half they saw: remove the cap afterwards and the loss is 0.042. With k = 2 the room is
+  exactly one slot per token, so second choices are almost all lost. How many tokens lose
+  both slots depends on where the first choices land: 10 on three seeds (loss 0.16 to 0.17),
+  120 and 129 on the other two (loss 2.7 and 2.9). Hence the huge range.
+- **The router starts unbalanced**: 13% to 65% of assignments dropped at step 0. The balance
+  loss evens it out within the first part of training (the mean over all steps is far lower).
+- **Top-2 roughly halves the loss** (0.012 to 0.016 against 0.025 to 0.030) for twice the
+  expert work per token. Past factor 1.25 the loss matches "no limit" to within seed noise.
+  For k = 2 with 4 experts, factor 2.0 gives a capacity of 512 = every token, so it can never
+  drop: those two rows are identical.
+- Runtime about 10 s for all 50 runs (shared machine, so times wobble).
+
+### Lesson 12: low precision
+A float is three fields of bits: a sign, an **exponent** (which power of 2) and a **mantissa**
+(the digits after the leading 1). Fewer mantissa bits means coarser steps between neighbouring
+numbers. Fewer exponent bits means a smaller range before numbers overflow to infinity or
+underflow to 0. Big models train in 16-bit formats to halve memory and run faster:
+
+| format | exponent bits | mantissa bits | largest | smallest normal | step just above 1 |
+|---|---|---|---|---|---|
+| f32 | 8 | 23 | 3.4e38 | 1.2e-38 | 2^-23 |
+| bf16 | 8 | 7 | 3.4e38 | 1.2e-38 | 2^-7 = 0.0078 |
+| fp16 | 5 | 10 | 65,504 | 6.1e-5 | 2^-10 = 0.00098 |
+
+bf16 is f32 with the bottom 16 bits cut off: the same range, little precision. fp16 has more
+precision but a tiny range. Below its smallest normal number come **subnormals**: the exponent
+is stuck at its minimum, the leading 1 becomes a 0, and precision fades out in steps of 2^-24
+(about 6e-8). Anything under half of that becomes 0.
+
+Rounding is **round to nearest, ties to even**: take the closer neighbour, and on an exact tie
+take the one whose last bit is 0 (always rounding ties up would bias long sums upward).
+
+**The cheap way.** burst has no 16-bit tensors. Numbers stay f32, but get rounded to exactly
+what the format can hold at the points where a real run would store them (`src/precision.rs`):
+`round_to(tensor, format)` after each optimizer step, and `Var::cast(format)`, which rounds the
+values going forward and the gradient coming back (the gradient of an fp16 tensor is fp16
+too, like `.half()` in PyTorch). What this doesn't emulate: the arithmetic inside a matmul is
+still f32 (tensor cores also add up in f32), and nothing gets faster.
+
+Tests (`tests/lesson12.rs`), all worked out by hand:
+- bf16: 1 + 2^-8 is an exact tie and rounds to 1.0 (even); 1 + 3·2^-8 rounds up to 1 + 2^-6;
+  0.1 becomes 0x3DCD; f32's largest number rounds to infinity in bf16.
+- fp16: the largest is 65,504; 65,519 rounds down to it, but 65,520 is a tie and rounds to
+  infinity; the smallest subnormal is 2^-24; 2^-25 is a tie and rounds to 0; 3·2^-25 rounds to
+  2·2^-24; a gradient of 1e-8 becomes 0.
+- All 65,536 bit patterns of each format survive the trip to f32 and back.
+- 200,000 random numbers rounded both ways match a brute-force search for the nearest value.
+  A planted bug (rounding ties up instead of to even) fails this test.
+
+**Edge 1: bf16 weights can't take small steps.** Between 0.25 and 0.5 the step between bf16
+numbers is 2^-9 ≈ 0.002, so an update smaller than 0.001 rounds straight back to the old weight. AdamW's
+steps are about the learning rate in size. From `cargo run --release --example precision`
+(lesson 4's spiral net, AdamW):
+
+| learning rate | steps | weights stored in | final loss | accuracy | updates that vanished |
+|---|---|---|---|---|---|
+| 0.01 | 500 | f32 | 0.015 | 99.3% | 0 |
+| 0.01 | 500 | bf16 | 0.018 | 99.3% | 78.6% |
+| 0.01 | 500 | bf16 + f32 master copy | 0.015 | 99.3% | 0 |
+| 0.001 | 3,000 | f32 | 0.016 | 99.3% | 0 |
+| 0.001 | 3,000 | bf16 | **0.225** | 95.0% | 92.5% |
+| 0.001 | 3,000 | bf16 + f32 master copy | 0.016 | 99.3% | 0 |
+| 0.0001 | 3,000 | f32 | 0.297 | 88.0% | 0 |
+| 0.0001 | 3,000 | bf16 | **1.080** | 38.0% | 98.6% |
+| 0.0001 | 3,000 | bf16 + f32 master copy | 0.297 | 88.0% | 0 |
+
+At learning rate 0.01, bf16 threw away 79% of the updates and still trained: the ones big
+enough to survive did the work. At 0.0001 it threw away 99% and barely moved from guessing
+(ln 3 = 1.099). The fix is what PyTorch's mixed precision does: keep an f32 **master copy** of
+the weights, apply every update to it, and make the bf16 weights from it each step. Small
+updates then pile up in f32 until they're big enough to show. It matched f32 within 2% in every row.
+
+**Edge 2: fp16 gradients underflow.** A loss averaged over a big batch gives each example a
+tiny share of the gradient. The spiral has 300 points; multiplying its loss by 3e-4 gives them
+the gradients they'd get as 300 of a million tokens. Forward and backward in fp16 (inputs,
+weights and outputs of every layer cast), f32 master weights, AdamW at 0.01, 1,000 steps:
+
+| loss weight (as if a batch of) | run | final loss | accuracy | gradient numbers flushed to 0 |
+|---|---|---|---|---|
+| 1 (300) | f32 | 0.012 | 99.3% | 0 |
+| 1 (300) | fp16, no scaling | 0.012 | 99.3% | 7.5% |
+| 3e-4 (1 million) | fp16, no scaling | 0.014 | 99.3% | 32.7% |
+| 3e-5 (10 million) | fp16, no scaling | 0.083 | 98.0% | 48.6% |
+| 3e-6 (100 million) | f32 | 0.017 | 99.3% | 0 |
+| 3e-6 (100 million) | fp16, no scaling | **1.098** | 38.3% | **100%** |
+| 3e-6 (100 million) | fp16, loss × 1024 | 0.018 | 99.3% | 17.8% |
+| 3e-6 (100 million) | fp16, dynamic scaling | 0.017 | 99.3% | 3.5% |
+
+At 3e-6 every gradient number was at most 2^-25 and became 0: the net never learned at all (loss
+ln 3, a pure guess). **Loss scaling** fixes it: multiply the loss by a big number S before
+backward, so every gradient is S times bigger and clears the bottom of fp16, then divide by S
+in f32 before the step. **Dynamic scaling** (PyTorch's `GradScaler`) picks S itself: start at
+65,536, halve it and skip the step whenever a gradient overflows to infinity, double it after
+200 good steps (PyTorch waits 2,000). It climbed to 2^21 here and matched f32. At weight 1 it
+overflowed once and settled at 2^19.
+
+Two things this showed that weren't expected:
+- **Classification shrugs off a lot of underflow.** With 33% of gradient numbers flushed, the
+  loss only went from 0.012 to 0.014. The numbers that vanish belong to examples that are
+  already right; the wrong ones have big gradients that survive. It only broke once nearly
+  everything was gone.
+- **f32 suffers at tiny gradients too**, a little (0.017 against 0.012 at weight 3e-6). That's
+  AdamW's eps (1e-8), added to √v to avoid dividing by 0, becoming as big as the gradients
+  themselves. Scaled fp16 ends up just as good as f32, not better.
+
+Times: each run here is 0.2 to 1 s on a shared, loaded machine, so they wobble.
+
+### Lesson 13: training on the GPU
+Lesson 7b's GPU matmul copies its inputs in and its result out on every call. Lesson 13 puts
+it into training and measures what that's worth.
+
+**How it's wired.** Every matmul and batched matmul in burst, forward and backward, now goes
+through one function (`src/device.rs`). By default it runs the CPU kernel from lesson 7.
+Inside a `use_gpu` scope it runs on the GPU instead:
+
+```rust
+let _gpu = burst::device::use_gpu(0)?;   // matmuls of at least 0 multiply-adds: all of them
+burst::device::set_buffer_pool(true);    // step 3 below
+// ... train as usual; nothing else changes ...
+```
+
+The choice is **per thread**, so a test that turns the GPU on can't change the answer of a CPU
+test running next to it. With no GPU (or off macOS), `use_gpu` returns the reason and the
+caller stays on the CPU; the lesson 13 tests then skip. Only matmuls move. Element-wise ops,
+softmax, the optimizer and autograd itself stay on the CPU, so every op's output is still a
+plain Rust `Vec` and every result has the same shape as before. The Metal kernel became
+batched (one dispatch does a whole `bmm`, the third grid dimension picks the matrix).
+
+**A profiler** (`src/profile.rs`), so the step's time can be split up honestly:
+- Forward: every op ends by recording itself in the graph. The time since the previous op
+  recorded itself is charged to this one. That's "the time it took to compute my output".
+- Backward: each op's backward rule is timed directly, plus adding gradients together, plus the
+  rest (sorting the graph, clearing old gradients).
+- Op names come free: a backward rule is a Rust closure, and its type name is something like
+  `burst::autograd::Var::softmax::{{closure}}`.
+- Matmul keeps its own counters: gathering views into order, the CPU kernel, and for the GPU:
+  making buffers and copying in, launching and waiting, the kernel itself (Metal's own
+  timestamps), and copying out.
+
+**The numbers.** The lesson 6 grokking step (P 97, width 128, 4 heads, all 4,704 shown facts
+per step, AdamW): forward, backward and optimizer, 21 matmul calls, 7.8 billion floating-point
+operations (GFLOP). Then the same model at width 512 (16 times the matmul work: 120 GFLOP).
+`cargo run --release --example gpu_train`. The machine is shared and was busy (load average
+about 4 on 12 cores), so single steps wobble by 10-20% and one CPU step at width 512 took 1.3 s
+instead of 0.6 s. The modes are run in turns and each figure is the **median** step: 40 steps
+per mode at width 128 (5 runs of 8), 12 at width 512 (3 runs of 4).
+
+| mode | width 128 step | vs CPU | width 512 step | vs CPU |
+|---|---|---|---|---|
+| CPU (lesson 7 kernel, all 12 cores) | 59.5 ms | 1.00x | 604 ms | 1.00x |
+| GPU, a new buffer for every input and output (lesson 7b as it was) | 59.6 ms | **1.00x** | 371 ms | 1.63x |
+| GPU, buffers kept and reused (a pool) | 45.2 ms | 1.32x | 293 ms | 2.06x |
+| GPU, pool, and transposed inputs read in place | 34.6 ms | **1.72x** | 230 ms | **2.62x** |
+
+All four give the same losses to 6 digits (4.464402 CPU vs 4.464404 GPU at width 128).
+
+Where an average step's time goes (ms):
+
+| | CPU, 128 | GPU first try, 128 | GPU best, 128 | CPU, 512 | GPU first try, 512 | GPU best, 512 |
+|---|---|---|---|---|---|---|
+| gather views (like `x.t()`) into order | 10.9 | 11.2 | 0 | 82.9 | 69.6 | 0 |
+| the arithmetic (CPU kernel or GPU kernel) | 33.8 | 14.3 | 12.2 | 527 | 150 | 149 |
+| GPU launch and wait, beyond the kernel | | 10.1 | 4.1 | | 28.4 | 8.2 |
+| copies in and out (and making buffers) | | 14.2 | 3.7 | | 63.2 | 16.8 |
+| **all matmul** | 44.7 | 50.3 | 20.5 | 610 | 313 | 176 |
+| everything else | 15.1 | 15.8 | 14.7 | 69 | 57 | 55 |
+| **step** | 59.8 | 66.1 | 35.2 | 679 | 370 | 231 |
+
+"Everything else" at width 128 is reshape, permute and narrow 7.9 ms (copying views into
+order), element-wise ops 2.8, softmax and cross-entropy 2.0, adding gradients 1.0, AdamW 0.7,
+embedding 0.2. Building and walking the graph is under 0.05 ms: autograd's bookkeeping is free
+next to the arithmetic.
+
+What this shows:
+- **The GPU kernel is fast; the first try still didn't help at width 128.** The kernel ran at
+  550-640 GFLOP/s against the CPU's 230 (800 against 230 at width 512), saving 19.5 ms a step.
+  Making fresh buffers and copying cost 14.2 ms and waiting for 21 separate launches another
+  10.1, so it came out even on the median step and 10% worse on the average.
+  `newBufferWithBytes` asks the operating system for fresh memory every call, and new memory has
+  to be mapped and zeroed before it's used.
+- **Reusing buffers (step 3)** cut the copies from 14.2 ms to 3.7, and the launch-and-wait
+  overhead from 10.1 to 4.1, about 0.2 ms per matmul (probably because the GPU no longer has to
+  set up new memory before it can start). What's left of the copying is a plain `memcpy` into
+  memory the GPU can already see.
+- **The biggest copy wasn't the CPU-GPU one.** It was gathering transposed views into order
+  before every matmul: 11 ms at width 128, 70-83 ms at width 512. The weight gradient is
+  xᵀ · dY, and reading x down its columns jumps a whole row's width at every step (lesson 7's
+  cache problem again). The GPU kernel now takes two flags, "a is stored transposed" and "b is
+  stored transposed", and just reads with the indices swapped, so the gather disappears. Same
+  sums in the same order, so the same bits (tested). The CPU kernel could learn the same trick;
+  it hasn't yet, so the CPU column still pays it.
+- **Amdahl's law sets the ceiling.** Only the matmul moved. At width 128 the other 15 ms stay
+  on the CPU, so even a GPU matmul that took no time at all would give at most 60 / 15 = 4x;
+  with this kernel and no overhead, (12 + 15) ms is 2.2x. We got 1.72x. At width 512 the matmul
+  is 90% of the CPU step, so the ceiling is higher: 604 / (149 + 55) = 3.0x, and we got 2.62x.
+  Bigger models are where GPUs pay; tiny ones are where the fixed costs win.
+- **Not done: wrapping Rust memory with `newBufferWithBytesNoCopy`.** Apple chips share one
+  memory, so the GPU could read a tensor's own buffer with no copy at all. Metal needs that
+  buffer to start on a page boundary (16 KB here) and be a whole number of pages long, and to
+  stay alive until the GPU is done; burst's tensors are plain `Vec`s with no such promise. The
+  copies it would save are now 3.7 ms of 35 (width 128) and 17 of 231 (width 512): a tenth of
+  the step or less. The real next step is bigger: keep tensors on the GPU and run the element-wise ops there too,
+  launching many ops per wait instead of one. That's what PyTorch's CUDA tensors do.
+
+**The profiler found a CPU bug too.** Narrow's backward (put the gradient back into a tensor
+of zeros) wrote one element at a time through lesson 1's odometer: about 9.5 ms of a 66 ms
+step. It now copies a row at a time: 1.6 ms, same numbers. That (plus not copying matmul inputs
+that are already in order, a saving inside the noise) is why lesson 6's step is now about 60 ms
+on the CPU. Lesson 6 quoted 0.12 s on a busier machine; measured at the start of this lesson,
+before either change, it was 69 ms.
+
+**Is it right?** (`tests/lesson13.rs`, each well under a second):
+- **GPU training matches CPU training within a tolerance**, not to the bit: the GPU fuses each
+  multiply and add into one rounding (FMA), the CPU rounds twice. A small grokking model (P 13,
+  width 16) trained 40 steps with every matmul on the GPU: losses agree to 4e-7, and every
+  parameter to 1.7e-6, **except one**.
+- **The exception, found by that test: the attention key bias drifted by 0.0085**, nearly the
+  learning rate. Adding the same number to every score in a softmax row changes nothing, and
+  the key bias does exactly that (it adds q · b to every score in a row). So its true gradient
+  is exactly 0, and what it gets is rounding noise: 4e-10, against 4e-3 for the query bias and
+  2e-2 for the value bias (tested). AdamW divides each gradient by its own typical size, so it
+  turns that noise into full steps of about the learning rate in random directions. CPU and GPU
+  make different noise, so their key biases wander apart. It changes no output. PyTorch's
+  `nn.MultiheadAttention` has the same key bias, with the same exactly-zero gradient.
+- **The GPU gives the same bits every run**, and with the buffer pool on or off, and with
+  transposes read in place or gathered first.
+- **Gradcheck passes with the GPU on**: matmul, matmul of a transpose, bmm, bmm of transposes,
+  and a whole attention layer.
+- **The choice stays on its thread and goes away with the guard**: another thread, and the same
+  thread after `use_gpu`'s guard is dropped, get the CPU's answer to the bit.
+
+## What it should be good at that PyTorch isn't (later lessons)
+- **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit
+  repeatable runs, and every step of the computation visible, not just the hooks PyTorch offers.
+- **Lifelab and Genesis:** thousands of tiny networks evolved without gradients. PyTorch pays a fixed
+  cost for every op, so tiny networks are slow there; plain Rust loops are fast.
+- **Starlab (Cone):** a small mixture-of-experts model you can step through by hand, with hard
+  routing and straight-through gradients, seeded so runs repeat exactly. It's a teaching tool for
+  Cone, not a replacement for its PyTorch code.
+
+## Words you'll see
+- **storage / buffer**: the one flat list of numbers behind a tensor and all its views.
+- **stride**: how many places to jump in the buffer for one step along a dimension.
+- **view**: a new tensor that shares the same buffer (no copy).
+- **contiguous**: the elements sit in the buffer in reading order, with no gaps.
+- **leaf**: a number you made directly (an input or a weight), not computed from others.
+- **gradient**: how much the output moves when you nudge this number. Training moves numbers against it.
+- **constant / parameter**: constants (data, answers) never get gradients; parameters do, and
+  only operations that touch a parameter get recorded in the graph.
+- **mod p**: keep only the remainder after dividing by p. 9 mod 7 = 2. "a ≡ b (mod p)" means a and b leave the same remainder.
+- **fitness**: in evolution, a network's score on the task. Selection favours higher fitness.
+- **logits**: a network's raw scores per class, before softmax turns them into probabilities.
+- **cross-entropy**: the loss for classification: minus the log of the probability given to the right answer.
+- **FMA (fused multiply-add)**: a · b + c in one instruction with one rounding at the end, instead of two. GPUs use it everywhere; it's why their last digits differ from the CPU's.
+- **Amdahl's law**: speeding up one part of a job by any amount can't make the whole job faster than the time the other parts take. If 75% of a step is matmul, a perfect GPU matmul gives at most 4x.
+- **profiler**: a tool that measures where a program's time goes, so you speed up the part that matters.
+- **launch / wait**: handing work to the GPU and waiting for it to say it's done. It costs time even when the work is tiny (here about 0.2 ms each).
+
+License: AGPL-3.0-or-later (see `LICENSE`).

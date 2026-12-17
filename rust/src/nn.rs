@@ -67,7 +67,8 @@ impl Embedding {
     }
 }
 
-/// Multi-head self-attention, laid out like PyTorch's nn.MultiheadAttention (no mask).
+/// Multi-head self-attention, laid out like PyTorch's nn.MultiheadAttention (no mask, or the
+/// causal mask with `forward_causal`).
 ///
 /// Each token makes a query ("what am I looking for"), a key ("what I have") and a value
 /// ("what I'll pass on"). Each token's output is an average of all the values, weighted by how
@@ -93,8 +94,19 @@ impl Attention {
         Attention { in_proj, out_proj, heads }
     }
 
-    /// x is [batch, tokens, width]; so is the result.
+    /// x is [batch, tokens, width]; so is the result. Every token sees every token.
     pub fn forward(&self, x: &Var) -> Var {
+        self.forward_masked(x, false)
+    }
+
+    /// Lesson 14: the same, but each token only sees itself and the tokens before it (the
+    /// causal mask, [`Var::causal_mask`]). What a language model needs, so it can't peek at the
+    /// token it's being asked to predict.
+    pub fn forward_causal(&self, x: &Var) -> Var {
+        self.forward_masked(x, true)
+    }
+
+    fn forward_masked(&self, x: &Var, causal: bool) -> Var {
         let s = x.shape();
         let (b, t, w) = (s[0], s[1], s[2]);
         let (h, d) = (self.heads, w / self.heads);
@@ -103,6 +115,7 @@ impl Attention {
         let split = |i: usize| qkv.narrow(2, i * w, w).reshape(&[b, t, h, d]).permute(&[0, 2, 1, 3]).reshape(&[b * h, t, d]);
         let (q, k, v) = (split(0), split(1), split(2));
         let scores = q.bmm(&k.transpose(1, 2)).scale(1.0 / (d as f32).sqrt()); // [b*h, t, t]
+        let scores = if causal { scores.causal_mask() } else { scores };
         let mixed = scores.softmax().bmm(&v); // [b*h, t, d]
         let joined = mixed.reshape(&[b, h, t, d]).permute(&[0, 2, 1, 3]).reshape(&[b, t, w]);
         self.out_proj.forward(&joined)
