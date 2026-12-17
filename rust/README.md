@@ -26,6 +26,7 @@ cargo run --release --example vs_pytorch     # lesson 16: burst against PyTorch,
 cargo run --release --example resident -- 128 2048   # lesson 17: CPU vs lesson 13 vs GPU-resident, waiting or queued (a few seconds)
 cargo run --release --example gpu_matmul   # lesson 18: lesson 7b's GPU kernel vs 4 x 4 per thread (a few seconds)
 cargo run --release --example resident_train -- 512 256 4 20   # lesson 19: SGD steps, CPU autograd vs all on the GPU (a few seconds)
+cargo run --release --example resident_adam -- 512 256   # lesson 20: AdamW on the CPU vs on the GPU (a few seconds)
 ```
 
 ## Lessons
@@ -51,6 +52,7 @@ cargo run --release --example resident_train -- 512 256 4 20   # lesson 19: SGD 
 | 17 | Keep it on the GPU: tensors that live in GPU memory, and queueing GPU work instead of waiting for each op | `src/resident.rs`, `tests/lesson17.rs`, `examples/resident.rs` | done: 3x to 7x the CPU, against lesson 13's 0.6x to 1.9x on the same model |
 | 18 | A faster GPU matmul: 4 × 4 outputs per thread (register blocking), the same bits as before | `src/resident.rs`, `tests/lesson18.rs`, `examples/gpu_matmul.rs` | done: 2.1x to 2.6x faster kernel from n = 512 up; lesson 17's model 11x the CPU at width 512 |
 | 19 | Training on the GPU, start to finish: backward written by hand, an in-place SGD step, one command buffer a step | `src/gpu_backprop.rs`, `tests/lesson19.rs`, `examples/resident_train.rs` | done: 5x to 9x the CPU's autograd, same loss to 6 digits |
+| 20 | AdamW on the GPU: the optimizer's running averages kept next to the weights, against AdamW on the CPU | `src/gpu_backprop.rs`, `tests/lesson20.rs`, `examples/resident_adam.rs` | done: CPU AdamW was 45% of a GPU step at width 512; on the GPU, about 4 ms of 17.5 |
 
 ### Lesson 1: a tensor is a flat list plus a rule for reading it
 A tensor isn't a grid of numbers. It's **one flat buffer** plus a **shape** and **strides**.
@@ -1145,6 +1147,56 @@ no GPU, and the file is macOS only):
 - 30 SGD steps on the GPU follow 30 on the CPU: every step's loss within 1e-4 of the CPU's
   (relative), the loss falls, and the weights at the end agree to 1e-4.
 - A training step (2 blocks) is 37 kernels in exactly 1 command buffer.
+
+### Lesson 20: AdamW on the GPU
+Lesson 19 trained with plain SGD. Real training uses AdamW (lesson 4), and AdamW keeps two
+running averages for every weight, m and v: three times the weights' memory, read and written
+every step. Where those live matters.
+
+`GpuAdamW` (`src/gpu_backprop.rs`) keeps m and v on the GPU next to the weights, and one
+kernel per parameter does the whole update in place, the same formula as `src/optim.rs`:
+decay the weight, update m and v, step by lr · m̂ / (√v̂ + eps). The bias corrections
+1 − beta^t are worked out once a step on the CPU, in the same float32 arithmetic as the CPU
+version, and passed in. `Device::write` (new) overwrites a GpuTensor from the CPU, waiting
+first for any queued work that still reads it.
+
+The experiment puts the optimizer in three places, same model, data and starting weights
+(lesson 19's task, AdamW at lr 1e-3, PyTorch's other defaults). From
+`cargo run --release --example resident_adam -- <width> <rows>` (4 blocks; ms a step):
+
+| width, rows (weights) | all on the CPU | GPU forward and backward, AdamW on the CPU | all on the GPU |
+|---|---|---|---|
+| 128, 256 (0.5 million) | 14.1 | 5.73 (2.5x) | **1.79 (7.9x)** |
+| 512, 256 (8.4 million) | 131 | 26.3 (5.0x) | **17.5 (7.5x)** |
+| 512, 2,048 (8.4 million) | 696 | 85.2 (8.2x) | **71.1 (9.8x)** |
+
+All three reach the same loss to 6 digits. Where the middle column's time goes, per step:
+
+| width, rows | GPU work + gradients down | AdamW on the CPU | weights back up |
+|---|---|---|---|
+| 128, 256 | 4.27 | 1.06 | 0.06 |
+| 512, 256 | 13.2 | 11.8 | 1.04 |
+| 512, 2,048 | 71.7 | 12.1 | 1.06 |
+
+What it shows:
+- **The optimizer's cost grows with the weights, not the batch.** AdamW on the CPU costs
+  about 12 ms a step for 8.4 million weights whether the batch is 256 rows or 2,048. With 256
+  rows that is 45% of the step; with 2,048 rows, when forward and backward are 8 times more
+  work, it's 14%. Big models with small batches per step are where it hurts most.
+- **On the GPU it all but disappears.** All on the GPU, AdamW is one pass over each weight
+  with no copies and no waiting: about 4 ms of the 17.5 at width 512 (the step minus lesson
+  19's SGD step of about 12 ms). That is the reason PyTorch keeps optimizer state on the same
+  device as the parameters, and why "fused" AdamW (one kernel for every parameter at once)
+  exists.
+- **The copies themselves were cheap here** (weights back up: 1 ms for 34 MB). As in lesson 17,
+  the CPU and GPU share memory on this machine; on a PC with a graphics card the middle column
+  would also pay to send every gradient across the bus and every weight back, each step.
+
+**Is it right?** (`tests/lesson20.rs`, 3 tests): three AdamW steps with weight decay give the
+CPU's AdamW's weights to within 1e-6 (the GPU fuses multiply-adds, the CPU rounds each step);
+30 AdamW training steps on the GPU follow 30 on the CPU (every loss within 1e-4 relative, the
+loss more than halves, the final weights agree to 1e-4); and `write` waits for queued work
+that still reads the old numbers.
 
 ## What it should be good at that PyTorch isn't (later lessons)
 - **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit

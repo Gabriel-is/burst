@@ -149,6 +149,24 @@ kernel void sgd(device const float* p [[buffer(0)]], device const float* g [[buf
 }
 "#;
 
+/// Lesson 20: AdamW, one thread per number, updating p, m and v in place. The same formula as
+/// burst's CPU AdamW (`src/optim.rs`); fix1 and fix2 are the bias corrections 1 - beta^t,
+/// worked out once per step on the CPU.
+const ADAMW: &str = r#"
+struct AdamP { uint n; float lr, b1, b2, eps, wd, fix1, fix2; };
+kernel void adamw(device float* p [[buffer(0)]], device const float* g [[buffer(1)]],
+                  device float* m [[buffer(2)]], device float* v [[buffer(3)]],
+                  constant AdamP& a [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (i >= a.n) return;
+    float decayed = p[i] * (1.0f - a.lr * a.wd);
+    float mi = a.b1 * m[i] + (1.0f - a.b1) * g[i];
+    float vi = a.b2 * v[i] + (1.0f - a.b2) * g[i] * g[i];
+    m[i] = mi;
+    v[i] = vi;
+    p[i] = decayed - a.lr * (mi / a.fix1) / (sqrt(vi / a.fix2) + a.eps);
+}
+"#;
+
 /// What the device has done, added up since the last [`Device::take_counts`].
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Counts {
@@ -242,7 +260,7 @@ impl Device {
                     return Err("no Metal device".to_string());
                 }
                 let queue: Id = send0(device, "newCommandQueue");
-                let source = format!("{KERNEL}\n{ELEMENTWISE}\n{BLOCKED}\n{BACKWARD}");
+                let source = format!("{KERNEL}\n{ELEMENTWISE}\n{BLOCKED}\n{BACKWARD}\n{ADAMW}");
                 let mut err: Id = ptr::null_mut();
                 let library: Id =
                     send3(device, "newLibraryWithSource:options:error:", ns_string(&source), ptr::null_mut::<c_void>(), &mut err as *mut Id);
@@ -250,7 +268,7 @@ impl Device {
                     return Err(format!("kernels didn't compile: {}", error_text(err)));
                 }
                 let mut pipelines = HashMap::new();
-                for name in ["bmm", "bmm4", "add", "add_rows", "relu", "gelu_tanh", "gelu_tanh_back", "sum_rows", "sub_scale", "sgd"] {
+                for name in ["bmm", "bmm4", "add", "add_rows", "relu", "gelu_tanh", "gelu_tanh_back", "sum_rows", "sub_scale", "sgd", "adamw"] {
                     let function: Id = send1(library, "newFunctionWithName:", ns_string(name));
                     let p: Id = send2(device, "newComputePipelineStateWithFunction:error:", function, &mut err as *mut Id);
                     send0::<()>(function, "release");
@@ -315,6 +333,20 @@ impl Device {
         Tensor::from_vec(out, &g.shape)
     }
 
+    /// Lesson 20: overwrite a GpuTensor's numbers from the CPU (waits for queued work first,
+    /// which might still be reading them).
+    pub fn write(&self, g: &GpuTensor, t: &Tensor) {
+        self.mine(&[g]);
+        assert_eq!(g.shape(), t.shape(), "write: shapes differ");
+        self.flush();
+        let data = t.to_vec();
+        unsafe {
+            let dst: *mut f32 = send0(g.buf, "contents");
+            ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+        }
+        self.0.count(|c| c.uploads += 1);
+    }
+
     /// Hand the queued ops to the GPU and wait until they're done (PyTorch's
     /// `torch.cuda.synchronize()`). Does nothing if nothing is queued.
     pub fn flush(&self) {
@@ -347,7 +379,7 @@ impl Device {
 
     /// Put one kernel into the open command buffer (opening one if needed); unless queueing,
     /// run it and wait right away.
-    fn dispatch(&self, kernel: &str, bufs: [Id; 3], params: &[u32], groups: MtlSize, threads: MtlSize, per_thread: bool) {
+    fn dispatch(&self, kernel: &str, bufs: &[Id], params: &[u32], groups: MtlSize, threads: MtlSize, per_thread: bool) {
         unsafe {
             let pool = objc_autoreleasePoolPush();
             let enc = {
@@ -363,10 +395,10 @@ impl Device {
                 open.unwrap().1
             };
             send1::<Id, ()>(enc, "setComputePipelineState:", self.0.pipelines[kernel]);
-            for (i, buf) in bufs.into_iter().enumerate() {
+            for (i, &buf) in bufs.iter().enumerate() {
                 send3::<Id, u64, u64, ()>(enc, "setBuffer:offset:atIndex:", buf, 0, i as u64);
             }
-            send3::<*const c_void, u64, u64, ()>(enc, "setBytes:length:atIndex:", params.as_ptr() as *const c_void, (params.len() * 4) as u64, 3);
+            send3::<*const c_void, u64, u64, ()>(enc, "setBytes:length:atIndex:", params.as_ptr() as *const c_void, (params.len() * 4) as u64, bufs.len() as u64);
             // A compute encoder runs its dispatches one after another, and Metal tracks that a
             // later one reads what an earlier one wrote, so queued ops see each other's results.
             let call = if per_thread { "dispatchThreads:threadsPerThreadgroup:" } else { "dispatchThreadgroups:threadsPerThreadgroup:" };
@@ -388,7 +420,7 @@ impl Device {
         let n = a.numel();
         let grid = MtlSize { width: n.max(1) as u64, height: 1, depth: 1 };
         let threads = MtlSize { width: 256, height: 1, depth: 1 };
-        self.dispatch(kernel, [a.buf, b.map_or(a.buf, |b| b.buf), out.buf], &[n as u32, cols as u32], grid, threads, true);
+        self.dispatch(kernel, &[a.buf, b.map_or(a.buf, |b| b.buf), out.buf], &[n as u32, cols as u32], grid, threads, true);
         out
     }
 
@@ -434,7 +466,7 @@ impl Device {
         let (kernel, tile) = if self.0.blocked.get() { ("bmm4", 64) } else { ("bmm", 16) };
         let groups = MtlSize { width: n.div_ceil(tile) as u64, height: m.div_ceil(tile) as u64, depth: 1 };
         let threads = MtlSize { width: 16, height: 16, depth: 1 };
-        self.dispatch(kernel, [x.buf, w.buf, out.buf], &[m as u32, k as u32, n as u32, flags], groups, threads, false);
+        self.dispatch(kernel, &[x.buf, w.buf, out.buf], &[m as u32, k as u32, n as u32, flags], groups, threads, false);
         out
     }
 
@@ -452,7 +484,7 @@ impl Device {
         let out = self.empty(&[cols]);
         let grid = MtlSize { width: cols.max(1) as u64, height: 1, depth: 1 };
         let threads = MtlSize { width: 64, height: 1, depth: 1 };
-        self.dispatch("sum_rows", [a.buf, a.buf, out.buf], &[a.numel() as u32, cols as u32], grid, threads, true);
+        self.dispatch("sum_rows", &[a.buf, a.buf, out.buf], &[a.numel() as u32, cols as u32], grid, threads, true);
         out
     }
 
@@ -472,10 +504,23 @@ impl Device {
         self.run_elementwise("sgd", [p.buf, g.buf, p.buf], p.numel(), lr.to_bits());
     }
 
+    /// Lesson 20: one AdamW step on p in place, with its running averages m and v (also on
+    /// the GPU, updated in place). `fix` is (1 - beta1^t, 1 - beta2^t).
+    #[allow(clippy::too_many_arguments)]
+    pub fn adamw_step(&self, p: &GpuTensor, g: &GpuTensor, m: &GpuTensor, v: &GpuTensor, lr: f32, betas: (f32, f32), eps: f32, wd: f32, fix: (f32, f32)) {
+        self.mine(&[p, g, m, v]);
+        assert!(p.shape == g.shape && p.shape == m.shape && p.shape == v.shape, "adamw_step: shapes differ");
+        let n = p.numel();
+        let params = [n as u32, lr.to_bits(), betas.0.to_bits(), betas.1.to_bits(), eps.to_bits(), wd.to_bits(), fix.0.to_bits(), fix.1.to_bits()];
+        let grid = MtlSize { width: n.max(1) as u64, height: 1, depth: 1 };
+        let threads = MtlSize { width: 256, height: 1, depth: 1 };
+        self.dispatch("adamw", &[p.buf, g.buf, m.buf, v.buf], &params, grid, threads, true);
+    }
+
     fn run_elementwise(&self, kernel: &str, bufs: [Id; 3], n: usize, extra: u32) {
         let grid = MtlSize { width: n.max(1) as u64, height: 1, depth: 1 };
         let threads = MtlSize { width: 256, height: 1, depth: 1 };
-        self.dispatch(kernel, bufs, &[n as u32, extra], grid, threads, true);
+        self.dispatch(kernel, &bufs, &[n as u32, extra], grid, threads, true);
     }
 
     /// nn.Linear: x wᵀ + b.

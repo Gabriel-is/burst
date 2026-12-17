@@ -1,4 +1,4 @@
-//! Lesson 19: training on the GPU, start to finish.
+//! Lessons 19 and 20: training on the GPU, start to finish (SGD, then AdamW).
 //!
 //! Lesson 17 kept the forward pass on the GPU. Training also needs backward and the optimizer
 //! step, and if those run on the CPU every gradient has to come back each step. So here they
@@ -81,15 +81,52 @@ pub fn backward(dev: &Device, weights: &[[GpuTensor; 4]], saved: &Saved, d: GpuT
 /// forward pass (before the update), still on the GPU. Nothing waits: call `dev.flush()` (or
 /// download something) to run it.
 pub fn sgd_step(dev: &Device, weights: &[[GpuTensor; 4]], x: &GpuTensor, y: &GpuTensor, lr: f32) -> GpuTensor {
-    let (out, saved) = forward_saving(dev, weights, x);
-    let d = dev.sub_scale(&out, y, 2.0 / out.numel() as f32);
-    let grads = backward(dev, weights, &saved, d);
+    let (out, grads) = loss_grads(dev, weights, x, y);
     for (ws, gs) in weights.iter().zip(&grads) {
         for (w, g) in ws.iter().zip(gs) {
             dev.sgd_step(w, g, lr);
         }
     }
     out
+}
+
+/// Forward and backward for mean squared error against y: (the output, every gradient).
+pub fn loss_grads(dev: &Device, weights: &[[GpuTensor; 4]], x: &GpuTensor, y: &GpuTensor) -> (GpuTensor, Vec<[GpuTensor; 4]>) {
+    let (out, saved) = forward_saving(dev, weights, x);
+    let d = dev.sub_scale(&out, y, 2.0 / out.numel() as f32);
+    let grads = backward(dev, weights, &saved, d);
+    (out, grads)
+}
+
+/// Lesson 20: AdamW with its running averages kept on the GPU, next to the weights.
+/// PyTorch's defaults, like burst's CPU AdamW: betas (0.9, 0.999), eps 1e-8, decay 0.01.
+pub struct GpuAdamW {
+    pub lr: f32,
+    pub betas: (f32, f32),
+    pub eps: f32,
+    pub weight_decay: f32,
+    m: Vec<[GpuTensor; 4]>,
+    v: Vec<[GpuTensor; 4]>,
+    t: i32,
+}
+
+impl GpuAdamW {
+    pub fn new(dev: &Device, weights: &[[GpuTensor; 4]], lr: f32) -> GpuAdamW {
+        let zeros = || weights.iter().map(|ws| [0, 1, 2, 3].map(|i| dev.upload(&crate::Tensor::zeros(ws[i].shape())))).collect::<Vec<_>>();
+        GpuAdamW { lr, betas: (0.9, 0.999), eps: 1e-8, weight_decay: 0.01, m: zeros(), v: zeros(), t: 0 }
+    }
+
+    /// One step: every weight updated in place from its gradient.
+    pub fn step(&mut self, dev: &Device, weights: &[[GpuTensor; 4]], grads: &[[GpuTensor; 4]]) {
+        self.t += 1;
+        // The same f32 arithmetic as src/optim.rs, so both start each step from the same fix.
+        let fix = (1.0 - self.betas.0.powi(self.t), 1.0 - self.betas.1.powi(self.t));
+        for l in 0..weights.len() {
+            for i in 0..4 {
+                dev.adamw_step(&weights[l][i], &grads[l][i], &self.m[l][i], &self.v[l][i], self.lr, self.betas, self.eps, self.weight_decay, fix);
+            }
+        }
+    }
 }
 
 /// The same model and loss on the CPU with lesson 4's autograd, as the reference: each block's
