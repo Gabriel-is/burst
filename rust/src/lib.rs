@@ -6,6 +6,7 @@
 //! - [`autograd`], [`nn`], [`optim`]: lesson 4, autograd on tensors, layers, SGD and AdamW.
 //! - [`grok`]: lesson 6, attention and the grokking experiment from ../grok.py.
 //! - [`kernels`]: lesson 7, fast matmul (cache order, register blocking, threads).
+//! - [`moe`]: lesson 8, a tiny mixture of experts with hard routing (for Starlab / Cone).
 //! - [`data`]: small seeded toy datasets.
 //! - [`rng`]: a seeded random number generator, so every run is reproducible.
 
@@ -13,6 +14,7 @@ pub mod autograd;
 pub mod data;
 pub mod grok;
 pub mod kernels;
+pub mod moe;
 pub mod nn;
 pub mod optim;
 pub mod rng;

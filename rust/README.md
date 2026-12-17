@@ -12,6 +12,7 @@ cargo run --example xor       # lesson 3: a tiny network learns XOR
 cargo run --release --example spiral   # lesson 4: a real training loop on tensors
 cargo run --release --example grok     # lesson 6: the grokking experiment (about 1.5 hours)
 cargo run --release --example bench    # lesson 7: naive vs fast matrix multiply
+cargo run --release --example moe -- switch 1.0   # lesson 8: experts vs a dense MLP
 ```
 
 ## Lessons
@@ -25,6 +26,7 @@ cargo run --release --example bench    # lesson 7: naive vs fast matrix multiply
 | 5 | Is it right? Gradient checks four ways (PyTorch comparison still to come) | `tests/lesson5.rs` | done |
 | 6 | Attention, a small transformer, then the `../grok.py` experiment: does it find clock arithmetic too? | `src/grok.rs`, `tests/lesson6.rs` | built; full run in progress |
 | 7 | Speed: a fast matmul (done), then a Metal GPU kernel | `src/kernels.rs` | CPU done |
+| 8 | A tiny mixture of experts, for Starlab / Cone | `src/moe.rs`, `tests/lesson8.rs` | done |
 
 ### Lesson 1: a tensor is a flat list plus a rule for reading it
 A tensor isn't a grid of numbers. It's **one flat buffer** plus a **shape** and **strides**.
@@ -155,6 +157,27 @@ Matrix multiply, from `cargo run --release --example bench` (measured with other
 Both give exactly the same numbers (largest difference 0), because both add in the same order.
 The grokking step went from 2.5 s to 0.12 s (20x). Next in lesson 7: the same matmul as a Metal
 GPU kernel.
+
+### Lesson 8: a tiny mixture of experts (for Starlab / Cone)
+Instead of one MLP, keep several small ones ("experts") and a router that sends each token to
+just one. Every token pays for one expert, but the model holds all of them. Which expert weights
+a token needs loaded is Cone's question; here you can step through it by hand (`src/moe.rs`).
+- **Hard routing has no slope.** Picking the top expert is an argmax: nudge the router and the
+  choice usually doesn't change, so its gradient is zero. Two fixes, both built:
+  - *Switch gating*: scale the chosen expert's output by its router probability. The router
+    learns, but the output is scaled, not exactly the expert's.
+  - *Straight-through*: forward, the output **is** exactly the chosen expert's (tested to the
+    bit). Backward, it pretends the scale was the probability. A deliberate white lie, so a
+    gradient check can't be used on it. For a linear loss both fixes give the router the
+    identical gradient (tested).
+- **Grouped expert matmul**: each expert's tokens are gathered, run through it as one batch,
+  and put back in order. An expert with no tokens does no work.
+- **Dead experts.** With the usual small load-balancing weight (0.01), one of 4 experts got
+  **zero tokens** by step 100 and never came back: no tokens, no gradient, no way back. With
+  weight 1.0, all four survive, each takes exactly one of the four clusters (100% routing
+  purity), and the mixture beats a dense MLP of the same cost per token (loss 0.035 vs 0.048).
+- Every forward pass returns its routes and per-expert counts, i.e. a routing trace of the kind
+  Cone feeds into its cache simulations.
 
 ## What it should be good at that PyTorch isn't (later lessons)
 - **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit

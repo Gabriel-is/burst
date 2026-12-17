@@ -357,6 +357,13 @@ impl Var {
         Var::from_op(self.value().index_rows(&ids), vec![self.clone()], move |g| vec![g.index_add_rows(&ids, rows)])
     }
 
+    /// The reverse of index_rows: add row i of self into row ids[i] of a [rows, width] grid of
+    /// zeros. Mixture-of-experts uses it to put each expert's outputs back in token order.
+    pub fn scatter_rows(&self, ids: &[usize], rows: usize) -> Var {
+        let ids = ids.to_vec();
+        Var::from_op(self.value().index_add_rows(&ids, rows), vec![self.clone()], move |g| vec![g.index_rows(&ids)])
+    }
+
     // ---------- backward ----------
 
     fn topo_order(&self) -> Vec<Var> {
