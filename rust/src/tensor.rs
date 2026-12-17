@@ -229,10 +229,32 @@ impl Tensor {
         out
     }
 
+    /// Lesson 7: walk a tensor one row (last dimension) at a time instead of one element at a
+    /// time. Returns where each row starts in the buffer, the row length and the step between
+    /// its elements. The inner loop over a row is then a plain loop the compiler can speed up.
+    fn rows(&self) -> (Vec<usize>, usize, usize) {
+        if self.ndim() == 0 {
+            return (vec![self.offset], 1, 0);
+        }
+        let last = self.ndim() - 1;
+        if self.numel() == 0 {
+            return (vec![], self.shape[last], self.strides[last]);
+        }
+        (self.narrow(last, 0, 1).storage_positions(), self.shape[last], self.strides[last])
+    }
+
     /// All elements, in order, as a plain Vec (always a copy).
     pub fn to_vec(&self) -> Vec<f32> {
         let s = self.storage.borrow();
-        self.storage_positions().into_iter().map(|i| s[i]).collect()
+        if self.is_contiguous() {
+            return s[self.offset..self.offset + self.numel()].to_vec();
+        }
+        let (starts, len, step) = self.rows();
+        let mut out = Vec::with_capacity(self.numel());
+        for st in starts {
+            out.extend((0..len).map(|j| s[st + j * step]));
+        }
+        out
     }
 
     // ---------- views: new shape/strides/offset, same buffer ----------
@@ -349,7 +371,17 @@ impl Tensor {
         let (a, b) = (self.expand(&shape), other.expand(&shape));
         let data = {
             let (sa, sb) = (a.storage.borrow(), b.storage.borrow());
-            a.storage_positions().into_iter().zip(b.storage_positions()).map(|(i, j)| f(sa[i], sb[j])).collect()
+            let ((ra, len, da), (rb, _, db)) = (a.rows(), b.rows());
+            let mut out = Vec::with_capacity(a.numel());
+            for (pa, pb) in ra.into_iter().zip(rb) {
+                match (da, db) {
+                    // The common cases get their own loops: same-shape rows, and a broadcast number.
+                    (1, 1) => out.extend(sa[pa..pa + len].iter().zip(&sb[pb..pb + len]).map(|(&x, &y)| f(x, y))),
+                    (1, 0) => out.extend(sa[pa..pa + len].iter().map(|&x| f(x, sb[pb]))),
+                    _ => out.extend((0..len).map(|j| f(sa[pa + j * da], sb[pb + j * db]))),
+                }
+            }
+            out
         };
         Tensor::from_vec(data, &shape)
     }
@@ -381,19 +413,20 @@ impl Tensor {
         assert!(dim < self.ndim(), "sum_dim: no dimension {dim}");
         let mut out_shape = self.shape.clone();
         out_shape[dim] = 1;
-        let (in_strides, out_strides) = (contiguous_strides(&self.shape), contiguous_strides(&out_shape));
-        let mut out = vec![0.0f32; out_shape.iter().product()];
-        for (flat, v) in self.to_vec().into_iter().enumerate() {
-            // Turn the flat position back into an index, then drop the summed dimension.
-            let (mut rest, mut o) = (flat, 0);
-            for d in 0..self.ndim() {
-                let i = rest / in_strides[d];
-                rest %= in_strides[d];
-                if d != dim {
-                    o += i * out_strides[d];
+        // View the data as [outer, size, inner] and add the middle dimension away.
+        let outer: usize = self.shape[..dim].iter().product();
+        let size = self.shape[dim];
+        let inner: usize = self.shape[dim + 1..].iter().product();
+        let x = self.to_vec();
+        let mut out = vec![0.0f32; outer * inner];
+        for o in 0..outer {
+            let acc = &mut out[o * inner..(o + 1) * inner];
+            for j in 0..size {
+                let row = &x[(o * size + j) * inner..(o * size + j + 1) * inner];
+                for (a, &v) in acc.iter_mut().zip(row) {
+                    *a += v;
                 }
             }
-            out[o] += v;
         }
         Tensor::from_vec(out, &out_shape)
     }
@@ -415,24 +448,68 @@ impl Tensor {
         t.reshape(shape)
     }
 
-    /// Matrix multiply, [m, k] x [k, n] = [m, n]. The plain triple loop: lesson 7 makes it fast.
-    /// Reads through strides, so it works on transposed views without copying them.
+    /// Matrix multiply, [m, k] x [k, n] = [m, n]. Works on views (like a transpose): they're
+    /// copied into order first, then the fast kernel from lesson 7 does the work.
     pub fn matmul(&self, other: &Tensor) -> Tensor {
         assert!(self.ndim() == 2 && other.ndim() == 2, "matmul here is 2-D only");
         let (m, k, n) = (self.shape[0], self.shape[1], other.shape[1]);
         assert_eq!(k, other.shape[0], "matmul: {:?} x {:?}, inner sizes differ", self.shape, other.shape);
-        let (sa, sb) = (self.storage.borrow(), other.storage.borrow());
-        let (a0, a1, b0, b1) = (self.strides[0], self.strides[1], other.strides[0], other.strides[1]);
-        let mut out = vec![0.0f32; m * n];
-        for i in 0..m {
-            for p in 0..k {
-                let a = sa[self.offset + i * a0 + p * a1];
-                for j in 0..n {
-                    out[i * n + j] += a * sb[other.offset + p * b0 + j * b1];
-                }
+        Tensor::from_vec(crate::kernels::matmul(&self.to_vec(), &other.to_vec(), m, k, n), &[m, n])
+    }
+}
+
+impl Tensor {
+    // ---------- lesson 6: batches, gathering and scattering ----------
+
+    /// Batched matrix multiply: [batch, m, k] x [batch, k, n] = [batch, m, n].
+    /// One ordinary matmul per batch entry.
+    pub fn bmm(&self, other: &Tensor) -> Tensor {
+        assert!(self.ndim() == 3 && other.ndim() == 3, "bmm wants two 3-D tensors");
+        assert_eq!(self.shape[0], other.shape[0], "bmm: batch sizes differ");
+        let (b, m, k, n) = (self.shape[0], self.shape[1], self.shape[2], other.shape[2]);
+        assert_eq!(k, other.shape[1], "bmm: {:?} x {:?}, inner sizes differ", self.shape, other.shape);
+        Tensor::from_vec(crate::kernels::bmm(&self.to_vec(), &other.to_vec(), b, m, k, n), &[b, m, n])
+    }
+
+    /// Rows `ids` of a [rows, width] table, as [ids.len(), width]. An embedding lookup.
+    pub fn index_rows(&self, ids: &[usize]) -> Tensor {
+        assert_eq!(self.ndim(), 2, "index_rows wants a [rows, width] table");
+        let (rows, w) = (self.shape[0], self.shape[1]);
+        let table = self.contiguous().to_vec();
+        let mut out = Vec::with_capacity(ids.len() * w);
+        for &id in ids {
+            assert!(id < rows, "index_rows: row {id} of {rows}");
+            out.extend_from_slice(&table[id * w..(id + 1) * w]);
+        }
+        Tensor::from_vec(out, &[ids.len(), w])
+    }
+
+    /// The reverse of index_rows, for gradients: add row i of self into row ids[i] of a
+    /// [rows, width] table of zeros. A row looked up twice gets both gradients.
+    pub fn index_add_rows(&self, ids: &[usize], rows: usize) -> Tensor {
+        let w = self.shape[1];
+        let g = self.to_vec();
+        let mut out = vec![0.0f32; rows * w];
+        for (i, &id) in ids.iter().enumerate() {
+            for j in 0..w {
+                out[id * w + j] += g[i * w + j];
             }
         }
-        Tensor::from_vec(out, &[m, n])
+        Tensor::from_vec(out, &[rows, w])
+    }
+
+    /// The reverse of narrow, for gradients: a tensor of zeros shaped `full`, with self placed at
+    /// `start` along `dim`.
+    pub fn pad_narrow(&self, full: &[usize], dim: usize, start: usize) -> Tensor {
+        let out = Tensor::zeros(full);
+        let window = out.narrow(dim, start, self.shape[dim]);
+        {
+            let mut buf = out.storage.borrow_mut();
+            for (pos, v) in window.storage_positions().into_iter().zip(self.to_vec()) {
+                buf[pos] = v;
+            }
+        }
+        out
     }
 }
 

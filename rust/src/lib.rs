@@ -4,11 +4,15 @@
 //! - [`tensor`]: lessons 1-2, the tensor (storage, shape, strides, views, broadcasting).
 //! - [`scalar`]: lesson 3, autograd on single numbers, plus a tiny neural net.
 //! - [`autograd`], [`nn`], [`optim`]: lesson 4, autograd on tensors, layers, SGD and AdamW.
+//! - [`grok`]: lesson 6, attention and the grokking experiment from ../grok.py.
+//! - [`kernels`]: lesson 7, fast matmul (cache order, register blocking, threads).
 //! - [`data`]: small seeded toy datasets.
 //! - [`rng`]: a seeded random number generator, so every run is reproducible.
 
 pub mod autograd;
 pub mod data;
+pub mod grok;
+pub mod kernels;
 pub mod nn;
 pub mod optim;
 pub mod rng;

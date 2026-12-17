@@ -10,6 +10,8 @@ No outside libraries: the point is to write every piece yourself.
 cargo test                    # all the checks
 cargo run --example xor       # lesson 3: a tiny network learns XOR
 cargo run --release --example spiral   # lesson 4: a real training loop on tensors
+cargo run --release --example grok     # lesson 6: the grokking experiment (about 1.5 hours)
+cargo run --release --example bench    # lesson 7: naive vs fast matrix multiply
 ```
 
 ## Lessons
@@ -21,8 +23,8 @@ cargo run --release --example spiral   # lesson 4: a real training loop on tenso
 | 3 | Autograd on single numbers, plus a tiny net that learns XOR | `src/scalar.rs` | done |
 | 4 | Autograd on tensors, layers, optimizers (SGD, AdamW) | `src/autograd.rs`, `src/nn.rs`, `src/optim.rs` | done |
 | 5 | Is it right? Gradient checks four ways (PyTorch comparison still to come) | `tests/lesson5.rs` | done |
-| 6 | A small transformer, then the `../grok.py` experiment: does it find clock arithmetic too? | | |
-| 7 | Speed: a fast matmul, then a Metal GPU kernel | | |
+| 6 | Attention, a small transformer, then the `../grok.py` experiment: does it find clock arithmetic too? | `src/grok.rs`, `tests/lesson6.rs` | built; full run in progress |
+| 7 | Speed: a fast matmul (done), then a Metal GPU kernel | `src/kernels.rs` | CPU done |
 
 ### Lesson 1: a tensor is a flat list plus a rule for reading it
 A tensor isn't a grid of numbers. It's **one flat buffer** plus a **shape** and **strides**.
@@ -106,6 +108,53 @@ things the others catch:
 
 The comparison against real PyTorch (same inputs, compare every number) is still to do, once
 PyTorch is installed.
+
+### Lesson 6: attention and the grokking model
+New pieces, each checked by nudging (`tests/lesson6.rs`):
+- **Embedding**: a lookup table from token to vector. Its backward adds each gradient back
+  into the row it came from, and a row looked up twice gets both.
+- **Softmax**, fused and made safe the same way as cross-entropy.
+- **Attention**: each token makes a query (what it's looking for), a key (what it has) and a
+  value (what it passes on). Its output is an average of the values, weighted by how well its
+  query matches each key. Multi-head splits the width so different heads can look for
+  different things. It's built from batched matmul, permute, narrow and softmax, all with their
+  own backward rules. Test: if every token is identical, attention must return the shared value.
+- **The grok.py model**: embed a and b, add a position vector, one attention layer, one MLP,
+  predict c. Same sizes, optimizer and settings as the PyTorch version: width 128, 4 heads,
+  AdamW lr 1e-3 with weight decay 1.0, half the table shown.
+- **Fourier check** (`fourier_energy`): the same measurement as `../interpret.py`. Test: a
+  planted circle puts all its energy at the right frequency.
+
+A full run takes 40,000 steps at about 0.12 seconds each, roughly 1.5 hours on the M6:
+`cargo run --release --example grok`. After 100 steps the model had memorised all 4,704 shown
+facts but got 0% of the hidden ones (chance is 1%): the memorising phase, as in PyTorch.
+
+### Lesson 7: speed
+The first version of lesson 6 took **2.5 seconds per step**, so 40,000 steps would have taken
+28 hours. Nothing about the math changed; only the order of the work (`src/kernels.rs`):
+1. **Walk memory in order.** Loop so the innermost step reads a row, not a column. The CPU
+   fetches memory 64 bytes at a time, and in-order loops let the compiler use SIMD (4
+   multiply-adds per instruction).
+2. **Reuse what's loaded.** Each row of B is used for 4 rows of A while it's in registers.
+3. **Use every core**, one block of output rows per thread. Each row is always computed by the
+   same code in the same order, so the answer is **bit-for-bit identical** however many threads
+   run. Many GPU kernels split the inner sum across threads instead, which is one reason
+   PyTorch on a GPU isn't exactly repeatable.
+
+Also, element-wise ops now walk a tensor a row at a time instead of an element at a time, and
+`sum_dim` adds whole rows.
+
+Matrix multiply, from `cargo run --release --example bench` (measured with other jobs running):
+
+| size | lesson 1 loop | lesson 7 kernel | speed-up |
+|---|---|---|---|
+| 128 × 128 | 3.7 GFLOP/s | 2.8 GFLOP/s | 0.8x (too small: starting threads costs more than it saves) |
+| 512 × 512 | 1.1 GFLOP/s | 35 GFLOP/s | 31x |
+| 1024 × 1024 | 1.1 GFLOP/s | 94 GFLOP/s | 87x |
+
+Both give exactly the same numbers (largest difference 0), because both add in the same order.
+The grokking step went from 2.5 s to 0.12 s (20x). Next in lesson 7: the same matmul as a Metal
+GPU kernel.
 
 ## What it should be good at that PyTorch isn't (later lessons)
 - **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit

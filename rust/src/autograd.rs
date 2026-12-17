@@ -285,6 +285,78 @@ impl Var {
         })
     }
 
+    // ---------- lesson 6: what attention needs ----------
+
+    /// Reorder dimensions. Backward applies the reverse reordering.
+    pub fn permute(&self, dims: &[usize]) -> Var {
+        let mut inverse = vec![0; dims.len()];
+        for (i, &d) in dims.iter().enumerate() {
+            inverse[d] = i;
+        }
+        Var::from_op(self.value().permute(dims), vec![self.clone()], move |g| vec![g.permute(&inverse)])
+    }
+
+    /// Batched matmul [b, m, k] x [b, k, n]. Same rule as matmul, once per batch entry.
+    pub fn bmm(&self, other: &Var) -> Var {
+        let (a, b) = (Saved::new(&self.value()), Saved::new(&other.value()));
+        let out = a.tensor.bmm(&b.tensor);
+        Var::from_op(out, vec![self.clone(), other.clone()], move |g| {
+            let (a, b) = (a.get(), b.get());
+            vec![g.bmm(&b.transpose(1, 2)), a.transpose(1, 2).bmm(g)]
+        })
+    }
+
+    /// Keep `len` entries of `dim` from `start`. Backward puts the gradient back in its place,
+    /// with zeros for the entries that were cut off (they didn't affect the output).
+    pub fn narrow(&self, dim: usize, start: usize, len: usize) -> Var {
+        let full = self.shape();
+        Var::from_op(self.value().narrow(dim, start, len), vec![self.clone()], move |g| {
+            vec![g.pad_narrow(&full, dim, start)]
+        })
+    }
+
+    /// Softmax over the last dimension: each row becomes positive numbers adding to 1.
+    /// Fused like cross-entropy: subtract the row max first (so e^x can't overflow), and
+    /// backward is dx = y * (g - sum(g * y)) per row, with y the softmax output.
+    pub fn softmax(&self) -> Var {
+        let x = self.value();
+        let shape = x.shape().to_vec();
+        let c = *shape.last().expect("softmax needs at least one dimension");
+        let mut y = x.to_vec();
+        for row in y.chunks_mut(c) {
+            let max = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut total = 0.0;
+            for v in row.iter_mut() {
+                *v = (*v - max).exp();
+                total += *v;
+            }
+            for v in row.iter_mut() {
+                *v /= total;
+            }
+        }
+        let out = Tensor::from_vec(y, &shape);
+        let saved = Saved::new(&out);
+        Var::from_op(out, vec![self.clone()], move |g| {
+            let (y, g) = (saved.get().to_vec(), g.to_vec());
+            let mut dx = vec![0.0f32; y.len()];
+            for ((dxr, yr), gr) in dx.chunks_mut(c).zip(y.chunks(c)).zip(g.chunks(c)) {
+                let dot: f32 = yr.iter().zip(gr).map(|(a, b)| a * b).sum();
+                for j in 0..c {
+                    dxr[j] = yr[j] * (gr[j] - dot);
+                }
+            }
+            vec![Tensor::from_vec(dx, &shape)]
+        })
+    }
+
+    /// Look up rows of a [rows, width] table (an embedding). Backward adds each gradient row
+    /// back into the row it came from.
+    pub fn index_rows(&self, ids: &[usize]) -> Var {
+        let rows = self.shape()[0];
+        let ids = ids.to_vec();
+        Var::from_op(self.value().index_rows(&ids), vec![self.clone()], move |g| vec![g.index_add_rows(&ids, rows)])
+    }
+
     // ---------- backward ----------
 
     fn topo_order(&self) -> Vec<Var> {
