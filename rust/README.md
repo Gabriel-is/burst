@@ -24,6 +24,7 @@ cargo run --release --example gpt -- 1500 gpu   # the same with the matmuls on t
 cargo run --release --example regularise -- 1500 gpu 10   # lesson 15: 10 ways to fight overfitting, all at once (about 5.5 minutes)
 cargo run --release --example vs_pytorch     # lesson 16: burst against PyTorch, both against float64 (instant)
 cargo run --release --example resident -- 128 2048   # lesson 17: CPU vs lesson 13 vs GPU-resident, waiting or queued (a few seconds)
+cargo run --release --example gpu_matmul   # lesson 18: lesson 7b's GPU kernel vs 4 x 4 per thread (a few seconds)
 ```
 
 ## Lessons
@@ -47,6 +48,7 @@ cargo run --release --example resident -- 128 2048   # lesson 17: CPU vs lesson 
 | 15 | Fighting overfitting: dropout with a train/eval switch, early stopping, weight decay, GPT-2's starting values | `src/regularise.rs`, `tests/lesson15.rs`, `examples/regularise.rs` | done: dropout 0.2 takes held-out from 2.62 to 2.42 bits per character |
 | 16 | Side by side with PyTorch: the same inputs, every gradient of a whole GPT and 5 optimizer steps, measured against float64 | `src/compare.rs`, `tests/lesson16.rs`, `pytorch/reference.py` | done: agrees to 2e-6; AdamW turns the key biases' rounding noise into steps |
 | 17 | Keep it on the GPU: tensors that live in GPU memory, and queueing GPU work instead of waiting for each op | `src/resident.rs`, `tests/lesson17.rs`, `examples/resident.rs` | done: 3x to 7x the CPU, against lesson 13's 0.6x to 1.9x on the same model |
+| 18 | A faster GPU matmul: 4 × 4 outputs per thread (register blocking), the same bits as before | `src/resident.rs`, `tests/lesson18.rs`, `examples/gpu_matmul.rs` | done: 2.1x to 2.6x faster kernel from n = 512 up; lesson 17's model 11x the CPU at width 512 |
 
 ### Lesson 1: a tensor is a flat list plus a rule for reading it
 A tensor isn't a grid of numbers. It's **one flat buffer** plus a **shape** and **strides**.
@@ -1023,6 +1025,65 @@ if there's no GPU, and the file is macOS only):
 - Dropping an input before its queued op runs is safe (other buffers made in between too).
 - Tensors from two devices don't mix.
 
+### Lesson 18: a faster GPU matmul
+With everything resident and queued (lesson 17), the big runs spend nearly all their time
+waiting for the GPU's arithmetic. So the next thing to speed up is lesson 7b's kernel itself.
+
+**What holds it back.** Each thread there makes one output number. For every multiply-add
+it reads two numbers from threadgroup memory (fast on-chip memory shared by the group), one
+from A's tile and one from B's. Reading is the limit, not multiplying.
+
+**The fix: more outputs per thread** (`bmm4` in `src/resident.rs`, `set_blocked_matmul`).
+Each thread makes a 4 × 4 block of outputs instead. At each step along k it reads 4 numbers of
+A and 4 of B into registers (the thread's own, fastest storage) and does all 16
+multiply-adds between them: 8 reads for 16 multiply-adds, against 2 for 1. A group of 16 × 16
+threads now covers a 64 × 64 tile of the output. This is "register blocking", the same idea
+lesson 7 used on the CPU.
+
+**Same bits.** Each output still adds its k products one at a time, in order, with the same
+zero padding past the edges. So the answers are identical to lesson 7b's kernel, bit for bit,
+on every size tried, and nothing else in burst changes.
+
+From `cargo run --release --example gpu_matmul` (x · wᵀ, both n × n, w read stored
+transposed as a Linear weight is; billion floating-point operations a second, median of
+five runs, shared machine; a few seconds):
+
+| n | CPU (lesson 7) | GPU, lesson 7b kernel | GPU, 4 × 4 per thread | speed-up | same bits |
+|---|---|---|---|---|---|
+| 256 | 101 | 585 | 751 | 1.3x | yes |
+| 512 | 202 | 784 | 1,626 | 2.1x | yes |
+| 1,024 | 242 | 838 | 2,064 | 2.5x | yes |
+| 2,048 | 253 | 852 | 2,252 | 2.6x | yes |
+| 4,096 | - | 840 | 2,052 | 2.4x | yes |
+
+And lesson 17's model, queued (`--example resident`, which now has a row for this kernel;
+middle of three runs, ms a pass):
+
+| width, rows | lesson 7b kernel | 4 × 4 per thread |
+|---|---|---|
+| 64, 32 | **0.25** | 0.32 |
+| 128, 256 | 0.77 | **0.65** |
+| 128, 2,048 | 5.2 | **3.0** |
+| 512, 256 | 6.5 | **3.6** |
+
+What it shows:
+- **2.1x to 2.6x from changing only who computes what** (on matrices of 512 and up). Same
+  arithmetic, same order, same answer; a quarter of the reads per multiply-add. At width 512 lesson 17's model now runs 11 times faster than
+  the CPU, against 6 times before.
+- **Big tiles need big matrices.** The tiny model got slower (0.25 to 0.32 ms). Its matmuls
+  are 32 × 64 times 64 × 256: with 64 × 64 tiles that's 4 groups of threads, too few to keep
+  the GPU's cores busy, where 16 × 16 tiles made 32. The same shows at n = 256 above: 16
+  groups, and only 1.3x. Libraries like cuBLAS, which PyTorch calls on NVIDIA cards, keep
+  many kernels and pick one by the matrix's shape for exactly this reason. burst leaves the choice to you.
+- **One thing that didn't help.** Reading B in the order that makes neighbouring threads touch
+  neighbouring addresses ("coalescing", which matters a lot on NVIDIA cards) made no
+  difference beyond noise here, so it was taken out again.
+
+**Is it right?** (`tests/lesson18.rs`, 3 tests): the 4 × 4 kernel gives exactly lesson 7b's
+bits on six shapes (tiles filled exactly, part-empty, smaller than one tile, one row, k = 1);
+every output is written and nothing past the edge (ones times ones is k everywhere, on a
+65 × 66 result); and a whole queued MLP stack gives the same bits with either kernel.
+
 ## What it should be good at that PyTorch isn't (later lessons)
 - **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit
   repeatable runs, and every step of the computation visible, not just the hooks PyTorch offers.
@@ -1068,6 +1129,8 @@ if there's no GPU, and the file is macOS only):
 - **resident**: kept in GPU memory between ops, instead of copied in and out for each one.
 - **command buffer**: Metal's list of work for the GPU. Fill it with many ops, hand it over once, wait once.
 - **synchronise**: make the CPU wait until the GPU has finished everything handed to it (`torch.cuda.synchronize()`).
+- **register blocking**: each thread (or CPU core) computes a small block of outputs, so every number it reads is used several times.
+- **coalescing**: neighbouring GPU threads reading neighbouring addresses, so one memory transaction serves many of them.
 - **launch / wait**: handing work to the GPU and waiting for it to say it's done. It costs time even when the work is tiny (here about 0.2 ms each).
 
 License: AGPL-3.0-or-later (see `LICENSE`).

@@ -57,6 +57,8 @@ fn main() {
     };
     let (eager, eager_out, ec) = run(false);
     let (queued, queued_out, qc) = run(true);
+    dev.set_blocked_matmul(true); // lesson 18's faster kernel
+    let (blocked, blocked_out, bc) = run(true);
     let want = want.to_vec();
     let truth: Vec<f64> = want.iter().map(|&v| v as f64).collect();
 
@@ -70,5 +72,6 @@ fn main() {
     row("lesson 13: matmuls to the GPU and back", l13, &l13_out, format!("{}", 2 * layers), "-".into());
     row("resident, wait after every op", eager, &eager_out, format!("{}", ec.command_buffers), format!("{:.3}", ec.waiting * 1e3));
     row("resident, queued", queued, &queued_out, format!("{}", qc.command_buffers), format!("{:.3}", qc.waiting * 1e3));
+    row("resident, queued, lesson 18 kernel", blocked, &blocked_out, format!("{}", bc.command_buffers), format!("{:.3}", bc.waiting * 1e3));
     println!("\nops a pass: {} kernels; uploads {} and downloads {} a pass", qc.ops, qc.uploads, qc.downloads);
 }

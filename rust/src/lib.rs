@@ -19,8 +19,8 @@
 //! - [`regularise`]: lesson 15, dropout (with a train/eval switch), early stopping and GPT-2's
 //!   starting values, against lesson 14's overfitting.
 //! - [`compare`]: lesson 16, side by side with PyTorch: the same inputs, measured against float64.
-//! - [`resident`]: lesson 17, tensors that stay on the GPU, and queueing GPU work instead of
-//!   waiting for each op (macOS only).
+//! - [`resident`]: lessons 17 and 18, tensors that stay on the GPU, queueing GPU work instead of
+//!   waiting for each op, and a faster matmul kernel (macOS only).
 //! - [`data`]: small seeded toy datasets.
 //! - [`rng`]: a seeded random number generator, so every run is reproducible.
 

@@ -57,6 +57,59 @@ kernel void gelu_tanh(device const float* a [[buffer(0)]], device const float* u
 }
 "#;
 
+/// Lesson 18: a faster matmul kernel. Lesson 7b's gives each thread one output number, so
+/// for every multiply-add it reads two numbers from threadgroup memory. Here each thread makes
+/// a 4 × 4 block of outputs: per step along k it reads 4 numbers of A and 4 of B into
+/// registers and does 16 multiply-adds with them, 2 reads per 4 multiply-adds instead of 2 per
+/// 1. A group of 16 × 16 threads covers a 64 × 64 tile of C.
+///
+/// Each output still adds its k products one at a time, in order, with the same zero padding
+/// past the edges as lesson 7b's kernel. Same sums in the same order: the same bits.
+const BLOCKED: &str = r#"
+constant uint BT = 64;
+constant uint BK = 16;
+kernel void bmm4(device const float* a [[buffer(0)]],
+                 device const float* b [[buffer(1)]],
+                 device float* c       [[buffer(2)]],
+                 constant uint4& dims  [[buffer(3)]],
+                 uint3 group [[threadgroup_position_in_grid]],
+                 uint3 lid [[thread_position_in_threadgroup]]) {
+    uint m = dims.x, k = dims.y, n = dims.z;
+    a += (ulong)group.z * m * k;
+    b += (ulong)group.z * k * n;
+    c += (ulong)group.z * m * n;
+    uint row0 = group.y * BT, col0 = group.x * BT;
+    uint tid = lid.y * 16 + lid.x;
+    threadgroup float ta[BT][BK];
+    threadgroup float tb[BK][BT];
+    float acc[4][4];
+    for (uint r = 0; r < 4; r++) for (uint q = 0; q < 4; q++) acc[r][q] = 0.0;
+    for (uint t = 0; t < k; t += BK) {
+        // 256 threads fill 1,024 numbers of each tile, 4 each (0 past the edges).
+        for (uint e = tid; e < BT * BK; e += 256) {
+            uint r = e / BK, ka = t + e % BK, gr = row0 + r;
+            ta[r][e % BK] = (gr < m && ka < k) ? ((dims.w & 1) ? a[ka * m + gr] : a[gr * k + ka]) : 0.0;
+            uint kb = t + e / BT, gc = col0 + e % BT;
+            tb[e / BT][e % BT] = (gc < n && kb < k) ? ((dims.w & 2) ? b[gc * k + kb] : b[kb * n + gc]) : 0.0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = 0; i < BK; i++) {
+            float av[4], bv[4];
+            // Rows lid.y, lid.y + 16, ... and columns lid.x, lid.x + 16, ...: neighbouring
+            // threads read neighbouring numbers.
+            for (uint r = 0; r < 4; r++) av[r] = ta[lid.y + 16 * r][i];
+            for (uint q = 0; q < 4; q++) bv[q] = tb[i][lid.x + 16 * q];
+            for (uint r = 0; r < 4; r++) for (uint q = 0; q < 4; q++) acc[r][q] += av[r] * bv[q];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint r = 0; r < 4; r++) for (uint q = 0; q < 4; q++) {
+        uint row = row0 + lid.y + 16 * r, col = col0 + lid.x + 16 * q;
+        if (row < m && col < n) c[row * n + col] = acc[r][q];
+    }
+}
+"#;
+
 /// What the device has done, added up since the last [`Device::take_counts`].
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Counts {
@@ -77,6 +130,8 @@ struct Inner {
     /// The command buffer and encoder still being filled, if any (both retained).
     open: RefCell<Option<(Id, Id)>>,
     queued: Cell<bool>,
+    /// Lesson 18: use the 4 × 4-per-thread matmul kernel.
+    blocked: Cell<bool>,
     counts: Cell<Counts>,
 }
 
@@ -148,7 +203,7 @@ impl Device {
                     return Err("no Metal device".to_string());
                 }
                 let queue: Id = send0(device, "newCommandQueue");
-                let source = format!("{KERNEL}\n{ELEMENTWISE}");
+                let source = format!("{KERNEL}\n{ELEMENTWISE}\n{BLOCKED}");
                 let mut err: Id = ptr::null_mut();
                 let library: Id =
                     send3(device, "newLibraryWithSource:options:error:", ns_string(&source), ptr::null_mut::<c_void>(), &mut err as *mut Id);
@@ -156,7 +211,7 @@ impl Device {
                     return Err(format!("kernels didn't compile: {}", error_text(err)));
                 }
                 let mut pipelines = HashMap::new();
-                for name in ["bmm", "add", "add_rows", "relu", "gelu_tanh"] {
+                for name in ["bmm", "bmm4", "add", "add_rows", "relu", "gelu_tanh"] {
                     let function: Id = send1(library, "newFunctionWithName:", ns_string(name));
                     let p: Id = send2(device, "newComputePipelineStateWithFunction:error:", function, &mut err as *mut Id);
                     send0::<()>(function, "release");
@@ -166,7 +221,7 @@ impl Device {
                     pipelines.insert(name, p);
                 }
                 send0::<()>(library, "release");
-                let inner = Inner { device, queue, pipelines, open: RefCell::new(None), queued: Cell::new(false), counts: Cell::new(Counts::default()) };
+                let inner = Inner { device, queue, pipelines, open: RefCell::new(None), queued: Cell::new(false), blocked: Cell::new(false), counts: Cell::new(Counts::default()) };
                 Ok(Device(Rc::new(inner)))
             })();
             objc_autoreleasePoolPop(pool);
@@ -181,6 +236,12 @@ impl Device {
             self.flush();
         }
         self.0.queued.set(on);
+    }
+
+    /// Lesson 18: matmuls use the 4 × 4-per-thread kernel (true) or lesson 7b's (false, the
+    /// default).
+    pub fn set_blocked_matmul(&self, on: bool) {
+        self.0.blocked.set(on);
     }
 
     /// Ops queued and not yet handed to the GPU? (Always false when not queueing.)
@@ -321,9 +382,11 @@ impl Device {
         let (m, k, n) = (x.shape[0], x.shape[1], w.shape[0]);
         assert_eq!(w.shape[1], k, "matmul_t: {:?} x {:?}ᵀ, inner sizes differ", x.shape, w.shape);
         let out = self.empty(&[m, n]);
-        let groups = MtlSize { width: n.div_ceil(16) as u64, height: m.div_ceil(16) as u64, depth: 1 };
+        // Each group of 16 × 16 threads makes a 16 × 16 tile of C, or 64 × 64 when blocked.
+        let (kernel, tile) = if self.0.blocked.get() { ("bmm4", 64) } else { ("bmm", 16) };
+        let groups = MtlSize { width: n.div_ceil(tile) as u64, height: m.div_ceil(tile) as u64, depth: 1 };
         let threads = MtlSize { width: 16, height: 16, depth: 1 };
-        self.dispatch("bmm", [x.buf, w.buf, out.buf], &[m as u32, k as u32, n as u32, 2], groups, threads, false);
+        self.dispatch(kernel, [x.buf, w.buf, out.buf], &[m as u32, k as u32, n as u32, 2], groups, threads, false);
         out
     }
 
