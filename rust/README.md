@@ -25,6 +25,7 @@ cargo run --release --example regularise -- 1500 gpu 10   # lesson 15: 10 ways t
 cargo run --release --example vs_pytorch     # lesson 16: burst against PyTorch, both against float64 (instant)
 cargo run --release --example resident -- 128 2048   # lesson 17: CPU vs lesson 13 vs GPU-resident, waiting or queued (a few seconds)
 cargo run --release --example gpu_matmul   # lesson 18: lesson 7b's GPU kernel vs 4 x 4 per thread (a few seconds)
+cargo run --release --example resident_train -- 512 256 4 20   # lesson 19: SGD steps, CPU autograd vs all on the GPU (a few seconds)
 ```
 
 ## Lessons
@@ -49,6 +50,7 @@ cargo run --release --example gpu_matmul   # lesson 18: lesson 7b's GPU kernel v
 | 16 | Side by side with PyTorch: the same inputs, every gradient of a whole GPT and 5 optimizer steps, measured against float64 | `src/compare.rs`, `tests/lesson16.rs`, `pytorch/reference.py` | done: agrees to 2e-6; AdamW turns the key biases' rounding noise into steps |
 | 17 | Keep it on the GPU: tensors that live in GPU memory, and queueing GPU work instead of waiting for each op | `src/resident.rs`, `tests/lesson17.rs`, `examples/resident.rs` | done: 3x to 7x the CPU, against lesson 13's 0.6x to 1.9x on the same model |
 | 18 | A faster GPU matmul: 4 × 4 outputs per thread (register blocking), the same bits as before | `src/resident.rs`, `tests/lesson18.rs`, `examples/gpu_matmul.rs` | done: 2.1x to 2.6x faster kernel from n = 512 up; lesson 17's model 11x the CPU at width 512 |
+| 19 | Training on the GPU, start to finish: backward written by hand, an in-place SGD step, one command buffer a step | `src/gpu_backprop.rs`, `tests/lesson19.rs`, `examples/resident_train.rs` | done: 5x to 9x the CPU's autograd, same loss to 6 digits |
 
 ### Lesson 1: a tensor is a flat list plus a rule for reading it
 A tensor isn't a grid of numbers. It's **one flat buffer** plus a **shape** and **strides**.
@@ -1083,6 +1085,66 @@ What it shows:
 bits on six shapes (tiles filled exactly, part-empty, smaller than one tile, one row, k = 1);
 every output is written and nothing past the edge (ones times ones is k everywhere, on a
 65 × 66 result); and a whole queued MLP stack gives the same bits with either kernel.
+
+### Lesson 19: training on the GPU, start to finish
+Lessons 17 and 18 made the forward pass fast on the GPU. Training needs backward and the
+optimizer step as well, and if those stay on the CPU every activation and gradient has to come
+back each step. So here they move too (`src/gpu_backprop.rs`): forward, backward and the SGD
+update all run on the GPU, and a whole training step is one command buffer with one wait.
+
+**No general autograd on the GPU.** Lesson 4's tape works on CPU tensors. Instead, backward
+through lesson 17's residual MLP stack is written out by hand, the way a library of fused
+kernels would. For one block, x' = x + h with u = x W1ᵀ + b1, g = GELU(u), h = g W2ᵀ + b2, and d
+the gradient arriving at x':
+- dW2 = dᵀ g, db2 = the column totals of d, and dg = d W2;
+- du = dg · GELU'(u);
+- dW1 = duᵀ x, db1 = the column totals of du;
+- dx = d + du W1. The first d is the residual path: x also reaches x' directly.
+
+Every transpose there (dᵀ, duᵀ) is read in place by the matmul kernel, which now takes a
+transpose flag for each input (`Device::matmul`). New kernels: the GELU slope, column totals
+(one thread per column, adding down the rows in order), the loss gradient 2(out − y)/n, and an
+in-place SGD step. Forward keeps u and g for each block, as autograd would. Two blocks make
+37 kernels a step; four make 73.
+
+The task: fit the outputs of a random 1-block "teacher" network, mean squared error, plain
+SGD at lr 0.2, the same starting weights for every method. From
+`cargo run --release --example resident_train -- <width> <rows> <layers> <steps>` (4 blocks; ms a
+training step, speed-up against the CPU in brackets; a second run matched within 10%):
+
+| width, rows (steps) | CPU autograd (lesson 4) | lesson 13: CPU autograd, matmuls on the GPU | all on the GPU | all on the GPU, lesson 18 kernel |
+|---|---|---|---|---|
+| 64, 32 (200) | 2.43 | 3.75 (0.65x) | **0.49 (5.0x)** | 0.66 (3.7x) |
+| 128, 256 (100) | 14.4 | 12.2 (1.2x) | 2.22 (6.5x) | **2.01 (7.2x)** |
+| 512, 256 (20) | 110 | 68.6 (1.6x) | 21.1 (5.2x) | **12.2 (9.1x)** |
+
+All four reach the same loss to 6 digits (0.003063, 0.031072 and 0.051959).
+
+What it shows:
+- **Training gains what inference gained.** 5x to 9x the CPU, against 0.65x to 1.6x for lesson
+  13's way on the same model. The CPU's autograd does extra work too (building the tape,
+  copying views into order, one thread for all the element-wise maths), which is why even the
+  matmul-only GPU path barely helps it.
+- **The kernel choice from lesson 18 still depends on size**: the 4 × 4 kernel wins at width
+  512 (21.1 to 12.2 ms) and loses on the tiny model (0.49 to 0.66).
+- **Writing backward by hand is the price.** It is about 25 lines for this one model, and every
+  line was a chance to get a transpose or a sum wrong; the tests below are what make it
+  trustworthy. A real library generates these from the forward ops (PyTorch's autograd records
+  GPU ops just as lesson 4 records CPU ones). Putting lesson 4's tape over `GpuTensor` would
+  be the next step.
+
+**Is it right?** (`tests/lesson19.rs`, 6 tests, about 0.07 s together; each skips if there's
+no GPU, and the file is macOS only):
+- `matmul` with all four transpose combinations matches the CPU to within 1e-6.
+- Column totals match the CPU's `sum_dim(0)` bit for bit (same order, both float32).
+- The GELU slope matches lesson 4's autograd to within 5e-6 from −8 to 8. It is looser than
+  the forward GELU because 1 − tanh² loses digits where tanh is near ±1, and the GPU works in
+  float32 where the CPU uses f64 (1.6e-6 measured).
+- **Every gradient matches the CPU autograd** to within 1e-5, on a 3-block stack, so the
+  residual path's gradient has gone through two other blocks first.
+- 30 SGD steps on the GPU follow 30 on the CPU: every step's loss within 1e-4 of the CPU's
+  (relative), the loss falls, and the weights at the end agree to 1e-4.
+- A training step (2 blocks) is 37 kernels in exactly 1 command buffer.
 
 ## What it should be good at that PyTorch isn't (later lessons)
 - **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit

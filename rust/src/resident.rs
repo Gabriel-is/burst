@@ -110,6 +110,45 @@ kernel void bmm4(device const float* a [[buffer(0)]],
 }
 "#;
 
+/// Lesson 19: what backward and the optimizer need. d.y carries a float's bits where a
+/// kernel needs a number (as_type<float> reads them back).
+const BACKWARD: &str = r#"
+// g · GELU'(x), the tanh form's slope, in float32.
+kernel void gelu_tanh_back(device const float* x [[buffer(0)]], device const float* g [[buffer(1)]],
+                           device float* c [[buffer(2)]], constant uint2& d [[buffer(3)]],
+                           uint i [[thread_position_in_grid]]) {
+    if (i < d.x) {
+        float v = x[i], k = 0.7978845608f;
+        float th = precise::tanh(k * (v + 0.044715f * v * v * v));
+        c[i] = g[i] * (0.5f * (1.0f + th) + 0.5f * v * (1.0f - th * th) * k * (1.0f + 3.0f * 0.044715f * v * v));
+    }
+}
+// Column totals of a [rows, cols] matrix (a bias's gradient): one thread per column, adding
+// down the rows in order.
+kernel void sum_rows(device const float* a [[buffer(0)]], device const float* unused [[buffer(1)]],
+                     device float* c [[buffer(2)]], constant uint2& d [[buffer(3)]],
+                     uint j [[thread_position_in_grid]]) {
+    uint cols = d.y, rows = d.x / cols;
+    if (j < cols) {
+        float acc = 0.0f;
+        for (uint r = 0; r < rows; r++) acc += a[r * cols + j];
+        c[j] = acc;
+    }
+}
+// (a - b) · s: the gradient of a mean squared error, with s = 2 / count.
+kernel void sub_scale(device const float* a [[buffer(0)]], device const float* b [[buffer(1)]],
+                      device float* c [[buffer(2)]], constant uint2& d [[buffer(3)]],
+                      uint i [[thread_position_in_grid]]) {
+    if (i < d.x) c[i] = (a[i] - b[i]) * as_type<float>(d.y);
+}
+// p - lr · g, written back into p (an SGD step, in place).
+kernel void sgd(device const float* p [[buffer(0)]], device const float* g [[buffer(1)]],
+                device float* c [[buffer(2)]], constant uint2& d [[buffer(3)]],
+                uint i [[thread_position_in_grid]]) {
+    if (i < d.x) c[i] = p[i] - as_type<float>(d.y) * g[i];
+}
+"#;
+
 /// What the device has done, added up since the last [`Device::take_counts`].
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Counts {
@@ -203,7 +242,7 @@ impl Device {
                     return Err("no Metal device".to_string());
                 }
                 let queue: Id = send0(device, "newCommandQueue");
-                let source = format!("{KERNEL}\n{ELEMENTWISE}\n{BLOCKED}");
+                let source = format!("{KERNEL}\n{ELEMENTWISE}\n{BLOCKED}\n{BACKWARD}");
                 let mut err: Id = ptr::null_mut();
                 let library: Id =
                     send3(device, "newLibraryWithSource:options:error:", ns_string(&source), ptr::null_mut::<c_void>(), &mut err as *mut Id);
@@ -211,7 +250,7 @@ impl Device {
                     return Err(format!("kernels didn't compile: {}", error_text(err)));
                 }
                 let mut pipelines = HashMap::new();
-                for name in ["bmm", "bmm4", "add", "add_rows", "relu", "gelu_tanh"] {
+                for name in ["bmm", "bmm4", "add", "add_rows", "relu", "gelu_tanh", "gelu_tanh_back", "sum_rows", "sub_scale", "sgd"] {
                     let function: Id = send1(library, "newFunctionWithName:", ns_string(name));
                     let p: Id = send2(device, "newComputePipelineStateWithFunction:error:", function, &mut err as *mut Id);
                     send0::<()>(function, "release");
@@ -377,17 +416,66 @@ impl Device {
     /// x [rows, in] · wᵀ, with w stored [out, in] like nn.Linear's weight. Lesson 13's kernel
     /// reads w that way directly, so nothing is transposed or copied.
     pub fn matmul_t(&self, x: &GpuTensor, w: &GpuTensor) -> GpuTensor {
-        self.mine(&[x, w]);
-        assert!(x.shape.len() == 2 && w.shape.len() == 2, "matmul_t wants two matrices");
-        let (m, k, n) = (x.shape[0], x.shape[1], w.shape[0]);
-        assert_eq!(w.shape[1], k, "matmul_t: {:?} x {:?}ᵀ, inner sizes differ", x.shape, w.shape);
+        self.matmul(x, false, w, true)
+    }
+
+    /// Lesson 19: op(a) · op(b), where op transposes when the flag says so. The kernel reads
+    /// a transposed input in place, so backward's aᵀ · g and g · w cost no copies.
+    pub fn matmul(&self, a: &GpuTensor, a_t: bool, b: &GpuTensor, b_t: bool) -> GpuTensor {
+        self.mine(&[a, b]);
+        assert!(a.shape.len() == 2 && b.shape.len() == 2, "matmul wants two matrices");
+        let (m, k) = if a_t { (a.shape[1], a.shape[0]) } else { (a.shape[0], a.shape[1]) };
+        let (kb, n) = if b_t { (b.shape[1], b.shape[0]) } else { (b.shape[0], b.shape[1]) };
+        assert_eq!(k, kb, "matmul: {:?}{} x {:?}{}, inner sizes differ", a.shape, if a_t { "ᵀ" } else { "" }, b.shape, if b_t { "ᵀ" } else { "" });
+        let flags = a_t as u32 | (b_t as u32) << 1;
+        let (x, w) = (a, b);
         let out = self.empty(&[m, n]);
         // Each group of 16 × 16 threads makes a 16 × 16 tile of C, or 64 × 64 when blocked.
         let (kernel, tile) = if self.0.blocked.get() { ("bmm4", 64) } else { ("bmm", 16) };
         let groups = MtlSize { width: n.div_ceil(tile) as u64, height: m.div_ceil(tile) as u64, depth: 1 };
         let threads = MtlSize { width: 16, height: 16, depth: 1 };
-        self.dispatch(kernel, [x.buf, w.buf, out.buf], &[m as u32, k as u32, n as u32, 2], groups, threads, false);
+        self.dispatch(kernel, [x.buf, w.buf, out.buf], &[m as u32, k as u32, n as u32, flags], groups, threads, false);
         out
+    }
+
+    /// Lesson 19: g · GELU'(x), for backward through `gelu_tanh`.
+    pub fn gelu_tanh_back(&self, x: &GpuTensor, g: &GpuTensor) -> GpuTensor {
+        assert_eq!(x.shape, g.shape, "gelu_tanh_back: shapes differ");
+        self.elementwise("gelu_tanh_back", x, Some(g), 1)
+    }
+
+    /// Lesson 19: the totals of each column of a [rows, cols] matrix, as [cols].
+    pub fn sum_rows(&self, a: &GpuTensor) -> GpuTensor {
+        self.mine(&[a]);
+        assert_eq!(a.shape.len(), 2, "sum_rows wants a matrix");
+        let cols = a.shape[1];
+        let out = self.empty(&[cols]);
+        let grid = MtlSize { width: cols.max(1) as u64, height: 1, depth: 1 };
+        let threads = MtlSize { width: 64, height: 1, depth: 1 };
+        self.dispatch("sum_rows", [a.buf, a.buf, out.buf], &[a.numel() as u32, cols as u32], grid, threads, true);
+        out
+    }
+
+    /// Lesson 19: (a - b) · s.
+    pub fn sub_scale(&self, a: &GpuTensor, b: &GpuTensor, s: f32) -> GpuTensor {
+        self.mine(&[a, b]);
+        assert_eq!(a.shape, b.shape, "sub_scale: shapes differ");
+        let out = self.empty(&a.shape);
+        self.run_elementwise("sub_scale", [a.buf, b.buf, out.buf], a.numel(), s.to_bits());
+        out
+    }
+
+    /// Lesson 19: an SGD step in place, p = p - lr · g. Nothing leaves the GPU.
+    pub fn sgd_step(&self, p: &GpuTensor, g: &GpuTensor, lr: f32) {
+        self.mine(&[p, g]);
+        assert_eq!(p.shape, g.shape, "sgd_step: shapes differ");
+        self.run_elementwise("sgd", [p.buf, g.buf, p.buf], p.numel(), lr.to_bits());
+    }
+
+    fn run_elementwise(&self, kernel: &str, bufs: [Id; 3], n: usize, extra: u32) {
+        let grid = MtlSize { width: n.max(1) as u64, height: 1, depth: 1 };
+        let threads = MtlSize { width: 256, height: 1, depth: 1 };
+        self.dispatch(kernel, bufs, &[n as u32, extra], grid, threads, true);
     }
 
     /// nn.Linear: x wᵀ + b.

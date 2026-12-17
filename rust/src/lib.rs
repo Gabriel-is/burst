@@ -21,6 +21,8 @@
 //! - [`compare`]: lesson 16, side by side with PyTorch: the same inputs, measured against float64.
 //! - [`resident`]: lessons 17 and 18, tensors that stay on the GPU, queueing GPU work instead of
 //!   waiting for each op, and a faster matmul kernel (macOS only).
+//! - [`gpu_backprop`]: lesson 19, backward and SGD on the GPU too: a whole training step in one
+//!   command buffer (macOS only).
 //! - [`data`]: small seeded toy datasets.
 //! - [`rng`]: a seeded random number generator, so every run is reproducible.
 
@@ -31,6 +33,8 @@ pub mod device;
 pub mod evolve;
 pub mod exact;
 pub mod gpt;
+#[cfg(target_os = "macos")]
+pub mod gpu_backprop;
 pub mod grok;
 pub mod kernels;
 #[cfg(target_os = "macos")]
