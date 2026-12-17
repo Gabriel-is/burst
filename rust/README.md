@@ -23,6 +23,7 @@ cargo run --release --example gpt            # lesson 14: a small GPT on this re
 cargo run --release --example gpt -- 1500 gpu   # the same with the matmuls on the GPU (about 2.5 minutes)
 cargo run --release --example regularise -- 1500 gpu 10   # lesson 15: 10 ways to fight overfitting, all at once (about 5.5 minutes)
 cargo run --release --example vs_pytorch     # lesson 16: burst against PyTorch, both against float64 (instant)
+cargo run --release --example resident -- 128 2048   # lesson 17: CPU vs lesson 13 vs GPU-resident, waiting or queued (a few seconds)
 ```
 
 ## Lessons
@@ -45,6 +46,7 @@ cargo run --release --example vs_pytorch     # lesson 16: burst against PyTorch,
 | 14 | A small GPT: LayerNorm, GELU, the causal mask, pre-norm blocks, character-level training and sampling | `src/gpt.rs`, `tests/lesson14.rs`, `examples/gpt.rs` | done: 2.62 bits per character held out, against 3.81 for a bigram |
 | 15 | Fighting overfitting: dropout with a train/eval switch, early stopping, weight decay, GPT-2's starting values | `src/regularise.rs`, `tests/lesson15.rs`, `examples/regularise.rs` | done: dropout 0.2 takes held-out from 2.62 to 2.42 bits per character |
 | 16 | Side by side with PyTorch: the same inputs, every gradient of a whole GPT and 5 optimizer steps, measured against float64 | `src/compare.rs`, `tests/lesson16.rs`, `pytorch/reference.py` | done: agrees to 2e-6; AdamW turns the key biases' rounding noise into steps |
+| 17 | Keep it on the GPU: tensors that live in GPU memory, and queueing GPU work instead of waiting for each op | `src/resident.rs`, `tests/lesson17.rs`, `examples/resident.rs` | done: 3x to 7x the CPU, against lesson 13's 0.6x to 1.9x on the same model |
 
 ### Lesson 1: a tensor is a flat list plus a rule for reading it
 A tensor isn't a grid of numbers. It's **one flat buffer** plus a **shape** and **strides**.
@@ -944,6 +946,83 @@ VIRTUAL_ENV=/tmp/burst-torch uv pip install torch numpy --index-url https://down
 This one was written with PyTorch 2.16.0 on the CPU, one thread. It is about 620 MB installed,
 so delete `/tmp/burst-torch` afterwards.
 
+### Lesson 17: keep it on the GPU
+Lesson 13 sent each matmul to the GPU and brought its answer straight back, and did
+everything else (bias, GELU, the residual add) on the CPU. That gave 1.7x to 2.6x, and
+lesson 13 found why: each GPU call costs a hand-over and a wait, about 0.1 to 0.2 ms however
+small the work, and everything left on the CPU caps the speed-up (Amdahl).
+
+This lesson does it the way PyTorch's `.to("cuda")` or `.to("mps")` does (`src/resident.rs`):
+- **A `GpuTensor` lives in GPU memory.** Every op on it (`matmul_t`, `add`, `add_rows`,
+  `relu`, `gelu_tanh`) runs on the GPU and gives another GpuTensor. Numbers only come back
+  when you ask (`download`), like PyTorch's `.cpu()`. Mixing tensors from two devices panics,
+  like PyTorch's "Expected all tensors to be on the same device".
+- **Queueing.** A GPU op doesn't have to be waited for. With `set_queued(true)` each op is
+  written into one Metal "command buffer" (a list of work for the GPU) and the CPU carries on
+  at once. Nothing runs until something needs a number: `download` (or `flush`) hands the
+  whole list over and waits once. PyTorch on CUDA always works like this: a launch returns
+  straight away, and the CPU only waits at `.item()`, `.cpu()`, a print, or
+  `torch.cuda.synchronize()`. That's why timing CUDA code without synchronising measures
+  only how fast the CPU can queue work.
+
+Two details make queueing safe. A Metal compute encoder runs its kernels one after another
+and tracks that a later one reads what an earlier one wrote, so each op sees the last one's
+result. And a command buffer holds on to every buffer it uses, so dropping a GpuTensor whose
+op hasn't run yet doesn't free memory the GPU still needs (a test does exactly that).
+
+Forward only, no autograd: enough to measure what residency and queueing are worth. The model
+is the feed-forward half of a transformer, repeated: x = x + GELU(x W1ᵀ + b1) W2ᵀ + b2, 4
+blocks, W1 [4w, w], so 6 kernels a block and 24 a pass. The input is uploaded and the output
+downloaded every pass; the weights are uploaded once.
+
+From `cargo run --release --example resident -- <width> <rows>` (Apple M6, 12 cores, shared and
+loaded, load average about 4, so times wobble by 10 to 20%; ms a pass, speed-up against the
+CPU in brackets):
+
+| width, rows (multiply-adds a pass) | CPU (lesson 7 kernel) | lesson 13: matmuls go and come back | resident, wait after every op | resident, queued |
+|---|---|---|---|---|
+| 64, 32 (4 million) | 0.78 | 1.28 (0.6x) | 2.63 (0.3x) | **0.26 (3.0x)** |
+| 128, 256 (134 million) | 4.84 | 4.80 (1.0x) | 4.90 (1.0x) | **0.96 (5.1x)** |
+| 128, 2,048 (1.1 billion) | 35.4 | 32.4 (1.1x) | 8.6 (4.1x) | **4.87 (7.3x)** |
+| 512, 256 (2.1 billion) | 40.3 | 20.9 (1.9x) | 9.9 (4.1x) | **6.49 (6.2x)** |
+
+Every GPU answer is within 5e-7 of the CPU's (relative to the largest output).
+
+What it shows:
+- **Keeping the numbers on the GPU is the first half.** At width 128 with 2,048 rows, lesson
+  13's way is barely faster than the CPU (1.1x): the matmuls got faster, but the bias adds,
+  GELU and residual adds over 2,048 × 512 numbers still run on one CPU thread, and every
+  matmul's input and output go back and forth. Resident, those run on the GPU too: 4.1x.
+- **Not waiting is the second half, and at small sizes it's everything.** Resident but
+  waiting after every op, the tiny model is 3 times *slower* than the CPU: 24 waits of about
+  0.11 ms each are 2.6 ms, for 4 million multiply-adds the CPU does in 0.8 ms. Queued, the same
+  24 kernels go over in one command buffer with one wait: 0.26 ms, 10 times faster than
+  waiting and 3 times faster than the CPU. At width 128 and 256 rows the same change is 4.9 ms
+  to 0.96.
+- **Then the GPU itself is the limit.** At width 512, queued, the CPU spends 6.1 of the 6.5 ms
+  waiting for the GPU: the arithmetic is now the cost (about 660 billion floating-point
+  operations a second from lesson 7b's simple tiled kernel). Making that kernel faster is
+  where the next gain is, not more plumbing.
+- **Copies were never the big cost here.** Apple chips share one memory between CPU and GPU,
+  so an upload is a memcpy into a buffer the GPU can read, not a trip over a bus. On a PC with
+  a separate graphics card the copies cost much more, and keeping tensors resident matters
+  even more than it does here.
+
+**Is it right?** (`tests/lesson17.rs`, 9 tests, about 0.06 s together; each skips with a note
+if there's no GPU, and the file is macOS only):
+- Upload then download gives the same bits; a transposed view goes up in reading order.
+- `add`, `add_rows` and `relu` match the CPU bit for bit (one float32 operation per number on
+  both), on 1,000 numbers, which isn't a multiple of the 256 threads in a group.
+- `gelu_tanh` is within 1e-6 of the CPU's from −10 to 10 (the CPU works in f64, Metal has no
+  f64 so the GPU works in float32), and saturates cleanly: GELU(10) is exactly 10.
+- `matmul_t` gives the same bits as lesson 13's one-shot GPU call (same kernel, same order of
+  sums) on sizes that leave the edge tiles part-empty, and is within 1e-6 of the CPU.
+- A whole 3-block stack matches the CPU to within 1e-6; queued and eager give the same bits.
+- Queued work waits: after queueing 12 kernels nothing has run (0 command buffers), and the
+  download runs them as 1 command buffer with 1 wait, against 12 and 12 when eager.
+- Dropping an input before its queued op runs is safe (other buffers made in between too).
+- Tensors from two devices don't mix.
+
 ## What it should be good at that PyTorch isn't (later lessons)
 - **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit
   repeatable runs, and every step of the computation visible, not just the hooks PyTorch offers.
@@ -986,6 +1065,9 @@ so delete `/tmp/burst-torch` afterwards.
 - **checkpoint**: a saved copy of every parameter, to go back to.
 - **float64 reference**: the same computation in 64-bit floats, about 16 digits, used as the true answer when checking 32-bit results.
 - **eps (in Adam)**: a tiny number added to √v so the division never blows up; it also sets how small a gradient must be before Adam stops amplifying it.
+- **resident**: kept in GPU memory between ops, instead of copied in and out for each one.
+- **command buffer**: Metal's list of work for the GPU. Fill it with many ops, hand it over once, wait once.
+- **synchronise**: make the CPU wait until the GPU has finished everything handed to it (`torch.cuda.synchronize()`).
 - **launch / wait**: handing work to the GPU and waiting for it to say it's done. It costs time even when the work is tiny (here about 0.2 ms each).
 
 License: AGPL-3.0-or-later (see `LICENSE`).

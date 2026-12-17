@@ -26,29 +26,29 @@ use std::ffi::{c_char, c_void, CString};
 use std::ptr;
 use std::time::Instant;
 
-type Id = *mut c_void;
+pub(crate) type Id = *mut c_void;
 type Sel = *const c_void;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct MtlSize {
-    width: u64,
-    height: u64,
-    depth: u64,
+pub(crate) struct MtlSize {
+    pub(crate) width: u64,
+    pub(crate) height: u64,
+    pub(crate) depth: u64,
 }
 
 #[link(name = "objc")]
 extern "C" {
-    fn objc_getClass(name: *const c_char) -> Id;
+    pub(crate) fn objc_getClass(name: *const c_char) -> Id;
     fn sel_registerName(name: *const c_char) -> Sel;
     fn objc_msgSend();
-    fn objc_autoreleasePoolPush() -> *mut c_void;
-    fn objc_autoreleasePoolPop(pool: *mut c_void);
+    pub(crate) fn objc_autoreleasePoolPush() -> *mut c_void;
+    pub(crate) fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
 
 #[link(name = "Metal", kind = "framework")]
 extern "C" {
-    fn MTLCreateSystemDefaultDevice() -> Id;
+    pub(crate) fn MTLCreateSystemDefaultDevice() -> Id;
 }
 
 #[link(name = "Foundation", kind = "framework")]
@@ -61,29 +61,29 @@ fn sel(name: &str) -> Sel {
 
 // objc_msgSend has to be called with the exact argument types of each method, so it's cast to
 // the right function type at each call. One helper per argument count.
-unsafe fn send0<R>(obj: Id, s: &str) -> R {
+pub(crate) unsafe fn send0<R>(obj: Id, s: &str) -> R {
     let f: extern "C" fn(Id, Sel) -> R = std::mem::transmute(objc_msgSend as *const c_void);
     f(obj, sel(s))
 }
-unsafe fn send1<A, R>(obj: Id, s: &str, a: A) -> R {
+pub(crate) unsafe fn send1<A, R>(obj: Id, s: &str, a: A) -> R {
     let f: extern "C" fn(Id, Sel, A) -> R = std::mem::transmute(objc_msgSend as *const c_void);
     f(obj, sel(s), a)
 }
-unsafe fn send2<A, B, R>(obj: Id, s: &str, a: A, b: B) -> R {
+pub(crate) unsafe fn send2<A, B, R>(obj: Id, s: &str, a: A, b: B) -> R {
     let f: extern "C" fn(Id, Sel, A, B) -> R = std::mem::transmute(objc_msgSend as *const c_void);
     f(obj, sel(s), a, b)
 }
-unsafe fn send3<A, B, C, R>(obj: Id, s: &str, a: A, b: B, c: C) -> R {
+pub(crate) unsafe fn send3<A, B, C, R>(obj: Id, s: &str, a: A, b: B, c: C) -> R {
     let f: extern "C" fn(Id, Sel, A, B, C) -> R = std::mem::transmute(objc_msgSend as *const c_void);
     f(obj, sel(s), a, b, c)
 }
 
-unsafe fn ns_string(text: &str) -> Id {
+pub(crate) unsafe fn ns_string(text: &str) -> Id {
     let c = CString::new(text).unwrap();
     send1(objc_getClass(c"NSString".as_ptr()), "stringWithUTF8String:", c.as_ptr())
 }
 
-unsafe fn error_text(err: Id) -> String {
+pub(crate) unsafe fn error_text(err: Id) -> String {
     if err.is_null() {
         return "unknown error".into();
     }
@@ -92,7 +92,7 @@ unsafe fn error_text(err: Id) -> String {
     std::ffi::CStr::from_ptr(utf8).to_string_lossy().into_owned()
 }
 
-const KERNEL: &str = r#"
+pub(crate) const KERNEL: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 constant uint T = 16;

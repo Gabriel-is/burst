@@ -19,6 +19,8 @@
 //! - [`regularise`]: lesson 15, dropout (with a train/eval switch), early stopping and GPT-2's
 //!   starting values, against lesson 14's overfitting.
 //! - [`compare`]: lesson 16, side by side with PyTorch: the same inputs, measured against float64.
+//! - [`resident`]: lesson 17, tensors that stay on the GPU, and queueing GPU work instead of
+//!   waiting for each op (macOS only).
 //! - [`data`]: small seeded toy datasets.
 //! - [`rng`]: a seeded random number generator, so every run is reproducible.
 
@@ -39,6 +41,8 @@ pub mod optim;
 pub mod precision;
 pub mod profile;
 pub mod regularise;
+#[cfg(target_os = "macos")]
+pub mod resident;
 pub mod rng;
 pub mod scalar;
 pub mod tensor;
