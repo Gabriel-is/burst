@@ -41,6 +41,22 @@ pub fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
+/// Stepping through `shape` in order with these strides walks memory in order, with no gaps
+/// or repeats. Size-1 dims are ignored (you never step along them), as in PyTorch.
+fn in_order(shape: &[usize], strides: &[usize]) -> bool {
+    let mut expected = 1;
+    for d in (0..shape.len()).rev() {
+        if shape[d] == 1 {
+            continue;
+        }
+        if strides[d] != expected {
+            return false;
+        }
+        expected *= shape[d];
+    }
+    true
+}
+
 /// The shape two tensors broadcast to. Line the shapes up from the right; each pair of sizes
 /// must be equal, or one of them must be 1 (which then stretches). Missing dims count as 1.
 /// [2, 3] with [3] gives [2, 3]; [3, 1] with [1, 4] gives [3, 4].
@@ -150,17 +166,27 @@ impl Tensor {
     /// Contiguous = stepping through the elements in order walks the buffer in order with no
     /// gaps or repeats. Size-1 dims are ignored (you never step along them), as in PyTorch.
     pub fn is_contiguous(&self) -> bool {
-        let mut expected = 1;
-        for d in (0..self.ndim()).rev() {
-            if self.shape[d] == 1 {
-                continue;
-            }
-            if self.strides[d] != expected {
-                return false;
-            }
-            expected *= self.shape[d];
+        in_order(&self.shape, &self.strides)
+    }
+
+    /// Lesson 13: the elements as a slice of the buffer, with no copy, if they're in order.
+    pub(crate) fn in_order(&self) -> Option<std::cell::Ref<'_, [f32]>> {
+        let (o, n) = (self.offset, self.numel());
+        self.is_contiguous().then(|| std::cell::Ref::map(self.storage.borrow(), |v| &v[o..o + n]))
+    }
+
+    /// Lesson 13: if this is a transpose of the last two dims of an in-order tensor (like
+    /// `w.t()`), that tensor's elements as a slice, with no copy. The GPU reads it as is.
+    pub(crate) fn transposed_in_order(&self) -> Option<std::cell::Ref<'_, [f32]>> {
+        let nd = self.ndim();
+        if nd < 2 {
+            return None;
         }
-        true
+        let (mut shape, mut strides) = (self.shape.clone(), self.strides.clone());
+        shape.swap(nd - 2, nd - 1);
+        strides.swap(nd - 2, nd - 1);
+        let (o, n) = (self.offset, self.numel());
+        in_order(&shape, &strides).then(|| std::cell::Ref::map(self.storage.borrow(), |v| &v[o..o + n]))
     }
 
     fn storage_index(&self, index: &[usize]) -> usize {
@@ -449,12 +475,13 @@ impl Tensor {
     }
 
     /// Matrix multiply, [m, k] x [k, n] = [m, n]. Works on views (like a transpose): they're
-    /// copied into order first, then the fast kernel from lesson 7 does the work.
+    /// copied into order first, then the fast kernel from lesson 7 does the work (or the GPU,
+    /// inside a lesson 13 `device::use_gpu` scope).
     pub fn matmul(&self, other: &Tensor) -> Tensor {
         assert!(self.ndim() == 2 && other.ndim() == 2, "matmul here is 2-D only");
         let (m, k, n) = (self.shape[0], self.shape[1], other.shape[1]);
         assert_eq!(k, other.shape[0], "matmul: {:?} x {:?}, inner sizes differ", self.shape, other.shape);
-        Tensor::from_vec(crate::kernels::matmul(&self.to_vec(), &other.to_vec(), m, k, n), &[m, n])
+        Tensor::from_vec(crate::device::bmm(self, other, 1, m, k, n), &[m, n])
     }
 }
 
@@ -468,7 +495,7 @@ impl Tensor {
         assert_eq!(self.shape[0], other.shape[0], "bmm: batch sizes differ");
         let (b, m, k, n) = (self.shape[0], self.shape[1], self.shape[2], other.shape[2]);
         assert_eq!(k, other.shape[1], "bmm: {:?} x {:?}, inner sizes differ", self.shape, other.shape);
-        Tensor::from_vec(crate::kernels::bmm(&self.to_vec(), &other.to_vec(), b, m, k, n), &[b, m, n])
+        Tensor::from_vec(crate::device::bmm(self, other, b, m, k, n), &[b, m, n])
     }
 
     /// Rows `ids` of a [rows, width] table, as [ids.len(), width]. An embedding lookup.
@@ -500,13 +527,23 @@ impl Tensor {
 
     /// The reverse of narrow, for gradients: a tensor of zeros shaped `full`, with self placed at
     /// `start` along `dim`.
+    /// Lesson 13's profiler found this was a tenth of a grokking step when it wrote one
+    /// element at a time; it now copies a row at a time (same numbers, about 5x faster).
     pub fn pad_narrow(&self, full: &[usize], dim: usize, start: usize) -> Tensor {
         let out = Tensor::zeros(full);
         let window = out.narrow(dim, start, self.shape[dim]);
+        let (starts, len, step) = window.rows();
+        let src = self.to_vec();
         {
             let mut buf = out.storage.borrow_mut();
-            for (pos, v) in window.storage_positions().into_iter().zip(self.to_vec()) {
-                buf[pos] = v;
+            for (st, row) in starts.into_iter().zip(src.chunks(len.max(1))) {
+                if step == 1 {
+                    buf[st..st + len].copy_from_slice(row);
+                } else {
+                    for (j, &v) in row.iter().enumerate() {
+                        buf[st + j * step] = v;
+                    }
+                }
             }
         }
         out

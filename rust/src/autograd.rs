@@ -19,6 +19,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::rc::Rc;
 
+use crate::profile;
 use crate::tensor::Tensor;
 
 type BackwardFn = Box<dyn Fn(&Tensor) -> Vec<Tensor>>;
@@ -30,6 +31,8 @@ struct Node {
     /// None for leaves (inputs and parameters) and for anything that doesn't need a gradient.
     backward: Option<BackwardFn>,
     inputs: Vec<Var>,
+    /// The op that made this, for the lesson 13 profiler ("" for leaves).
+    name: &'static str,
 }
 
 /// A tensor plus its place in the graph: the equivalent of a PyTorch tensor with autograd.
@@ -65,7 +68,7 @@ impl Saved {
 
 impl Var {
     fn leaf(value: Tensor, requires_grad: bool) -> Var {
-        Var(Rc::new(RefCell::new(Node { value, grad: None, requires_grad, backward: None, inputs: vec![] })))
+        Var(Rc::new(RefCell::new(Node { value, grad: None, requires_grad, backward: None, inputs: vec![], name: "" })))
     }
 
     /// A constant: data, targets, masks. Never gets a gradient.
@@ -79,13 +82,17 @@ impl Var {
     }
 
     /// The result of an op. Records the backward function only if an input needs a gradient.
-    pub(crate) fn from_op(value: Tensor, inputs: Vec<Var>, backward: impl Fn(&Tensor) -> Vec<Tensor> + 'static) -> Var {
+    pub(crate) fn from_op<F: Fn(&Tensor) -> Vec<Tensor> + 'static>(value: Tensor, inputs: Vec<Var>, backward: F) -> Var {
         let requires_grad = inputs.iter().any(Var::requires_grad);
+        let name = std::any::type_name::<F>(); // a fixed string, free unless the profiler is on
         let node = if requires_grad {
-            Node { value, grad: None, requires_grad, backward: Some(Box::new(backward)), inputs }
+            Node { value, grad: None, requires_grad, backward: Some(Box::new(backward)), inputs, name }
         } else {
-            Node { value, grad: None, requires_grad, backward: None, inputs: vec![] }
+            Node { value, grad: None, requires_grad, backward: None, inputs: vec![], name }
         };
+        if profile::on() {
+            profile::op_recorded(name);
+        }
         Var(Rc::new(RefCell::new(node)))
     }
 
@@ -399,6 +406,9 @@ impl Var {
             "backward needs a one-number result such as a loss (PyTorch: \"grad can be implicitly \
              created only for scalar outputs\")"
         );
+        let timing = profile::on();
+        let start = std::time::Instant::now();
+        let (mut rules, mut adding) = (0.0f64, 0.0f64);
         let order = self.topo_order();
         for v in &order {
             if !v.is_leaf() {
@@ -410,13 +420,27 @@ impl Var {
         for v in order.iter().rev() {
             let node = v.0.borrow();
             let (Some(backward), Some(g)) = (&node.backward, &node.grad) else { continue };
+            let clock = timing.then(std::time::Instant::now);
             let grads = backward(g);
+            if let Some(c) = clock {
+                let secs = c.elapsed().as_secs_f64();
+                profile::backward_took(node.name, secs);
+                rules += secs;
+            }
+            let clock = timing.then(std::time::Instant::now);
             for (input, gi) in node.inputs.iter().zip(grads) {
                 if input.requires_grad() {
                     debug_assert_eq!(gi.shape(), input.shape().as_slice(), "a backward rule returned the wrong shape");
                     input.accumulate(gi);
                 }
             }
+            if let Some(c) = clock {
+                adding += c.elapsed().as_secs_f64();
+            }
+        }
+        if timing {
+            profile::backward_took("(adding gradients)", adding);
+            profile::backward_took("(graph walk and the rest)", start.elapsed().as_secs_f64() - rules - adding);
         }
     }
 }

@@ -17,6 +17,8 @@ cargo run --release --example evolve   # lesson 9: evolve XOR, then 4,096 nets o
 cargo run --release --example exact    # lesson 10: exact law checks on operation tables
 cargo run --release --example moe_capacity   # lesson 11: top-k routing and expert capacity (about 10 s)
 cargo run --release --example precision      # lesson 12: bf16 weights and fp16 gradients (about 15 s)
+cargo run --release --example gpu_train      # lesson 13: a grokking step, CPU vs GPU, and where the time goes (about 10 s)
+cargo run --release --example gpu_train -- 512 4 3   # lesson 13 at width 512 (about 30 s)
 ```
 
 ## Lessons
@@ -35,6 +37,7 @@ cargo run --release --example precision      # lesson 12: bf16 weights and fp16 
 | 10 | Exact arithmetic mod a prime, and law checks on operation tables, for Mathlab | `src/exact.rs`, `tests/lesson10.rs` | done |
 | 11 | MoE at scale's edges: top-2 routing, expert capacity, dropped tokens, for Starlab / Cone | `src/moe.rs`, `tests/lesson11.rs` | done |
 | 12 | Low precision: bf16 and fp16 in software, vanishing updates, gradient underflow, loss scaling | `src/precision.rs`, `tests/lesson12.rs` | done |
+| 13 | Training on the GPU: every matmul on Metal, a profiler, and where a step's time really goes | `src/device.rs`, `src/profile.rs`, `src/metal.rs`, `tests/lesson13.rs` | done: 1.7x at width 128, 2.6x at width 512 |
 
 ### Lesson 1: a tensor is a flat list plus a rule for reading it
 A tensor isn't a grid of numbers. It's **one flat buffer** plus a **shape** and **strides**.
@@ -209,9 +212,8 @@ the CPU's answer: the largest difference was 0.00003. It uses fused multiply-add
 once where the CPU rounds twice. So CPU and GPU results need a tolerance to compare, which is
 exactly what happens with PyTorch on CPU vs CUDA.
 
-Not done yet: tensors don't pick the GPU automatically. A training step would have to keep its
-data on the GPU between ops to really benefit; copying back and forth for every matmul wastes most
-of the gain.
+Not done here: tensors don't pick the GPU automatically. Lesson 13 does that for training, and
+measures how much of the gain the copying back and forth eats.
 
 ### Lesson 8: a tiny mixture of experts (for Starlab / Cone)
 Instead of one MLP, keep several small ones ("experts") and a router that sends each token to
@@ -481,6 +483,130 @@ Two things this showed that weren't expected:
 
 Times: each run here is 0.2 to 1 s on a shared, loaded machine, so they wobble.
 
+### Lesson 13: training on the GPU
+Lesson 7b's GPU matmul copies its inputs in and its result out on every call. Lesson 13 puts
+it into training and measures what that's worth.
+
+**How it's wired.** Every matmul and batched matmul in burst, forward and backward, now goes
+through one function (`src/device.rs`). By default it runs the CPU kernel from lesson 7.
+Inside a `use_gpu` scope it runs on the GPU instead:
+
+```rust
+let _gpu = burst::device::use_gpu(0)?;   // matmuls of at least 0 multiply-adds: all of them
+burst::device::set_buffer_pool(true);    // step 3 below
+// ... train as usual; nothing else changes ...
+```
+
+The choice is **per thread**, so a test that turns the GPU on can't change the answer of a CPU
+test running next to it. With no GPU (or off macOS), `use_gpu` returns the reason and the
+caller stays on the CPU; the lesson 13 tests then skip. Only matmuls move. Element-wise ops,
+softmax, the optimizer and autograd itself stay on the CPU, so every op's output is still a
+plain Rust `Vec` and every result has the same shape as before. The Metal kernel became
+batched (one dispatch does a whole `bmm`, the third grid dimension picks the matrix).
+
+**A profiler** (`src/profile.rs`), so the step's time can be split up honestly:
+- Forward: every op ends by recording itself in the graph. The time since the previous op
+  recorded itself is charged to this one. That's "the time it took to compute my output".
+- Backward: each op's backward rule is timed directly, plus adding gradients together, plus the
+  rest (sorting the graph, clearing old gradients).
+- Op names come free: a backward rule is a Rust closure, and its type name is something like
+  `burst::autograd::Var::softmax::{{closure}}`.
+- Matmul keeps its own counters: gathering views into order, the CPU kernel, and for the GPU:
+  making buffers and copying in, launching and waiting, the kernel itself (Metal's own
+  timestamps), and copying out.
+
+**The numbers.** The lesson 6 grokking step (P 97, width 128, 4 heads, all 4,704 shown facts
+per step, AdamW): forward, backward and optimizer, 21 matmul calls, 7.8 billion floating-point
+operations (GFLOP). Then the same model at width 512 (16 times the matmul work: 120 GFLOP).
+`cargo run --release --example gpu_train`. The machine is shared and was busy (load average
+about 4 on 12 cores), so single steps wobble by 10-20% and one CPU step at width 512 took 1.3 s
+instead of 0.6 s. The modes are run in turns and each figure is the **median** step: 40 steps
+per mode at width 128 (5 runs of 8), 12 at width 512 (3 runs of 4).
+
+| mode | width 128 step | vs CPU | width 512 step | vs CPU |
+|---|---|---|---|---|
+| CPU (lesson 7 kernel, all 12 cores) | 59.5 ms | 1.00x | 604 ms | 1.00x |
+| GPU, a new buffer for every input and output (lesson 7b as it was) | 59.6 ms | **1.00x** | 371 ms | 1.63x |
+| GPU, buffers kept and reused (a pool) | 45.2 ms | 1.32x | 293 ms | 2.06x |
+| GPU, pool, and transposed inputs read in place | 34.6 ms | **1.72x** | 230 ms | **2.62x** |
+
+All four give the same losses to 6 digits (4.464402 CPU vs 4.464404 GPU at width 128).
+
+Where an average step's time goes (ms):
+
+| | CPU, 128 | GPU first try, 128 | GPU best, 128 | CPU, 512 | GPU first try, 512 | GPU best, 512 |
+|---|---|---|---|---|---|---|
+| gather views (like `x.t()`) into order | 10.9 | 11.2 | 0 | 82.9 | 69.6 | 0 |
+| the arithmetic (CPU kernel or GPU kernel) | 33.8 | 14.3 | 12.2 | 527 | 150 | 149 |
+| GPU launch and wait, beyond the kernel | | 10.1 | 4.1 | | 28.4 | 8.2 |
+| copies in and out (and making buffers) | | 14.2 | 3.7 | | 63.2 | 16.8 |
+| **all matmul** | 44.7 | 50.3 | 20.5 | 610 | 313 | 176 |
+| everything else | 15.1 | 15.8 | 14.7 | 69 | 57 | 55 |
+| **step** | 59.8 | 66.1 | 35.2 | 679 | 370 | 231 |
+
+"Everything else" at width 128 is reshape, permute and narrow 7.9 ms (copying views into
+order), element-wise ops 2.8, softmax and cross-entropy 2.0, adding gradients 1.0, AdamW 0.7,
+embedding 0.2. Building and walking the graph is under 0.05 ms: autograd's bookkeeping is free
+next to the arithmetic.
+
+What this shows:
+- **The GPU kernel is fast; the first try still didn't help at width 128.** The kernel ran at
+  550-640 GFLOP/s against the CPU's 230 (800 against 230 at width 512), saving 19.5 ms a step.
+  Making fresh buffers and copying cost 14.2 ms and waiting for 21 separate launches another
+  10.1, so it came out even on the median step and 10% worse on the average.
+  `newBufferWithBytes` asks the operating system for fresh memory every call, and new memory has
+  to be mapped and zeroed before it's used.
+- **Reusing buffers (step 3)** cut the copies from 14.2 ms to 3.7, and the launch-and-wait
+  overhead from 10.1 to 4.1, about 0.2 ms per matmul (probably because the GPU no longer has to
+  set up new memory before it can start). What's left of the copying is a plain `memcpy` into
+  memory the GPU can already see.
+- **The biggest copy wasn't the CPU-GPU one.** It was gathering transposed views into order
+  before every matmul: 11 ms at width 128, 70-83 ms at width 512. The weight gradient is
+  xᵀ · dY, and reading x down its columns jumps a whole row's width at every step (lesson 7's
+  cache problem again). The GPU kernel now takes two flags, "a is stored transposed" and "b is
+  stored transposed", and just reads with the indices swapped, so the gather disappears. Same
+  sums in the same order, so the same bits (tested). The CPU kernel could learn the same trick;
+  it hasn't yet, so the CPU column still pays it.
+- **Amdahl's law sets the ceiling.** Only the matmul moved. At width 128 the other 15 ms stay
+  on the CPU, so even a GPU matmul that took no time at all would give at most 60 / 15 = 4x;
+  with this kernel and no overhead, (12 + 15) ms is 2.2x. We got 1.72x. At width 512 the matmul
+  is 90% of the CPU step, so the ceiling is higher: 604 / (149 + 55) = 3.0x, and we got 2.62x.
+  Bigger models are where GPUs pay; tiny ones are where the fixed costs win.
+- **Not done: wrapping Rust memory with `newBufferWithBytesNoCopy`.** Apple chips share one
+  memory, so the GPU could read a tensor's own buffer with no copy at all. Metal needs that
+  buffer to start on a page boundary (16 KB here) and be a whole number of pages long, and to
+  stay alive until the GPU is done; burst's tensors are plain `Vec`s with no such promise. The
+  copies it would save are now 3.7 ms of 35 (width 128) and 17 of 231 (width 512): a tenth of
+  the step or less. The real next step is bigger: keep tensors on the GPU and run the element-wise ops there too,
+  launching many ops per wait instead of one. That's what PyTorch's CUDA tensors do.
+
+**The profiler found a CPU bug too.** Narrow's backward (put the gradient back into a tensor
+of zeros) wrote one element at a time through lesson 1's odometer: about 9.5 ms of a 66 ms
+step. It now copies a row at a time: 1.6 ms, same numbers. That (plus not copying matmul inputs
+that are already in order, a saving inside the noise) is why lesson 6's step is now about 60 ms
+on the CPU. Lesson 6 quoted 0.12 s on a busier machine; measured at the start of this lesson,
+before either change, it was 69 ms.
+
+**Is it right?** (`tests/lesson13.rs`, each well under a second):
+- **GPU training matches CPU training within a tolerance**, not to the bit: the GPU fuses each
+  multiply and add into one rounding (FMA), the CPU rounds twice. A small grokking model (P 13,
+  width 16) trained 40 steps with every matmul on the GPU: losses agree to 4e-7, and every
+  parameter to 1.7e-6, **except one**.
+- **The exception, found by that test: the attention key bias drifted by 0.0085**, nearly the
+  learning rate. Adding the same number to every score in a softmax row changes nothing, and
+  the key bias does exactly that (it adds q · b to every score in a row). So its true gradient
+  is exactly 0, and what it gets is rounding noise: 4e-10, against 4e-3 for the query bias and
+  2e-2 for the value bias (tested). AdamW divides each gradient by its own typical size, so it
+  turns that noise into full steps of about the learning rate in random directions. CPU and GPU
+  make different noise, so their key biases wander apart. It changes no output. PyTorch's
+  `nn.MultiheadAttention` has the same key bias, with the same exactly-zero gradient.
+- **The GPU gives the same bits every run**, and with the buffer pool on or off, and with
+  transposes read in place or gathered first.
+- **Gradcheck passes with the GPU on**: matmul, matmul of a transpose, bmm, bmm of transposes,
+  and a whole attention layer.
+- **The choice stays on its thread and goes away with the guard**: another thread, and the same
+  thread after `use_gpu`'s guard is dropped, get the CPU's answer to the bit.
+
 ## What it should be good at that PyTorch isn't (later lessons)
 - **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit
   repeatable runs, and every step of the computation visible, not just the hooks PyTorch offers.
@@ -503,5 +629,9 @@ Times: each run here is 0.2 to 1 s on a shared, loaded machine, so they wobble.
 - **fitness**: in evolution, a network's score on the task. Selection favours higher fitness.
 - **logits**: a network's raw scores per class, before softmax turns them into probabilities.
 - **cross-entropy**: the loss for classification: minus the log of the probability given to the right answer.
+- **FMA (fused multiply-add)**: a · b + c in one instruction with one rounding at the end, instead of two. GPUs use it everywhere; it's why their last digits differ from the CPU's.
+- **Amdahl's law**: speeding up one part of a job by any amount can't make the whole job faster than the time the other parts take. If 75% of a step is matmul, a perfect GPU matmul gives at most 4x.
+- **profiler**: a tool that measures where a program's time goes, so you speed up the part that matters.
+- **launch / wait**: handing work to the GPU and waiting for it to say it's done. It costs time even when the work is tiny (here about 0.2 ms each).
 
 License: AGPL-3.0-or-later (see `LICENSE`).
