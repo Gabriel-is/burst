@@ -26,7 +26,7 @@ cargo run --release --example exact    # lesson 10: exact law checks on operatio
 | 3 | Autograd on single numbers, plus a tiny net that learns XOR | `src/scalar.rs` | done |
 | 4 | Autograd on tensors, layers, optimizers (SGD, AdamW) | `src/autograd.rs`, `src/nn.rs`, `src/optim.rs` | done |
 | 5 | Is it right? Gradient checks four ways (PyTorch comparison still to come) | `tests/lesson5.rs` | done |
-| 6 | Attention, a small transformer, then the `../grok.py` experiment: does it find clock arithmetic too? | `src/grok.rs`, `tests/lesson6.rs` | built; full run in progress |
+| 6 | Attention, a small transformer, then the `../grok.py` experiment: does it find clock arithmetic too? | `src/grok.rs`, `tests/lesson6.rs` | done: grokked at step 30,000 (79% vs 13% Fourier energy) |
 | 7 | Speed: a fast CPU matmul, then the same on the GPU through Metal | `src/kernels.rs`, `src/metal.rs` | done |
 | 8 | A tiny mixture of experts, for Starlab / Cone | `src/moe.rs`, `tests/lesson8.rs` | done |
 | 9 | Evolution without gradients: a population of tiny nets run as one batch, for Lifelab / Genesis | `src/evolve.rs`, `tests/lesson9.rs` | done |
@@ -131,9 +131,34 @@ New pieces, each checked by nudging (`tests/lesson6.rs`):
 - **Fourier check** (`fourier_energy`): the same measurement as `../interpret.py`. Test: a
   planted circle puts all its energy at the right frequency.
 
-A full run takes 40,000 steps at about 0.12 seconds each, roughly 1.5 hours on the M6:
+A full run takes 40,000 steps at about 0.12 seconds each, roughly 1.5 hours on the M6 when the machine is otherwise idle:
 `cargo run --release --example grok`. After 100 steps the model had memorised all 4,704 shown
 facts but got 0% of the hidden ones (chance is 1%): the memorising phase, as in PyTorch.
+
+**Result: it groks.** Two full runs of 40,000 steps, side by side, about 1.7 hours each with
+other jobs on the machine (logs in `grok_lawful.log` and `grok_random.log`, not committed):
+
+| | lawful world, c = (2a + 3b) mod 97 | random world (same table, answers shuffled) |
+|---|---|---|
+| memorised the shown half | step 500 | step 500 |
+| hidden half, step 25,000 | 0.7% | 1.0% |
+| hidden half, step 40,000 | **100%** | 1.0% (chance) |
+| generalised (hidden ≥ 95%) | step 30,000 | never |
+| embedding energy in the top 5 of 48 frequencies | **79%** | 13% (spread evenly: 10%) |
+
+The lawful run sat at 100% shown and 0% hidden for about 27,000 steps, then went from 3% to
+100% hidden in 2,500 steps (27,500 to 30,000). The Fourier share climbed slowly the whole time
+(14% at step 3,500, 22% at 23,500, 31% at 27,500) and kept climbing after the jump (56% at
+30,000, 79% by 35,000). So the circle was being built quietly underneath the memorised
+answers before the hidden score moved, and weight decay is what pushed it there.
+
+Compared with PyTorch (lesson 3 in `../`): PyTorch grokked at step 37,500 with 87% of the
+energy in the top 5 frequencies, against 13% for the random world. burst grokked at step
+30,000 with 79% against 13%. The two use different random numbers (different initial
+weights, different split of the table), so the exact step differs, but the story is the same:
+memorise early, sit there, jump suddenly, and the jump comes with clock arithmetic in the
+embedding. The random world, with no law to find, never jumps. The top frequencies (k = 31, 2,
+23, 44, 17) are an arbitrary handful, as in PyTorch: any frequency makes a valid clock.
 
 ### Lesson 7: speed
 The first version of lesson 6 took **2.5 seconds per step**, so 40,000 steps would have taken
