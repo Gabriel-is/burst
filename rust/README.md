@@ -13,6 +13,7 @@ cargo run --release --example spiral   # lesson 4: a real training loop on tenso
 cargo run --release --example grok     # lesson 6: the grokking experiment (about 1.5 hours)
 cargo run --release --example bench    # lesson 7: lesson 1 loop vs CPU kernel vs Metal GPU
 cargo run --release --example moe -- switch 1.0   # lesson 8: experts vs a dense MLP
+cargo run --release --example evolve   # lesson 9: evolve XOR, then 4,096 nets one by one vs batched
 ```
 
 ## Lessons
@@ -27,6 +28,7 @@ cargo run --release --example moe -- switch 1.0   # lesson 8: experts vs a dense
 | 6 | Attention, a small transformer, then the `../grok.py` experiment: does it find clock arithmetic too? | `src/grok.rs`, `tests/lesson6.rs` | built; full run in progress |
 | 7 | Speed: a fast CPU matmul, then the same on the GPU through Metal | `src/kernels.rs`, `src/metal.rs` | done |
 | 8 | A tiny mixture of experts, for Starlab / Cone | `src/moe.rs`, `tests/lesson8.rs` | done |
+| 9 | Evolution without gradients: a population of tiny nets run as one batch, for Lifelab / Genesis | `src/evolve.rs`, `tests/lesson9.rs` | done |
 
 ### Lesson 1: a tensor is a flat list plus a rule for reading it
 A tensor isn't a grid of numbers. It's **one flat buffer** plus a **shape** and **strides**.
@@ -201,6 +203,44 @@ a token needs loaded is Cone's question; here you can step through it by hand (`
 - Every forward pass returns its routes and per-expert counts, i.e. a routing trace of the kind
   Cone feeds into its cache simulations.
 
+### Lesson 9: evolution without gradients (for Lifelab / Genesis)
+No backward pass at all (`src/evolve.rs`). Make a **population** of small networks with random
+weights. Score each on a task; the score is its **fitness** (here, minus its mean squared error,
+so higher is better and perfect is 0). Pick parents, copy them, add noise, repeat:
+- **Tournament selection**: pick 4 networks at random; the fittest of them is a parent. Good
+  networks win more tournaments, so they get more children.
+- **Elitism**: the best 4 are copied into the next generation unchanged, so the best score can
+  never get worse (tested).
+- **Gaussian mutation**: every weight of every child gets 0.1 × a normal random number added.
+
+A population of 200 tiny 2-4-1 networks (2 inputs, 4 hidden, 1 output) solved XOR to a mean
+squared error under 0.001 in **19 generations**, in about 1 millisecond. Same seed, same run, to
+the bit (tested).
+
+**Edge: PyTorch pays a fixed cost for every operation.** Before it does any math, each op checks
+shapes, picks a kernel and makes a new output tensor. A 2-8-1 network on 4 examples does about
+100 multiply-adds, far less than that overhead. So thousands of tiny networks run one at a time
+are mostly overhead. The fix is to **stack** the population: layer 1's weights become one
+[P, in, hidden] tensor instead of P separate [in, hidden] ones. Then one batched matmul (`bmm`)
+runs every network at once: 5 ops for the whole population instead of 5 per network. The
+batched answer equals running each network alone **to the bit** (tested, including when the
+work is split across threads), because each network's numbers are added in the same order.
+
+From `cargo run --release --example evolve`, 4,096 networks (2-8-1) on the 4 XOR inputs, median
+of 31 runs, with the grokking runs going in the background (so the times wobble between runs):
+
+| method | time | |
+|---|---|---|
+| one network at a time (20,480 tensor ops) | 3.6 to 3.8 ms | 0.9 µs per network |
+| one batched call (5 tensor ops) | 1.7 to 2.3 ms | 1.7x to 2.2x faster |
+| plain Rust loops, no tensors | 1.2 ms | 2.9x to 3.2x faster |
+
+The gap is smaller than you'd see in PyTorch, and that's a finding too. burst's fixed cost per
+op is only about 0.07 to 0.1 µs (mostly a small memory allocation), so here the math dominates, mostly the
+131,072 tanh calls. PyTorch's cost per op is much larger (not measured here: PyTorch isn't
+installed on the Mini), so batching matters even more there. Plain loops with no tensors at all
+are fastest, which is the point made below about Lifelab.
+
 ## What it should be good at that PyTorch isn't (later lessons)
 - **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit
   repeatable runs, and every step of the computation visible, not just the hooks PyTorch offers.
@@ -219,6 +259,7 @@ a token needs loaded is Cone's question; here you can step through it by hand (`
 - **gradient**: how much the output moves when you nudge this number. Training moves numbers against it.
 - **constant / parameter**: constants (data, answers) never get gradients; parameters do, and
   only operations that touch a parameter get recorded in the graph.
+- **fitness**: in evolution, a network's score on the task. Selection favours higher fitness.
 - **logits**: a network's raw scores per class, before softmax turns them into probabilities.
 - **cross-entropy**: the loss for classification: minus the log of the probability given to the right answer.
 
