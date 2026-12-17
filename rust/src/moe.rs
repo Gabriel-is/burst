@@ -16,6 +16,22 @@
 //! Plus the **load-balancing loss** from the Switch paper: E · Σ_e f_e · P_e, where f_e is the
 //! share of tokens sent to expert e and P_e the router's average probability for e. It's
 //! smallest when tokens are spread evenly, which stops one expert from taking everything.
+//!
+//! Lesson 11 adds what real MoE layers (GShard, Switch, Mixtral) do at scale, in
+//! [`Moe::forward_topk`]:
+//! - **Top-k routing**: each token goes to its k best experts. With k ≥ 2 their gates are the
+//!   router probabilities renormalised over the chosen k (they add to 1). With k = 1 the gate
+//!   is the raw probability, as in Switch: renormalising one number always gives exactly 1,
+//!   which would leave the router with no gradient at all (lesson 8's problem again).
+//! - **Expert capacity**: every expert takes at most C = ceil(capacity_factor · tokens · k /
+//!   experts) assignments per batch, so all experts can run as fixed-size blocks. First choices
+//!   are placed before second choices, each in token order (GShard's order). An assignment that
+//!   doesn't fit is **dropped**: that slot contributes zero to the token's output, and the gates
+//!   are not renormalised over the slots that survived. In a transformer the MoE block sits
+//!   inside a residual connection (x + moe(x)), so a fully dropped token still passes through
+//!   unchanged; this toy has no residual, so a fully dropped token outputs zero and pays for it
+//!   in the loss. Zero rather than a pass-through keeps the dropped token out of every expert's
+//!   gradient exactly (tested).
 
 use crate::autograd::Var;
 use crate::nn::{Linear, Mlp};
@@ -110,6 +126,145 @@ impl Moe {
             ps.extend(ex.parameters());
         }
         ps
+    }
+}
+
+/// What one top-k forward pass did (lesson 11).
+pub struct RoutedTopK {
+    pub output: Var,
+    /// Load balancing as in lesson 8, with f_e = the share of all n·k choices that asked for e
+    /// (counted before the capacity cut).
+    pub balance_loss: Var,
+    /// choices[i] = the k experts token i asked for, best first.
+    pub choices: Vec<Vec<usize>>,
+    /// kept[i][j] = whether choice j of token i fit under the capacity.
+    pub kept: Vec<Vec<bool>>,
+    /// Accepted assignments per expert (each at most `capacity`).
+    pub counts: Vec<usize>,
+    /// Assignments asked for per expert, before the capacity cut.
+    pub wanted: Vec<usize>,
+    pub capacity: usize,
+    /// How many of the n·k assignments were dropped.
+    pub dropped: usize,
+}
+
+impl RoutedTopK {
+    /// Dropped assignments as a share of all n·k.
+    pub fn drop_rate(&self) -> f32 {
+        let total: usize = self.kept.iter().map(Vec::len).sum();
+        self.dropped as f32 / total as f32
+    }
+
+    /// Tokens that lost every one of their k slots (their output is all zero).
+    pub fn fully_dropped(&self) -> Vec<usize> {
+        (0..self.kept.len()).filter(|&i| self.kept[i].iter().all(|&k| !k)).collect()
+    }
+}
+
+/// C = ceil(capacity_factor · tokens · k / experts). An infinite factor means no limit.
+pub fn capacity(tokens: usize, k: usize, experts: usize, capacity_factor: f32) -> usize {
+    let c = (capacity_factor as f64 * (tokens * k) as f64 / experts as f64).ceil();
+    if c.is_finite() {
+        c as usize
+    } else {
+        usize::MAX
+    }
+}
+
+impl Moe {
+    /// Lesson 11: top-k routing with an expert capacity (see the module notes).
+    /// `self.gate` is ignored here: the gates are probabilities (Switch-style for k = 1).
+    /// With k = 1 and an infinite capacity factor this gives exactly lesson 8's Switch output.
+    pub fn forward_topk(&self, x: &Var, k: usize, capacity_factor: f32) -> RoutedTopK {
+        let (n, w) = (x.shape()[0], x.shape()[1]);
+        let e = self.experts.len();
+        assert!(k >= 1 && k <= e, "top-{k} routing needs 1 to {e} experts per token");
+        let probs = self.router.forward(x).softmax(); // [n, e]
+
+        // Each token's k most likely experts, best first. Ties go to the lower number, as in lesson 8.
+        let pv = probs.value().to_vec();
+        let choices: Vec<Vec<usize>> = pv
+            .chunks(e)
+            .map(|row| {
+                let mut idx: Vec<usize> = (0..e).collect();
+                idx.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
+                idx.truncate(k);
+                idx
+            })
+            .collect();
+        let mut wanted = vec![0; e];
+        for c in &choices {
+            for &ex in c {
+                wanted[ex] += 1;
+            }
+        }
+
+        // Fill each expert up to its capacity: all first choices (in token order), then all
+        // second choices, and so on. Whatever doesn't fit is dropped.
+        let cap = capacity(n, k, e, capacity_factor);
+        let mut counts = vec![0; e];
+        let mut kept = vec![vec![false; k]; n];
+        for j in 0..k {
+            for i in 0..n {
+                let ex = choices[i][j];
+                if counts[ex] < cap {
+                    counts[ex] += 1;
+                    kept[i][j] = true;
+                }
+            }
+        }
+        let dropped = n * k - counts.iter().sum::<usize>();
+
+        // Gates [n, 1] per slot: the chosen expert's probability, picked out with a one-hot mask.
+        let one_hot = |j: usize| {
+            let mut m = vec![0.0f32; n * e];
+            for i in 0..n {
+                m[i * e + choices[i][j]] = 1.0;
+            }
+            Var::constant(Tensor::from_vec(m, &[n, e]))
+        };
+        let picked: Vec<Var> = (0..k).map(|j| (&probs * &one_hot(j)).sum_dim(1)).collect();
+        let gates: Vec<Var> = if k == 1 {
+            picked
+        } else {
+            let total = picked[1..].iter().fold(picked[0].clone(), |t, p| &t + p);
+            picked.iter().map(|p| p / &total).collect()
+        };
+
+        // Per expert, the weight of each token: its gate for the slot that chose this expert and
+        // was kept, 0 otherwise (a dropped slot multiplies by 0, so no gradient flows through it).
+        let mut combined: Option<Var> = None;
+        for (ex, expert) in self.experts.iter().enumerate() {
+            let ids: Vec<usize> = (0..n).filter(|&i| (0..k).any(|j| kept[i][j] && choices[i][j] == ex)).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let mut weight: Option<Var> = None;
+            for (j, g) in gates.iter().enumerate() {
+                let m: Vec<f32> = (0..n).map(|i| if kept[i][j] && choices[i][j] == ex { 1.0 } else { 0.0 }).collect();
+                if m.iter().all(|&v| v == 0.0) {
+                    continue;
+                }
+                let part = g * &Var::constant(Tensor::from_vec(m, &[n, 1]));
+                weight = Some(match weight {
+                    Some(wt) => &wt + &part,
+                    None => part,
+                });
+            }
+            let weight = weight.expect("an expert with tokens has a kept slot").index_rows(&ids); // [m, 1]
+            let part = (&expert.forward(&x.index_rows(&ids)) * &weight).scatter_rows(&ids, n);
+            combined = Some(match combined {
+                Some(c) => &c + &part,
+                None => part,
+            });
+        }
+        let output = combined.unwrap_or_else(|| Var::constant(Tensor::zeros(&[n, w])));
+
+        let f = Tensor::from_vec(wanted.iter().map(|&c| c as f32 / (n * k) as f32).collect(), &[1, e]);
+        let mean_p = probs.sum_dim(0).scale(1.0 / n as f32);
+        let balance_loss = (&mean_p * &Var::constant(f)).sum().scale(e as f32);
+
+        RoutedTopK { output, balance_loss, choices, kept, counts, wanted, capacity: cap, dropped }
     }
 }
 

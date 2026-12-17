@@ -15,6 +15,7 @@ cargo run --release --example bench    # lesson 7: lesson 1 loop vs CPU kernel v
 cargo run --release --example moe -- switch 1.0   # lesson 8: experts vs a dense MLP
 cargo run --release --example evolve   # lesson 9: evolve XOR, then 4,096 nets one by one vs batched
 cargo run --release --example exact    # lesson 10: exact law checks on operation tables
+cargo run --release --example moe_capacity   # lesson 11: top-k routing and expert capacity (about 10 s)
 ```
 
 ## Lessons
@@ -31,6 +32,7 @@ cargo run --release --example exact    # lesson 10: exact law checks on operatio
 | 8 | A tiny mixture of experts, for Starlab / Cone | `src/moe.rs`, `tests/lesson8.rs` | done |
 | 9 | Evolution without gradients: a population of tiny nets run as one batch, for Lifelab / Genesis | `src/evolve.rs`, `tests/lesson9.rs` | done |
 | 10 | Exact arithmetic mod a prime, and law checks on operation tables, for Mathlab | `src/exact.rs`, `tests/lesson10.rs` | done |
+| 11 | MoE at scale's edges: top-2 routing, expert capacity, dropped tokens, for Starlab / Cone | `src/moe.rs`, `tests/lesson11.rs` | done |
 
 ### Lesson 1: a tensor is a flat list plus a rule for reading it
 A tensor isn't a grid of numbers. It's **one flat buffer** plus a **shape** and **strides**.
@@ -314,6 +316,73 @@ The grokking law worked through, both checked for every n from 1 to 40:
   when n divides 2. So it's **not associative, except mod 1 and mod 2**. Mod 2 it is: 2a + 3b
   is just b there, and "return the right input" is associative. The test caught this; the
   first draft of the claim said "never associative".
+
+### Lesson 11: MoE at scale's edges (for Starlab / Cone)
+Lesson 8 sent each token to one expert and let an expert take any number of tokens. Real MoE
+layers (GShard, Switch, Mixtral) differ in two ways, both now in `Moe::forward_topk`:
+- **Top-k routing.** Each token goes to its k best experts (here k = 2), and its output is a
+  weighted mix of theirs. The weights ("gates") are the two router probabilities
+  **renormalised** to add up to 1. For k = 1 the gate stays the raw probability, as in Switch:
+  renormalising a single number always gives exactly 1, and then the router gets no gradient
+  at all (lesson 8's argmax problem again).
+- **Expert capacity.** On real hardware every expert runs as a fixed-size block, so each one
+  takes at most **C = ceil(capacity_factor · tokens · k / experts)** assignments per batch.
+  With 512 tokens, k = 2, 4 experts and factor 1.25, that's 320. The factor is the slack: 1.0
+  means "exactly a fair share", so any imbalance overflows.
+- **Overflow is dropped.** First choices are placed before second choices, each in token order
+  (GShard's order). A slot that doesn't fit contributes **zero**, and the surviving gate is not
+  renormalised. Inside a transformer the MoE block sits in a residual connection (x + moe(x)),
+  so a fully dropped token still carries x forward unchanged. This toy has no residual, so a
+  fully dropped token outputs zero and its whole error shows in the loss. Either way, the
+  dropped token never reaches an expert, so it gives the experts **exactly zero gradient**
+  (tested to the bit). That is the real cost of dropping: those tokens teach nothing that step.
+
+Tests (`tests/lesson11.rs`): the capacity formula by hand (2.5 rounds up to 3); two rigged
+cases, where 4 tokens want expert 0 and 1 wants expert 1, checked slot by slot (top-1 with
+factor 1.0 drops 1 of 5; top-2 with factor 0.5 drops 4 of 10); a gradient check through the
+top-2 gates with some slots dropped; dropped tokens give exactly zero gradient; and top-1 with
+no limit gives **exactly** lesson 8's Switch output, routes and balance loss, to the bit.
+
+**Edge: a gradient check only works away from ties.** Routing is a step function. On two of
+the three seeds tried, a nudge of 0.01 flipped some token's second choice, and the check
+failed (errors 0.97 and 0.02). The test now first confirms no nudge changes any route.
+
+From `cargo run --release --example moe_capacity` (lesson 8's clustered task: 512 tokens from 4
+clusters of sizes 127, 124, 138 and 123, 4 experts, 600 steps, balance weight 1.0, each row the
+mean of 5 starting seeds; a dense MLP with the same work per token as k = 1 reaches 0.057):
+
+| k | capacity factor | capacity | loss with the cap: mean (range) | loss, cap removed | dropped at step 0 | dropped, all steps | dropped at the end | tokens fully dropped at the end |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 0.5 | 64 | 5.80 (5.79 to 5.81) | 0.042 | 65% | 50.2% | 50.0% | 256 |
+| 1 | 1.0 | 128 | 0.168 (0.129 to 0.184) | 0.026 | 33% | 3.3% | 1.8% | 9.2 |
+| 1 | 1.25 | 160 | 0.025 (0.018 to 0.038) | 0.025 | 24% | 1.3% | 0 | 0 |
+| 1 | 2.0 | 256 | 0.030 (0.023 to 0.038) | 0.030 | 5.1% | 0.1% | 0 | 0 |
+| 1 | no limit | none | 0.028 (0.023 to 0.035) | 0.028 | 0 | 0 | 0 | 0 |
+| 2 | 0.5 | 128 | 1.22 (0.16 to 2.89) | 0.131 | 52% | 50.0% | 50.0% | 55.8 |
+| 2 | 1.0 | 256 | 0.016 (0.011 to 0.026) | 0.016 | 13% | 2.8% | 0.9% | 0 |
+| 2 | 1.25 | 320 | 0.012 (0.012 to 0.015) | 0.012 | 4.6% | 0.6% | 0 | 0 |
+| 2 | 2.0 | 512 | 0.015 (0.011 to 0.026) | 0.015 | 0 | 0 | 0 | 0 |
+| 2 | no limit | none | 0.015 (0.011 to 0.026) | 0.015 | 0 | 0 | 0 | 0 |
+
+What it shows:
+- **Factor 1.0 isn't enough even with perfect balance.** The clusters aren't equal (138 tokens
+  in one, room for 128), so with k = 1 about 9 tokens are dropped every step however well the
+  router learns. Dropping 1.8% of assignments made the loss **6 times worse** (0.168 against
+  0.025), because each dropped token outputs zero. Factor 1.25 removed the drops by the end,
+  which is why a little slack is the usual choice (the Switch paper tried 1.0, 1.25 and 2.0).
+- **Factor 0.5 drops half by construction.** There's room for only half the assignments, so 50%
+  go whatever the router does. With k = 1 the experts still learned their clusters from the
+  half they saw: remove the cap afterwards and the loss is 0.042. With k = 2 the room is
+  exactly one slot per token, so second choices are almost all lost. How many tokens lose
+  both slots depends on where the first choices land: 10 on three seeds (loss 0.16 to 0.17),
+  120 and 129 on the other two (loss 2.7 and 2.9). Hence the huge range.
+- **The router starts unbalanced**: 13% to 65% of assignments dropped at step 0. The balance
+  loss evens it out within the first part of training (the mean over all steps is far lower).
+- **Top-2 roughly halves the loss** (0.012 to 0.016 against 0.025 to 0.030) for twice the
+  expert work per token. Past factor 1.25 the loss matches "no limit" to within seed noise.
+  For k = 2 with 4 experts, factor 2.0 gives a capacity of 512 = every token, so it can never
+  drop: those two rows are identical.
+- Runtime about 10 s for all 50 runs (shared machine, so times wobble).
 
 ## What it should be good at that PyTorch isn't (later lessons)
 - **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit

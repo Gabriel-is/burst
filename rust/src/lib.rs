@@ -7,7 +7,8 @@
 //! - [`grok`]: lesson 6, attention and the grokking experiment from ../grok.py.
 //! - [`kernels`]: lesson 7, fast matmul (cache order, register blocking, threads).
 //! - [`metal`]: lesson 7b, the same matmul on the Mac GPU through Metal (macOS only).
-//! - [`moe`]: lesson 8, a tiny mixture of experts with hard routing (for Starlab / Cone).
+//! - [`moe`]: lessons 8 and 11, a tiny mixture of experts with hard routing, then top-k routing
+//!   and expert capacity (for Starlab / Cone).
 //! - [`evolve`]: lesson 9, a population of tiny nets evolved without gradients, run as one batch (for Lifelab).
 //! - [`exact`]: lesson 10, exact arithmetic mod a prime, and law checks on operation tables (for Mathlab).
 //! - [`data`]: small seeded toy datasets.
