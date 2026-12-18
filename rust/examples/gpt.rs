@@ -6,11 +6,14 @@
 //! The text: this README as it stood at lesson 13 (`text/burst_readme_lesson13.md`, a frozen
 //! copy, so the numbers don't move when the README does) followed by `LICENSE` (the AGPL).
 //! Every 10th block of 1,000 characters is held out; the model never trains on it.
+//! Add `--trace <dir>` (or set BURST_TRACE) to record the run in blackbox's format (see src/trace.rs).
 
 use burst::device;
 use burst::gpt::*;
 use burst::optim::{AdamW, Optimizer};
+use burst::profile;
 use burst::rng::Rng;
+use burst::trace::{self, Value};
 use std::time::Instant;
 
 const TEXT: &str = concat!(include_str!("../text/burst_readme_lesson13.md"), "\n\n", include_str!("../LICENSE"));
@@ -21,7 +24,8 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut trace = trace::from_args(&mut args);
     let steps: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(1500);
     let gpu = args.get(1).is_some_and(|s| s == "gpu");
     let tied = args.get(2).is_some_and(|s| s == "tied");
@@ -100,12 +104,27 @@ fn main() {
     let mut srng = Rng::new(2);
     let train_starts: Vec<usize> = (0..held_starts.len()).map(|_| (srng.next_u64() % (train.len() - ctx) as u64) as usize).collect();
     let eval = |m: &Gpt| (bits_per_token(m, &train, &train_starts, ctx, batch), bits_per_token(m, &held, &held_starts, ctx, batch));
+    // Tracing (off unless asked): a run span with what it takes to repeat it, and the profiler on.
+    let run = trace.as_mut().map(|t| {
+        let config = format!(
+            r#"{{"example":"gpt","steps":{steps},"device":"{}","head":"{}","width":{width},"layers":{layers},"heads":{heads},"ctx":{ctx},"batch":{batch},"lr":0.001,"seeds":{{"model":0,"windows":1,"train_eval":2}}}}"#,
+            if gpu { "gpu" } else { "cpu" },
+            if tied { "tied" } else { "untied" }
+        );
+        let code = t.span_start("gpt", None, &[("seed", 0.into()), ("commit", trace::git_commit().into()), ("config", Value::Text(config))]);
+        println!("trace: run {code}");
+        profile::start();
+        code
+    });
     let start = Instant::now();
     let mut eval_time = 0.0;
     let mut best_held = (f64::INFINITY, 0);
     println!("\n  step   seconds   train bits/char   held-out bits/char");
     for step in 0..=steps {
         if step % eval_every == 0 {
+            if run.is_some() {
+                profile::mark(); // charge the optimizer's time to no op
+            }
             let t = Instant::now();
             let (tr, he) = eval(&model);
             eval_time += t.elapsed().as_secs_f64();
@@ -113,11 +132,17 @@ fn main() {
                 best_held = (he, step);
             }
             println!("{step:6} {:9.1} {tr:15.3} {he:18.3}", start.elapsed().as_secs_f64());
+            if let (Some(t), Some(run)) = (trace.as_mut(), &run) {
+                t.metric("train.eval", run, step as u64, &[("train_bits", tr), ("held_bits", he), ("seconds", start.elapsed().as_secs_f64())]);
+            }
         }
         if step == steps {
             break;
         }
         let (x, y) = random_windows(&train, ctx, batch, &mut rng);
+        if run.is_some() {
+            profile::mark();
+        }
         let loss = model.loss(&x, &y, batch, ctx);
         opt.zero_grad();
         loss.backward();
@@ -130,6 +155,12 @@ fn main() {
         best_held.0,
         best_held.1
     );
+    if let (Some(t), Some(run)) = (trace.as_mut(), &run) {
+        t.profile(run, &profile::stop());
+        t.claim(Some(run), "best held-out bits per character", best_held.0.into());
+        let ms = (total - eval_time) / steps as f64 * 1e3;
+        t.span_end(run, &[("best_held_bits", best_held.0.into()), ("best_step", best_held.1.into()), ("ms_per_step", ms.into())]);
+    }
 
     for (t, n) in [(0.8f32, 400), (0.0, 120)] {
         let out = sample(&model, &chars.encode("The "), n, t, &mut Rng::new(0));

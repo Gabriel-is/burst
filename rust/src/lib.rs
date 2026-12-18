@@ -23,6 +23,8 @@
 //!   waiting for each op, and a faster matmul kernel (macOS only).
 //! - [`gpu_backprop`]: lessons 19 and 20, backward, SGD and AdamW on the GPU too: a whole
 //!   training step in one command buffer (macOS only).
+//! - [`trace`]: an appendix, tracing runs in blackbox's flight-recorder format, so its reader
+//!   and MCP tools can read them.
 //! - [`data`]: small seeded toy datasets.
 //! - [`rng`]: a seeded random number generator, so every run is reproducible.
 
@@ -50,6 +52,7 @@ pub mod resident;
 pub mod rng;
 pub mod scalar;
 pub mod tensor;
+pub mod trace;
 
 pub use autograd::Var;
 pub use scalar::Value;

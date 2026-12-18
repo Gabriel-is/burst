@@ -27,6 +27,7 @@ cargo run --release --example resident -- 128 2048   # lesson 17: CPU vs lesson 
 cargo run --release --example gpu_matmul   # lesson 18: lesson 7b's GPU kernel vs 4 x 4 per thread (a few seconds)
 cargo run --release --example resident_train -- 512 256 4 20   # lesson 19: SGD steps, CPU autograd vs all on the GPU (a few seconds)
 cargo run --release --example resident_adam -- 512 256   # lesson 20: AdamW on the CPU vs on the GPU (a few seconds)
+cargo run --release --example grok -- 23 0.5 1000 --trace runs   # appendix: the same run, traced (a few seconds)
 ```
 
 ## Lessons
@@ -1198,6 +1199,66 @@ CPU's AdamW's weights to within 1e-6 (the GPU fuses multiply-adds, the CPU round
 loss more than halves, the final weights agree to 1e-4); and `write` waits for queued work
 that still reads the old numbers.
 
+## Appendix: tracing a run
+A run prints numbers and is gone. A **trace** keeps them: a log of what the run did, written
+as it happens, that a person or an agent can read later and point into. burst writes traces in
+the format of **blackbox**, a flight recorder from the scrub repo (`crates/blackbox`, spec in
+its `FORMAT.md`), so blackbox's reader and its MCP tools read burst's runs too.
+
+Turn it on with `--trace <folder>` (or `BURST_TRACE=<folder>`) on `examples/grok.rs` and
+`examples/gpt.rs`. Off, it costs nothing: no file, no profiler, one `if` per evaluation.
+
+```
+cargo run --release --example grok -- 23 0.5 1000 --trace runs
+trace: run NMC14B-001A
+```
+
+What goes in (`src/trace.rs`):
+- a **span** for the run: `span.start {name, seed, commit, config}`, with the git commit
+  (`-dirty` if files changed) and every setting as JSON, so the run can be repeated;
+- `train.eval {span, step, loss, ...}` at every evaluation;
+- `profile.op {op, calls, forward_s, backward_s}` at the end: lesson 13's profiler, on for
+  the whole run (evaluation included);
+- a **claim** ("generalised at step 30,000", "best held-out 2.62 bits per character"), and
+  `span.end` with the results.
+
+`NMC14B-001A` is the run's **code**: `NMC14B` is the run's random session id, `001` the
+event's number, `A` a check character. Readers ignore case and dashes and read O as 0, so a
+code copied off a screen by hand still works, and one wrong character is caught rather than
+pointing somewhere else.
+
+How it's stored, in short: each event is a kind, a number counting up, the microseconds since
+the run started, and named fields. Numbers are varints and the counters are stored as the change
+since the last event, so a typical event is 10 to 40 bytes. Names are written once per file and
+then referred to by number. Files roll over at 2 MB and each one reads on its own. Every call
+writes straight to the operating system, so a crash loses nothing already recorded.
+
+Reading a trace with blackbox, from Rust (blackbox depends on serde_json; burst stays free of
+dependencies, so this goes in your own program or in scrub):
+
+```rust
+use blackbox::read;
+let dir = std::path::Path::new("runs");
+for e in read::subtree(dir, "NMC14B-001A") {        // the run and everything under it
+    println!("{} {} {:?}", e.code(), e.kind, e.fields);
+}
+let unchecked = read::claims(dir, false);           // claims nobody has checked yet
+let refuted = read::claims(dir, true);              // claims a check found false
+let near = read::around(dir, "NMC14B-0033", 5, 5);  // what happened around one event
+```
+
+Scrub's MCP server exposes the same reads to an agent. A checker that reruns the evaluation
+answers a claim with `verdict {of: <claim's code>, ok, evidence?, note?}` from its own trace;
+codes work across runs and processes, so the run, its checker and whoever asked end up in one
+timeline.
+
+**Is it right?** (`tests/trace.rs`, 3 tests, plus 5 unit tests in `src/trace.rs`): blackbox's
+own writer recorded a fixed sequence of events (every kind, a float32 and float64s, NaN and
+infinity, a 5 KB blob, a skipped repeat snapshot, two marks, four segment rollovers and a
+wall-clock anchor) into `tests/fixtures/blackbox/`; burst's writer, given the same session id
+and times, writes the same files byte for byte. The unit tests check varints, zigzag, value
+tags, codes and the hash by hand.
+
 ## What it should be good at that PyTorch isn't (later lessons)
 - **Mathlab:** exact number types (no float rounding on small operation tables), bit-for-bit
   repeatable runs, and every step of the computation visible, not just the hooks PyTorch offers.
@@ -1245,6 +1306,11 @@ that still reads the old numbers.
 - **synchronise**: make the CPU wait until the GPU has finished everything handed to it (`torch.cuda.synchronize()`).
 - **register blocking**: each thread (or CPU core) computes a small block of outputs, so every number it reads is used several times.
 - **coalescing**: neighbouring GPU threads reading neighbouring addresses, so one memory transaction serves many of them.
+- **trace**: a record of what a run did, written while it runs, to read back later.
+- **varint**: a whole number in as few bytes as it needs, 7 bits a byte; 0 to 127 take one byte.
+- **zigzag**: a way to store signed numbers as varints so small negatives stay small: 0, −1, 1, −2 become 0, 1, 2, 3.
+- **interning**: writing a repeated string once with a number, then using the number.
+- **span / claim / verdict**: a stretch of work with a start and an end; something a run says is true; a check's answer to a claim.
 - **launch / wait**: handing work to the GPU and waiting for it to say it's done. It costs time even when the work is tiny (here about 0.2 ms each).
 
 License: AGPL-3.0-or-later (see `LICENSE`).
