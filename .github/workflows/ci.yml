@@ -8,7 +8,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   rust:
-    # Public repo: hosted macOS runner (the GPU modules are Metal-only); never self-hosted (never self-hosted on a public repo).
+    # Public repo: hosted macOS runner (the GPU modules are Metal-only); never self-hosted on a public repo.
     uses: Gabriel-is/factory-ci/.github/workflows/rust.yml@v1
     with:
       runs-on: '"macos-latest"'
