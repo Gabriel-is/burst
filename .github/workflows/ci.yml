@@ -8,10 +8,10 @@ concurrency:
   cancel-in-progress: true
 jobs:
   rust:
-    # Public repo: hosted runner only (never self-hosted on a public repo).
+    # Public repo: hosted macOS runner (the GPU modules are Metal-only); never self-hosted (never self-hosted on a public repo).
     uses: Gabriel-is/factory-ci/.github/workflows/rust.yml@v1
     with:
-      runs-on: '"ubuntu-latest"'
+      runs-on: '"macos-latest"'
       working-directory: rust
       # TODO(factory): turn fmt on and tighten clippy to -D warnings after a cargo fmt + clippy cleanup PR (TTT Factory task).
       fmt: false
