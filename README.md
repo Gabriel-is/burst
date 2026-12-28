@@ -1,17 +1,27 @@
-# from-scratch
+# burst
 
-A small learning project: build and train language models from nothing, to see how the process actually works.
-Anything useful gets carried into knot-loners' Mathlab later. (The planned "zero-prior mind" arm is a small model
-that has never read human math.)
+PyTorch's core, rebuilt from scratch in Rust with no outside libraries: tensors with real storage,
+shapes, strides and views; broadcasting; reverse-mode autograd; layers and optimizers (SGD, AdamW);
+hand-written CPU and Metal GPU kernels; mixture-of-experts routing; and a small GPT that trains on
+this repo's own text. It is written as a numbered sequence of lessons, each one adding a piece,
+explaining what it does, and checking it against PyTorch and against float64 arithmetic. That makes
+it two things at once: a way to learn what a tensor framework actually does underneath, and a
+research tool for experiments where PyTorch gets in the way.
 
-## Setup (done once)
+The Rust library is in [`rust/`](rust/README.md), and that is the main body of work. The Python
+files at the top level are the earlier experiments this project grew out of: a tiny GPT, a grokking
+run, and the interpretability pass that found the model inventing clock arithmetic.
+
+## The Python experiments (where this started)
+
+### Setup (done once)
 ```
 python -m venv .venv
 .venv/Scripts/python -m pip install torch --index-url https://download.pytorch.org/whl/cu128
 ```
 GPU: RTX 3090 (24 GB), more than enough for everything here.
 
-## Lessons
+### Lessons
 1. **`gpt.py`**: a tiny GPT trained on one text file (the knot-loners chronicles by default). Watch the loss fall
    from "pure guessing" and the samples turn from noise into words into almost-sentences.
 2. *(next)* The zero-prior mind: the same model trained only on operation tables from an alien world (`a ⊛ b = c`).
@@ -24,10 +34,7 @@ GPU: RTX 3090 (24 GB), more than enough for everything here.
    - **Heat:** the GPU guard paused training 28–29 times at 75 °C (it cooled to about 47 °C and resumed each time).
      Runs took about 16 min instead of 7, and the GPU never went past 75 °C.
 
-4. **`rust/` (burst)**: rebuilding PyTorch in Rust, one piece at a time. Lessons 1-4 so far: the tensor (strides,
-   views, broadcasting), autograd on single numbers, then autograd on tensors with layers, SGD and AdamW. See `rust/README.md`.
-
-## Words you'll see
+### Words you'll see
 - **parameter**: one adjustable number inside the model. Training = adjusting them all.
 - **loss**: how wrong the guesses were. Lower is better. Pure guessing over V characters gives ln(V).
 - **train / validation**: the model learns from train; val is held back to catch memorising.
