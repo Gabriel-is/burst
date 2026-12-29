@@ -16,15 +16,27 @@ struct Row {
 
 /// Compare one set of burst results with the fixture's float32 and float64 arrays.
 /// `keep` picks which entries of each array count (by the array's name).
-fn row(fix: &Fixture, case: &str, label: &str, got: &[(String, Vec<f32>)], keep: impl Fn(&str, &[f64]) -> Vec<f64>) -> Row {
+fn row(
+    fix: &Fixture,
+    case: &str,
+    label: &str,
+    got: &[(String, Vec<f32>)],
+    keep: impl Fn(&str, &[f64]) -> Vec<f64>,
+) -> Row {
     let (mut b, mut t, mut a, mut n, mut arrays) = (0.0f64, 0.0f64, 0.0f64, 0, 0);
     for (name, g) in got {
-        let g: Vec<f32> = keep(name, &g.iter().map(|&x| x as f64).collect::<Vec<_>>()).iter().map(|&x| x as f32).collect();
+        let g: Vec<f32> = keep(name, &g.iter().map(|&x| x as f64).collect::<Vec<_>>())
+            .iter()
+            .map(|&x| x as f32)
+            .collect();
         if g.is_empty() {
             continue;
         }
         let truth = &keep(name, fix.values(&format!("{case}.f64.{name}")));
-        let torch: Vec<f32> = keep(name, fix.values(&format!("{case}.f32.{name}"))).iter().map(|&x| x as f32).collect();
+        let torch: Vec<f32> = keep(name, fix.values(&format!("{case}.f32.{name}")))
+            .iter()
+            .map(|&x| x as f32)
+            .collect();
         let g = &g;
         b = b.max(rel_error(g, truth));
         t = t.max(rel_error(&torch, truth));
@@ -32,7 +44,14 @@ fn row(fix: &Fixture, case: &str, label: &str, got: &[(String, Vec<f32>)], keep:
         n += g.len();
         arrays += 1;
     }
-    Row { case: label.to_string(), arrays, numbers: n, burst: b, torch: t, apart: a }
+    Row {
+        case: label.to_string(),
+        arrays,
+        numbers: n,
+        burst: b,
+        torch: t,
+        apart: a,
+    }
 }
 
 fn all(_: &str, v: &[f64]) -> Vec<f64> {
@@ -75,10 +94,20 @@ fn main() {
     loss.backward();
     rows.push(row(&fix, "ops", "ops", &grads(&["x", "y"], &[x, y], &loss), all));
 
-    let (x, w, b) = (Var::param(fix.tensor("norm.in.x")), Var::param(fix.tensor("norm.in.w")), Var::param(fix.tensor("norm.in.b")));
+    let (x, w, b) = (
+        Var::param(fix.tensor("norm.in.x")),
+        Var::param(fix.tensor("norm.in.w")),
+        Var::param(fix.tensor("norm.in.b")),
+    );
     let loss = norm_case(&x, &w, &b, &fix.tensor("norm.r"));
     loss.backward();
-    rows.push(row(&fix, "norm", "norm", &grads(&["x", "w", "b"], &[x, w, b], &loss), all));
+    rows.push(row(
+        &fix,
+        "norm",
+        "norm",
+        &grads(&["x", "w", "b"], &[x, w, b], &loss),
+        all,
+    ));
 
     let (ids, tg) = (fix.ids("gpt.ids"), fix.ids("gpt.targets"));
     for (case, tied) in [("gpt", false), ("gpt_tied", true)] {
@@ -113,13 +142,28 @@ fn main() {
         for (j, p) in ps.iter().enumerate() {
             got.push((format!("p{j:02}"), p.value().to_vec()));
         }
-        rows.push(row(&fix, opt_name, &format!("{opt_name}, key biases left out"), &got, no_kb));
-        rows.push(row(&fix, opt_name, &format!("{opt_name}, key biases only"), &got, only_kb));
+        rows.push(row(
+            &fix,
+            opt_name,
+            &format!("{opt_name}, key biases left out"),
+            &got,
+            no_kb,
+        ));
+        rows.push(row(
+            &fix,
+            opt_name,
+            &format!("{opt_name}, key biases only"),
+            &got,
+            only_kb,
+        ));
     }
 
     println!("| case | arrays | numbers | burst's worst error | PyTorch f32's worst error | burst vs PyTorch f32 |");
     println!("|---|---|---|---|---|---|");
     for r in rows {
-        println!("| {} | {} | {} | {:.1e} | {:.1e} | {:.1e} |", r.case, r.arrays, r.numbers, r.burst, r.torch, r.apart);
+        println!(
+            "| {} | {} | {} | {:.1e} | {:.1e} | {:.1e} |",
+            r.case, r.arrays, r.numbers, r.burst, r.torch, r.apart
+        );
     }
 }

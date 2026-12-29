@@ -31,7 +31,12 @@ pub struct Sgd {
 impl Sgd {
     pub fn new(params: Vec<Var>, lr: f32, momentum: f32) -> Sgd {
         let velocity = vec![None; params.len()];
-        Sgd { params, lr, momentum, velocity }
+        Sgd {
+            params,
+            lr,
+            momentum,
+            velocity,
+        }
     }
 
     pub fn params(&self) -> &[Var] {
@@ -62,7 +67,7 @@ impl Optimizer for Sgd {
     fn step(&mut self) {
         for (p, vel) in self.params.iter().zip(&mut self.velocity) {
             let Some(g) = p.grad() else { continue }; // no gradient this step: leave it alone
-            // PyTorch's form: v = momentum * v + g (the first step uses v = g).
+                                                      // PyTorch's form: v = momentum * v + g (the first step uses v = g).
             let v = match vel.take() {
                 Some(old) => old.zip_with(&g, |v, g| self.momentum * v + g),
                 None => g,
@@ -97,7 +102,17 @@ impl AdamW {
         let m = params.iter().map(|p| Tensor::zeros(&p.shape())).collect::<Vec<_>>();
         let v = m.clone();
         let decay = vec![true; params.len()];
-        AdamW { params, lr, betas: (0.9, 0.999), eps: 1e-8, weight_decay: 0.01, decay, m, v, t: 0 }
+        AdamW {
+            params,
+            lr,
+            betas: (0.9, 0.999),
+            eps: 1e-8,
+            weight_decay: 0.01,
+            decay,
+            m,
+            v,
+            t: 0,
+        }
     }
 
     /// Lesson 15: decay only the parameters with 2 or more dimensions (matmul weights and
@@ -139,8 +154,20 @@ impl AdamW {
 
     /// Put `m`, `v` and the step count back ([`crate::snapshot`]).
     pub fn set_state(&mut self, m: Vec<Tensor>, v: Vec<Tensor>, t: i32) {
-        assert_eq!(m.len(), self.params.len(), "{} m tensors for {} parameters", m.len(), self.params.len());
-        assert_eq!(v.len(), self.params.len(), "{} v tensors for {} parameters", v.len(), self.params.len());
+        assert_eq!(
+            m.len(),
+            self.params.len(),
+            "{} m tensors for {} parameters",
+            m.len(),
+            self.params.len()
+        );
+        assert_eq!(
+            v.len(),
+            self.params.len(),
+            "{} v tensors for {} parameters",
+            v.len(),
+            self.params.len()
+        );
         self.m = m;
         self.v = v;
         self.t = t;
@@ -148,7 +175,13 @@ impl AdamW {
 
     /// Put the weight-decay mask back ([`crate::snapshot`]).
     pub fn set_decay(&mut self, decay: Vec<bool>) {
-        assert_eq!(decay.len(), self.params.len(), "{} decay flags for {} parameters", decay.len(), self.params.len());
+        assert_eq!(
+            decay.len(),
+            self.params.len(),
+            "{} decay flags for {} parameters",
+            decay.len(),
+            self.params.len()
+        );
         self.decay = decay;
     }
 }

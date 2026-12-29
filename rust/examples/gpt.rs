@@ -16,7 +16,11 @@ use burst::rng::Rng;
 use burst::trace::{self, Value};
 use std::time::Instant;
 
-const TEXT: &str = concat!(include_str!("../text/burst_readme_lesson13.md"), "\n\n", include_str!("../LICENSE"));
+const TEXT: &str = concat!(
+    include_str!("../text/burst_readme_lesson13.md"),
+    "\n\n",
+    include_str!("../LICENSE")
+);
 
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -37,7 +41,12 @@ fn main() {
     let ids = chars.encode(TEXT);
     let v = chars.chars.len();
     let (train, held) = split_blocks(&ids, 1000, 10);
-    println!("{} characters, {v} distinct; train {}, held out {}", ids.len(), train.len(), held.len());
+    println!(
+        "{} characters, {v} distinct; train {}, held out {}",
+        ids.len(),
+        train.len(),
+        held.len()
+    );
     println!("pure guessing: log2({v}) = {:.3} bits per character", (v as f64).log2());
 
     // Baselines by counting. On the training text with plain counts: the best any unigram or
@@ -45,13 +54,30 @@ fn main() {
     // infinitely surprising), with k picked as the best of a few on the held-out text itself,
     // which flatters the baselines.
     let ks = [1.0, 0.5, 0.1, 0.05, 0.01];
-    let best = |f: &dyn Fn(f64) -> f64| ks.iter().map(|&k| (f(k), k)).fold((f64::INFINITY, 0.0), |a, b| if b.0 < a.0 { b } else { a });
+    let best = |f: &dyn Fn(f64) -> f64| {
+        ks.iter()
+            .map(|&k| (f(k), k))
+            .fold((f64::INFINITY, 0.0), |a, b| if b.0 < a.0 { b } else { a })
+    };
     let (uh, uk) = best(&|k| unigram_bits(&train, &held, v, k));
     let (bh, bk) = best(&|k| bigram_bits(&train, &held, v, k));
-    println!("unigram: train {:.3}, held out {uh:.3} (k = {uk})", unigram_bits(&train, &train, v, 0.0));
-    println!("bigram:  train {:.3}, held out {bh:.3} (k = {bk})", bigram_bits(&train, &train, v, 0.0));
+    println!(
+        "unigram: train {:.3}, held out {uh:.3} (k = {uk})",
+        unigram_bits(&train, &train, v, 0.0)
+    );
+    println!(
+        "bigram:  train {:.3}, held out {bh:.3} (k = {bk})",
+        bigram_bits(&train, &train, v, 0.0)
+    );
 
-    let cfg = Config { vocab: v, ctx, width, layers, heads, tied };
+    let cfg = Config {
+        vocab: v,
+        ctx,
+        width,
+        layers,
+        heads,
+        tied,
+    };
     let new_model = || Gpt::new(cfg, &mut Rng::new(0));
 
     // A quick look at the step time each way, from the same start, in turns.
@@ -81,7 +107,12 @@ fn main() {
             }
         }
         let (c, g) = (median(cpu), median(gpu_t));
-        println!("step time (median of 10, in turns): CPU {:.0} ms, GPU matmuls {:.0} ms ({:.2}x)", c * 1e3, g * 1e3, c / g);
+        println!(
+            "step time (median of 10, in turns): CPU {:.0} ms, GPU matmuls {:.0} ms ({:.2}x)",
+            c * 1e3,
+            g * 1e3,
+            c / g
+        );
     }
 
     let model = new_model();
@@ -102,8 +133,15 @@ fn main() {
     let mut rng = Rng::new(1);
     let held_starts = tiling_starts(held.len(), ctx);
     let mut srng = Rng::new(2);
-    let train_starts: Vec<usize> = (0..held_starts.len()).map(|_| (srng.next_u64() % (train.len() - ctx) as u64) as usize).collect();
-    let eval = |m: &Gpt| (bits_per_token(m, &train, &train_starts, ctx, batch), bits_per_token(m, &held, &held_starts, ctx, batch));
+    let train_starts: Vec<usize> = (0..held_starts.len())
+        .map(|_| (srng.next_u64() % (train.len() - ctx) as u64) as usize)
+        .collect();
+    let eval = |m: &Gpt| {
+        (
+            bits_per_token(m, &train, &train_starts, ctx, batch),
+            bits_per_token(m, &held, &held_starts, ctx, batch),
+        )
+    };
     // Tracing (off unless asked): a run span with what it takes to repeat it, and the profiler on.
     let run = trace.as_mut().map(|t| {
         let config = format!(
@@ -133,7 +171,16 @@ fn main() {
             }
             println!("{step:6} {:9.1} {tr:15.3} {he:18.3}", start.elapsed().as_secs_f64());
             if let (Some(t), Some(run)) = (trace.as_mut(), &run) {
-                t.metric("train.eval", run, step as u64, &[("train_bits", tr), ("held_bits", he), ("seconds", start.elapsed().as_secs_f64())]);
+                t.metric(
+                    "train.eval",
+                    run,
+                    step as u64,
+                    &[
+                        ("train_bits", tr),
+                        ("held_bits", he),
+                        ("seconds", start.elapsed().as_secs_f64()),
+                    ],
+                );
             }
         }
         if step == steps {
@@ -159,7 +206,14 @@ fn main() {
         t.profile(run, &profile::stop());
         t.claim(Some(run), "best held-out bits per character", best_held.0.into());
         let ms = (total - eval_time) / steps as f64 * 1e3;
-        t.span_end(run, &[("best_held_bits", best_held.0.into()), ("best_step", best_held.1.into()), ("ms_per_step", ms.into())]);
+        t.span_end(
+            run,
+            &[
+                ("best_held_bits", best_held.0.into()),
+                ("best_step", best_held.1.into()),
+                ("ms_per_step", ms.into()),
+            ],
+        );
     }
 
     for (t, n) in [(0.8f32, 400), (0.0, 120)] {

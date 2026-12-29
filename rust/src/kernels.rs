@@ -154,7 +154,11 @@ pub fn bmm(a: &[f32], b: &[f32], batch: usize, m: usize, k: usize, n: usize) -> 
     }
     note_split(batch.div_ceil(each));
     thread::scope(|s| {
-        for ((ap, bp), cp) in a.chunks(each * m * k).zip(b.chunks(each * k * n)).zip(c.chunks_mut(each * m * n)) {
+        for ((ap, bp), cp) in a
+            .chunks(each * m * k)
+            .zip(b.chunks(each * k * n))
+            .zip(c.chunks_mut(each * m * n))
+        {
             s.spawn(move || one(ap, bp, cp));
         }
     });
@@ -173,7 +177,14 @@ mod tests {
     #[test]
     fn fast_matmul_matches_naive_on_awkward_sizes() {
         let mut rng = Rng::new(1);
-        for &(m, k, n) in &[(1, 1, 1), (3, 5, 7), (4, 4, 4), (9, 2, 13), (130, 70, 90), (257, 129, 65)] {
+        for &(m, k, n) in &[
+            (1, 1, 1),
+            (3, 5, 7),
+            (4, 4, 4),
+            (9, 2, 13),
+            (130, 70, 90),
+            (257, 129, 65),
+        ] {
             let (a, b) = (rand(m * k, &mut rng), rand(k * n, &mut rng));
             let (fast, slow) = (matmul(&a, &b, m, k, n), matmul_naive(&a, &b, m, k, n));
             for (x, y) in fast.iter().zip(&slow) {

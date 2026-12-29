@@ -8,7 +8,12 @@ use burst::Value;
 fn main() {
     let mut rng = Rng::new(0);
     let net = Mlp::new(&[2, 4, 1], &mut rng);
-    let data = [([0.0, 0.0], 0.0), ([0.0, 1.0], 1.0), ([1.0, 0.0], 1.0), ([1.0, 1.0], 0.0)];
+    let data = [
+        ([0.0, 0.0], 0.0),
+        ([0.0, 1.0], 1.0),
+        ([1.0, 0.0], 1.0),
+        ([1.0, 1.0], 0.0),
+    ];
     println!("{} parameters", net.parameters().len());
 
     for step in 0..=2000 {

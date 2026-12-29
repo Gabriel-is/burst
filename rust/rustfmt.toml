@@ -1,0 +1,10 @@
+# The repo's own style, measured rather than guessed: 99% of its lines fit in 117 characters
+# (p50 = 35, p90 = 92, p99 = 117, over src/, tests/ and examples/). rustfmt's default of 100
+# would rewrap roughly a third more of the file than this does, against a style the code was
+# clearly written in — lesson tables, long explanatory comments and dense argument lists that
+# read better on one line.
+#
+# Reproduce the measurement:
+#   cat src/*.rs tests/*.rs examples/*.rs | awk '{print length}' | sort -n \
+#     | awk '{a[NR]=$1} END {print "p50="a[int(NR*0.5)]" p90="a[int(NR*0.9)]" p99="a[int(NR*0.99)]}'
+max_width = 120

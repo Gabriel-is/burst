@@ -169,19 +169,36 @@ impl Gpu {
                 }
                 let queue: Id = send0(device, "newCommandQueue");
                 let mut err: Id = ptr::null_mut();
-                let library: Id =
-                    send3(device, "newLibraryWithSource:options:error:", ns_string(KERNEL), ptr::null_mut::<c_void>(), &mut err as *mut Id);
+                let library: Id = send3(
+                    device,
+                    "newLibraryWithSource:options:error:",
+                    ns_string(KERNEL),
+                    ptr::null_mut::<c_void>(),
+                    &mut err as *mut Id,
+                );
                 if library.is_null() {
                     return Err(format!("kernel didn't compile: {}", error_text(err)));
                 }
                 let function: Id = send1(library, "newFunctionWithName:", ns_string("bmm"));
-                let pipeline: Id = send2(device, "newComputePipelineStateWithFunction:error:", function, &mut err as *mut Id);
+                let pipeline: Id = send2(
+                    device,
+                    "newComputePipelineStateWithFunction:error:",
+                    function,
+                    &mut err as *mut Id,
+                );
                 send0::<()>(function, "release");
                 send0::<()>(library, "release");
                 if pipeline.is_null() {
                     return Err(format!("pipeline failed: {}", error_text(err)));
                 }
-                Ok(Gpu { device, queue, pipeline, spare: RefCell::new(HashMap::new()), pool: Cell::new(false), times: Cell::new(GpuTimes::default()) })
+                Ok(Gpu {
+                    device,
+                    queue,
+                    pipeline,
+                    spare: RefCell::new(HashMap::new()),
+                    pool: Cell::new(false),
+                    times: Cell::new(GpuTimes::default()),
+                })
             })();
             objc_autoreleasePoolPop(pool);
             result
@@ -251,7 +268,17 @@ impl Gpu {
     /// says b is stored as [batch, n, k]. The kernel reads them that way, so a transposed view
     /// never has to be copied into order first. Same sums in the same order: same bits.
     #[allow(clippy::too_many_arguments)]
-    pub fn bmm_t(&self, a: &[f32], a_t: bool, b: &[f32], b_t: bool, batch: usize, m: usize, k: usize, n: usize) -> Vec<f32> {
+    pub fn bmm_t(
+        &self,
+        a: &[f32],
+        a_t: bool,
+        b: &[f32],
+        b_t: bool,
+        batch: usize,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Vec<f32> {
         assert_eq!(a.len(), batch * m * k);
         assert_eq!(b.len(), batch * k * n);
         let mut out = vec![0.0f32; batch * m * n];
@@ -270,7 +297,13 @@ impl Gpu {
                     ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
                     (buf, bytes)
                 } else {
-                    let buf = send3(self.device, "newBufferWithBytes:length:options:", data.as_ptr() as *const c_void, bytes, 0u64);
+                    let buf = send3(
+                        self.device,
+                        "newBufferWithBytes:length:options:",
+                        data.as_ptr() as *const c_void,
+                        bytes,
+                        0u64,
+                    );
                     (buf, bytes)
                 }
             };
@@ -287,9 +320,23 @@ impl Gpu {
             for (i, buf) in [ba, bb, bc].into_iter().enumerate() {
                 send3::<Id, u64, u64, ()>(enc, "setBuffer:offset:atIndex:", buf, 0, i as u64);
             }
-            send3::<*const c_void, u64, u64, ()>(enc, "setBytes:length:atIndex:", dims.as_ptr() as *const c_void, 16, 3);
-            let groups = MtlSize { width: n.div_ceil(16) as u64, height: m.div_ceil(16) as u64, depth: batch as u64 };
-            let threads = MtlSize { width: 16, height: 16, depth: 1 };
+            send3::<*const c_void, u64, u64, ()>(
+                enc,
+                "setBytes:length:atIndex:",
+                dims.as_ptr() as *const c_void,
+                16,
+                3,
+            );
+            let groups = MtlSize {
+                width: n.div_ceil(16) as u64,
+                height: m.div_ceil(16) as u64,
+                depth: batch as u64,
+            };
+            let threads = MtlSize {
+                width: 16,
+                height: 16,
+                depth: 1,
+            };
             send2::<MtlSize, MtlSize, ()>(enc, "dispatchThreadgroups:threadsPerThreadgroup:", groups, threads);
             send0::<()>(enc, "endEncoding");
             send0::<()>(commands, "commit");
@@ -340,12 +387,22 @@ mod tests {
             }
         };
         let mut rng = Rng::new(1);
-        for &(m, k, n) in &[(1, 1, 1), (3, 5, 7), (16, 16, 16), (17, 33, 15), (130, 70, 90), (256, 512, 128)] {
+        for &(m, k, n) in &[
+            (1, 1, 1),
+            (3, 5, 7),
+            (16, 16, 16),
+            (17, 33, 15),
+            (130, 70, 90),
+            (256, 512, 128),
+        ] {
             let a: Vec<f32> = (0..m * k).map(|_| rng.range(-1.0, 1.0) as f32).collect();
             let b: Vec<f32> = (0..k * n).map(|_| rng.range(-1.0, 1.0) as f32).collect();
             let (g, c) = (gpu.matmul(&a, &b, m, k, n), kernels::matmul(&a, &b, m, k, n));
             for (x, y) in g.iter().zip(&c) {
-                assert!((x - y).abs() < 1e-4 * (1.0 + y.abs()), "{m}x{k}x{n}: gpu {x} vs cpu {y}");
+                assert!(
+                    (x - y).abs() < 1e-4 * (1.0 + y.abs()),
+                    "{m}x{k}x{n}: gpu {x} vs cpu {y}"
+                );
             }
         }
     }
@@ -363,7 +420,10 @@ mod tests {
                     // twice, so the second call (pool on) reuses the first call's buffers
                     let (g, c) = (gpu.bmm(&a, &b, batch, m, k, n), kernels::bmm(&a, &b, batch, m, k, n));
                     for (x, y) in g.iter().zip(&c) {
-                        assert!((x - y).abs() < 1e-4 * (1.0 + y.abs()), "{batch}x{m}x{k}x{n}: gpu {x} vs cpu {y}");
+                        assert!(
+                            (x - y).abs() < 1e-4 * (1.0 + y.abs()),
+                            "{batch}x{m}x{k}x{n}: gpu {x} vs cpu {y}"
+                        );
                     }
                 }
             }
@@ -393,7 +453,10 @@ mod tests {
         let plain = gpu.bmm(&a, &b, batch, m, k, n);
         for (aa, fa, bb, fb) in [(&at, true, &b, false), (&a, false, &bt, true), (&at, true, &bt, true)] {
             let got = gpu.bmm_t(aa, fa, bb, fb, batch, m, k, n);
-            assert!(got.iter().zip(&plain).all(|(x, y)| x.to_bits() == y.to_bits()), "a_t {fa}, b_t {fb}");
+            assert!(
+                got.iter().zip(&plain).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "a_t {fa}, b_t {fb}"
+            );
         }
     }
 
@@ -406,7 +469,11 @@ mod tests {
         let b: Vec<f32> = (0..k * n).map(|_| rng.range(-1.0, 1.0) as f32).collect();
         let first = gpu.matmul(&a, &b, m, k, n);
         for _ in 0..5 {
-            assert!(gpu.matmul(&a, &b, m, k, n).iter().zip(&first).all(|(x, y)| x.to_bits() == y.to_bits()));
+            assert!(gpu
+                .matmul(&a, &b, m, k, n)
+                .iter()
+                .zip(&first)
+                .all(|(x, y)| x.to_bits() == y.to_bits()));
         }
     }
 }

@@ -262,15 +262,37 @@ impl Device {
                 let queue: Id = send0(device, "newCommandQueue");
                 let source = format!("{KERNEL}\n{ELEMENTWISE}\n{BLOCKED}\n{BACKWARD}\n{ADAMW}");
                 let mut err: Id = ptr::null_mut();
-                let library: Id =
-                    send3(device, "newLibraryWithSource:options:error:", ns_string(&source), ptr::null_mut::<c_void>(), &mut err as *mut Id);
+                let library: Id = send3(
+                    device,
+                    "newLibraryWithSource:options:error:",
+                    ns_string(&source),
+                    ptr::null_mut::<c_void>(),
+                    &mut err as *mut Id,
+                );
                 if library.is_null() {
                     return Err(format!("kernels didn't compile: {}", error_text(err)));
                 }
                 let mut pipelines = HashMap::new();
-                for name in ["bmm", "bmm4", "add", "add_rows", "relu", "gelu_tanh", "gelu_tanh_back", "sum_rows", "sub_scale", "sgd", "adamw"] {
+                for name in [
+                    "bmm",
+                    "bmm4",
+                    "add",
+                    "add_rows",
+                    "relu",
+                    "gelu_tanh",
+                    "gelu_tanh_back",
+                    "sum_rows",
+                    "sub_scale",
+                    "sgd",
+                    "adamw",
+                ] {
                     let function: Id = send1(library, "newFunctionWithName:", ns_string(name));
-                    let p: Id = send2(device, "newComputePipelineStateWithFunction:error:", function, &mut err as *mut Id);
+                    let p: Id = send2(
+                        device,
+                        "newComputePipelineStateWithFunction:error:",
+                        function,
+                        &mut err as *mut Id,
+                    );
                     send0::<()>(function, "release");
                     if p.is_null() {
                         return Err(format!("pipeline {name} failed: {}", error_text(err)));
@@ -278,7 +300,15 @@ impl Device {
                     pipelines.insert(name, p);
                 }
                 send0::<()>(library, "release");
-                let inner = Inner { device, queue, pipelines, open: RefCell::new(None), queued: Cell::new(false), blocked: Cell::new(false), counts: Cell::new(Counts::default()) };
+                let inner = Inner {
+                    device,
+                    queue,
+                    pipelines,
+                    open: RefCell::new(None),
+                    queued: Cell::new(false),
+                    blocked: Cell::new(false),
+                    counts: Cell::new(Counts::default()),
+                };
                 Ok(Device(Rc::new(inner)))
             })();
             objc_autoreleasePoolPop(pool);
@@ -314,9 +344,21 @@ impl Device {
     pub fn upload(&self, t: &Tensor) -> GpuTensor {
         let data = t.to_vec();
         let bytes = (data.len().max(1) * 4) as u64;
-        let buf: Id = unsafe { send3(self.0.device, "newBufferWithBytes:length:options:", data.as_ptr() as *const c_void, bytes, 0u64) };
+        let buf: Id = unsafe {
+            send3(
+                self.0.device,
+                "newBufferWithBytes:length:options:",
+                data.as_ptr() as *const c_void,
+                bytes,
+                0u64,
+            )
+        };
         self.0.count(|c| c.uploads += 1);
-        GpuTensor { dev: self.0.clone(), buf, shape: t.shape().to_vec() }
+        GpuTensor {
+            dev: self.0.clone(),
+            buf,
+            shape: t.shape().to_vec(),
+        }
     }
 
     /// Copy it back to the CPU. Runs and waits for anything still queued first: this is the
@@ -350,7 +392,9 @@ impl Device {
     /// Hand the queued ops to the GPU and wait until they're done (PyTorch's
     /// `torch.cuda.synchronize()`). Does nothing if nothing is queued.
     pub fn flush(&self) {
-        let Some((cmd, enc)) = self.0.open.borrow_mut().take() else { return };
+        let Some((cmd, enc)) = self.0.open.borrow_mut().take() else {
+            return;
+        };
         let clock = Instant::now();
         unsafe {
             send0::<()>(enc, "endEncoding");
@@ -368,13 +412,27 @@ impl Device {
 
     /// Like PyTorch's "Expected all tensors to be on the same device".
     fn mine(&self, ts: &[&GpuTensor]) {
-        assert!(ts.iter().all(|t| Rc::ptr_eq(&t.dev, &self.0)), "a GpuTensor from a different Device");
+        assert!(
+            ts.iter().all(|t| Rc::ptr_eq(&t.dev, &self.0)),
+            "a GpuTensor from a different Device"
+        );
     }
 
     fn empty(&self, shape: &[usize]) -> GpuTensor {
         let n: usize = shape.iter().product();
-        let buf: Id = unsafe { send2(self.0.device, "newBufferWithLength:options:", (n.max(1) * 4) as u64, 0u64) };
-        GpuTensor { dev: self.0.clone(), buf, shape: shape.to_vec() }
+        let buf: Id = unsafe {
+            send2(
+                self.0.device,
+                "newBufferWithLength:options:",
+                (n.max(1) * 4) as u64,
+                0u64,
+            )
+        };
+        GpuTensor {
+            dev: self.0.clone(),
+            buf,
+            shape: shape.to_vec(),
+        }
     }
 
     /// Put one kernel into the open command buffer (opening one if needed); unless queueing,
@@ -398,10 +456,20 @@ impl Device {
             for (i, &buf) in bufs.iter().enumerate() {
                 send3::<Id, u64, u64, ()>(enc, "setBuffer:offset:atIndex:", buf, 0, i as u64);
             }
-            send3::<*const c_void, u64, u64, ()>(enc, "setBytes:length:atIndex:", params.as_ptr() as *const c_void, (params.len() * 4) as u64, bufs.len() as u64);
+            send3::<*const c_void, u64, u64, ()>(
+                enc,
+                "setBytes:length:atIndex:",
+                params.as_ptr() as *const c_void,
+                (params.len() * 4) as u64,
+                bufs.len() as u64,
+            );
             // A compute encoder runs its dispatches one after another, and Metal tracks that a
             // later one reads what an earlier one wrote, so queued ops see each other's results.
-            let call = if per_thread { "dispatchThreads:threadsPerThreadgroup:" } else { "dispatchThreadgroups:threadsPerThreadgroup:" };
+            let call = if per_thread {
+                "dispatchThreads:threadsPerThreadgroup:"
+            } else {
+                "dispatchThreadgroups:threadsPerThreadgroup:"
+            };
             send2::<MtlSize, MtlSize, ()>(enc, call, groups, threads);
             objc_autoreleasePoolPop(pool);
         }
@@ -418,9 +486,24 @@ impl Device {
         }
         let out = self.empty(&a.shape);
         let n = a.numel();
-        let grid = MtlSize { width: n.max(1) as u64, height: 1, depth: 1 };
-        let threads = MtlSize { width: 256, height: 1, depth: 1 };
-        self.dispatch(kernel, &[a.buf, b.map_or(a.buf, |b| b.buf), out.buf], &[n as u32, cols as u32], grid, threads, true);
+        let grid = MtlSize {
+            width: n.max(1) as u64,
+            height: 1,
+            depth: 1,
+        };
+        let threads = MtlSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        };
+        self.dispatch(
+            kernel,
+            &[a.buf, b.map_or(a.buf, |b| b.buf), out.buf],
+            &[n as u32, cols as u32],
+            grid,
+            threads,
+            true,
+        );
         out
     }
 
@@ -456,17 +539,52 @@ impl Device {
     pub fn matmul(&self, a: &GpuTensor, a_t: bool, b: &GpuTensor, b_t: bool) -> GpuTensor {
         self.mine(&[a, b]);
         assert!(a.shape.len() == 2 && b.shape.len() == 2, "matmul wants two matrices");
-        let (m, k) = if a_t { (a.shape[1], a.shape[0]) } else { (a.shape[0], a.shape[1]) };
-        let (kb, n) = if b_t { (b.shape[1], b.shape[0]) } else { (b.shape[0], b.shape[1]) };
-        assert_eq!(k, kb, "matmul: {:?}{} x {:?}{}, inner sizes differ", a.shape, if a_t { "ᵀ" } else { "" }, b.shape, if b_t { "ᵀ" } else { "" });
+        let (m, k) = if a_t {
+            (a.shape[1], a.shape[0])
+        } else {
+            (a.shape[0], a.shape[1])
+        };
+        let (kb, n) = if b_t {
+            (b.shape[1], b.shape[0])
+        } else {
+            (b.shape[0], b.shape[1])
+        };
+        assert_eq!(
+            k,
+            kb,
+            "matmul: {:?}{} x {:?}{}, inner sizes differ",
+            a.shape,
+            if a_t { "ᵀ" } else { "" },
+            b.shape,
+            if b_t { "ᵀ" } else { "" }
+        );
         let flags = a_t as u32 | (b_t as u32) << 1;
         let (x, w) = (a, b);
         let out = self.empty(&[m, n]);
         // Each group of 16 × 16 threads makes a 16 × 16 tile of C, or 64 × 64 when blocked.
-        let (kernel, tile) = if self.0.blocked.get() { ("bmm4", 64) } else { ("bmm", 16) };
-        let groups = MtlSize { width: n.div_ceil(tile) as u64, height: m.div_ceil(tile) as u64, depth: 1 };
-        let threads = MtlSize { width: 16, height: 16, depth: 1 };
-        self.dispatch(kernel, &[x.buf, w.buf, out.buf], &[m as u32, k as u32, n as u32, flags], groups, threads, false);
+        let (kernel, tile) = if self.0.blocked.get() {
+            ("bmm4", 64)
+        } else {
+            ("bmm", 16)
+        };
+        let groups = MtlSize {
+            width: n.div_ceil(tile) as u64,
+            height: m.div_ceil(tile) as u64,
+            depth: 1,
+        };
+        let threads = MtlSize {
+            width: 16,
+            height: 16,
+            depth: 1,
+        };
+        self.dispatch(
+            kernel,
+            &[x.buf, w.buf, out.buf],
+            &[m as u32, k as u32, n as u32, flags],
+            groups,
+            threads,
+            false,
+        );
         out
     }
 
@@ -482,9 +600,24 @@ impl Device {
         assert_eq!(a.shape.len(), 2, "sum_rows wants a matrix");
         let cols = a.shape[1];
         let out = self.empty(&[cols]);
-        let grid = MtlSize { width: cols.max(1) as u64, height: 1, depth: 1 };
-        let threads = MtlSize { width: 64, height: 1, depth: 1 };
-        self.dispatch("sum_rows", &[a.buf, a.buf, out.buf], &[a.numel() as u32, cols as u32], grid, threads, true);
+        let grid = MtlSize {
+            width: cols.max(1) as u64,
+            height: 1,
+            depth: 1,
+        };
+        let threads = MtlSize {
+            width: 64,
+            height: 1,
+            depth: 1,
+        };
+        self.dispatch(
+            "sum_rows",
+            &[a.buf, a.buf, out.buf],
+            &[a.numel() as u32, cols as u32],
+            grid,
+            threads,
+            true,
+        );
         out
     }
 
@@ -507,19 +640,58 @@ impl Device {
     /// Lesson 20: one AdamW step on p in place, with its running averages m and v (also on
     /// the GPU, updated in place). `fix` is (1 - beta1^t, 1 - beta2^t).
     #[allow(clippy::too_many_arguments)]
-    pub fn adamw_step(&self, p: &GpuTensor, g: &GpuTensor, m: &GpuTensor, v: &GpuTensor, lr: f32, betas: (f32, f32), eps: f32, wd: f32, fix: (f32, f32)) {
+    pub fn adamw_step(
+        &self,
+        p: &GpuTensor,
+        g: &GpuTensor,
+        m: &GpuTensor,
+        v: &GpuTensor,
+        lr: f32,
+        betas: (f32, f32),
+        eps: f32,
+        wd: f32,
+        fix: (f32, f32),
+    ) {
         self.mine(&[p, g, m, v]);
-        assert!(p.shape == g.shape && p.shape == m.shape && p.shape == v.shape, "adamw_step: shapes differ");
+        assert!(
+            p.shape == g.shape && p.shape == m.shape && p.shape == v.shape,
+            "adamw_step: shapes differ"
+        );
         let n = p.numel();
-        let params = [n as u32, lr.to_bits(), betas.0.to_bits(), betas.1.to_bits(), eps.to_bits(), wd.to_bits(), fix.0.to_bits(), fix.1.to_bits()];
-        let grid = MtlSize { width: n.max(1) as u64, height: 1, depth: 1 };
-        let threads = MtlSize { width: 256, height: 1, depth: 1 };
+        let params = [
+            n as u32,
+            lr.to_bits(),
+            betas.0.to_bits(),
+            betas.1.to_bits(),
+            eps.to_bits(),
+            wd.to_bits(),
+            fix.0.to_bits(),
+            fix.1.to_bits(),
+        ];
+        let grid = MtlSize {
+            width: n.max(1) as u64,
+            height: 1,
+            depth: 1,
+        };
+        let threads = MtlSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        };
         self.dispatch("adamw", &[p.buf, g.buf, m.buf, v.buf], &params, grid, threads, true);
     }
 
     fn run_elementwise(&self, kernel: &str, bufs: [Id; 3], n: usize, extra: u32) {
-        let grid = MtlSize { width: n.max(1) as u64, height: 1, depth: 1 };
-        let threads = MtlSize { width: 256, height: 1, depth: 1 };
+        let grid = MtlSize {
+            width: n.max(1) as u64,
+            height: 1,
+            depth: 1,
+        };
+        let threads = MtlSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        };
         self.dispatch(kernel, &bufs, &[n as u32, extra], grid, threads, true);
     }
 
@@ -567,7 +739,17 @@ impl MlpStack {
 
     /// The weights, uploaded once.
     pub fn upload(&self, dev: &Device) -> Vec<[GpuTensor; 4]> {
-        self.blocks.iter().map(|b| [dev.upload(&b[0]), dev.upload(&b[1]), dev.upload(&b[2]), dev.upload(&b[3])]).collect()
+        self.blocks
+            .iter()
+            .map(|b| {
+                [
+                    dev.upload(&b[0]),
+                    dev.upload(&b[1]),
+                    dev.upload(&b[2]),
+                    dev.upload(&b[3]),
+                ]
+            })
+            .collect()
     }
 }
 

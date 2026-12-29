@@ -25,7 +25,10 @@ use crate::tensor::Tensor;
 /// `bernoulli(1 - p)` and scales the survivors the same way. p = 1 gives all zeros (PyTorch
 /// does the same, rather than dividing by 0).
 pub fn dropout_mask(shape: &[usize], p: f32, rng: &mut Rng) -> Tensor {
-    assert!((0.0..=1.0).contains(&p), "dropout probability {p} isn't between 0 and 1");
+    assert!(
+        (0.0..=1.0).contains(&p),
+        "dropout probability {p} isn't between 0 and 1"
+    );
     let n: usize = shape.iter().product();
     let keep = if p < 1.0 { 1.0 / (1.0 - p) } else { 0.0 };
     let p = p as f64;
@@ -62,8 +65,15 @@ pub struct Dropout {
 
 impl Dropout {
     pub fn new(p: f32, seed: u64) -> Dropout {
-        assert!((0.0..=1.0).contains(&p), "dropout probability {p} isn't between 0 and 1");
-        Dropout { p, rng: RefCell::new(Rng::new(seed)), training: Cell::new(true) }
+        assert!(
+            (0.0..=1.0).contains(&p),
+            "dropout probability {p} isn't between 0 and 1"
+        );
+        Dropout {
+            p,
+            rng: RefCell::new(Rng::new(seed)),
+            training: Cell::new(true),
+        }
     }
 
     pub fn off() -> Dropout {
@@ -114,7 +124,12 @@ impl Checkpoint {
     pub fn save(params: &[Var]) -> Checkpoint {
         // to_vec copies: the optimizer replaces parameter tensors, but a real copy is cheap
         // insurance against anything writing in place.
-        Checkpoint { values: params.iter().map(|p| Tensor::from_vec(p.value().to_vec(), &p.shape())).collect() }
+        Checkpoint {
+            values: params
+                .iter()
+                .map(|p| Tensor::from_vec(p.value().to_vec(), &p.shape()))
+                .collect(),
+        }
     }
 
     pub fn restore(&self, params: &[Var]) {
@@ -144,7 +159,12 @@ pub fn gpt2_init(model: &Gpt, rng: &mut Rng) {
     set(&model.tok.weight, normal(&model.tok.weight.shape(), 0.02, rng));
     set(&model.pos, normal(&model.pos.shape(), 0.02, rng));
     for b in &model.blocks {
-        for (lin, std) in [(&b.att.in_proj, 0.02), (&b.att.out_proj, resid), (&b.fc, 0.02), (&b.proj, resid)] {
+        for (lin, std) in [
+            (&b.att.in_proj, 0.02),
+            (&b.att.out_proj, resid),
+            (&b.fc, 0.02),
+            (&b.proj, resid),
+        ] {
             set(&lin.weight, normal(&lin.weight.shape(), std, rng));
             set(&lin.bias, Tensor::zeros(&lin.bias.shape()));
         }
@@ -177,7 +197,11 @@ mod dropout_state_tests {
         let after_save = masks(&d, 4);
 
         d.set_rng_state(state);
-        assert_eq!(masks(&d, 4), after_save, "the mask stream did not resume where it was saved");
+        assert_eq!(
+            masks(&d, 4),
+            after_save,
+            "the mask stream did not resume where it was saved"
+        );
     }
 
     #[test]

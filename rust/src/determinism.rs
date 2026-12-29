@@ -155,9 +155,8 @@ impl Drop for Deterministic {
 /// you want a specific one — the guard restores whatever was set before it, not what it set.
 pub fn enter() -> Deterministic {
     let before = ON.with(|c| c.replace(true));
-    let before_threads = THREADS.with(|c| {
-        c.replace(Some(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)))
-    });
+    let before_threads =
+        THREADS.with(|c| c.replace(Some(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))));
     Deterministic { before, before_threads }
 }
 
@@ -166,7 +165,9 @@ pub fn enter() -> Deterministic {
 /// away a caller's pin, which is how a nested measurement silently stops measuring what it
 /// meant to.
 pub fn pin_threads_scoped(n: Option<usize>) -> PinnedThreads {
-    PinnedThreads { before: THREADS.with(|c| c.replace(n.map(|n| n.max(1)))) }
+    PinnedThreads {
+        before: THREADS.with(|c| c.replace(n.map(|n| n.max(1)))),
+    }
 }
 
 /// The guard from [`pin_threads_scoped`].
@@ -217,7 +218,7 @@ mod tests {
     #[test]
     fn the_same_bits_give_the_same_digest() {
         let xs = [1.0f32, -2.5, 0.0, 1e-30];
-        assert_eq!(Digest::of_f32(&xs), Digest::of_f32(&xs.to_vec()));
+        assert_eq!(Digest::of_f32(&xs), Digest::of_f32(xs.as_ref()));
     }
 
     #[test]
@@ -290,7 +291,10 @@ mod tests {
         assert_eq!(pinned_threads(), None);
         {
             let _d = enter();
-            assert!(pinned_threads().is_some(), "enter() is documented as pinning the thread count");
+            assert!(
+                pinned_threads().is_some(),
+                "enter() is documented as pinning the thread count"
+            );
         }
         assert_eq!(pinned_threads(), None, "and it must put back what it found");
     }

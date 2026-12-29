@@ -7,6 +7,9 @@ use burst::optim::{AdamW, Optimizer};
 use burst::rng::Rng;
 use burst::{Tensor, Var};
 
+/// A named operation to gradcheck, the closure that builds it, and its inputs.
+type GradcheckCase = (&'static str, Box<dyn Fn(&[Var]) -> Var>, Vec<Tensor>);
+
 fn rand(shape: &[usize], lo: f32, hi: f32, seed: u64) -> Tensor {
     Tensor::rand(shape, lo, hi, &mut Rng::new(seed))
 }
@@ -14,7 +17,14 @@ fn rand(shape: &[usize], lo: f32, hi: f32, seed: u64) -> Tensor {
 const TOL: f32 = 5e-4;
 
 fn tiny_config(vocab: usize, tied: bool) -> Config {
-    Config { vocab, ctx: 8, width: 8, layers: 2, heads: 2, tied }
+    Config {
+        vocab,
+        ctx: 8,
+        width: 8,
+        layers: 2,
+        heads: 2,
+        tied,
+    }
 }
 
 // ---------- erf and GELU ----------
@@ -22,17 +32,35 @@ fn tiny_config(vocab: usize, tied: bool) -> Config {
 #[test]
 fn erf_reference_matches_published_values() {
     // Values from Python's math.erf / math.erfc (C's libm).
-    for (x, want) in [(0.5, 0.5204998778130465), (1.0, 0.8427007929497148), (2.0, 0.9953222650189527), (3.0, 0.9999779095030015), (4.0, 0.9999999845827421)] {
-        assert!((erf_reference(x) - want).abs() < 1e-15, "erf({x}) = {} not {want}", erf_reference(x));
+    for (x, want) in [
+        (0.5, 0.5204998778130465),
+        (1.0, 0.8427007929497148),
+        (2.0, 0.9953222650189527),
+        (3.0, 0.9999779095030015),
+        (4.0, 0.9999999845827421),
+    ] {
+        assert!(
+            (erf_reference(x) - want).abs() < 1e-15,
+            "erf({x}) = {} not {want}",
+            erf_reference(x)
+        );
         assert!((erf_reference(-x) + want).abs() < 1e-15, "erf is odd");
     }
     // The tail, where only relative accuracy means anything.
     for (x, want) in [(4.0, 1.541725790028002e-08), (5.0, 1.537459794428035e-12)] {
-        assert!((erfc_reference(x) / want - 1.0).abs() < 1e-12, "erfc({x}) = {} not {want}", erfc_reference(x));
+        assert!(
+            (erfc_reference(x) / want - 1.0).abs() < 1e-12,
+            "erfc({x}) = {} not {want}",
+            erfc_reference(x)
+        );
     }
     // Either side of the switch from series to continued fraction at 2, both agree with libm.
     for (x, want) in [(1.9999999, 0.9953222629522538), (2.0000001, 0.9953222670856509)] {
-        assert!((erf_reference(x) - want).abs() < 1e-15, "erf({x}) = {}", erf_reference(x));
+        assert!(
+            (erf_reference(x) - want).abs() < 1e-15,
+            "erf({x}) = {}",
+            erf_reference(x)
+        );
     }
 }
 
@@ -49,24 +77,55 @@ fn fast_erfc_is_within_its_stated_error() {
 }
 
 #[test]
+// The reference values below are f64 literals copied from PyTorch and assigned to f32. clippy
+// calls that excessive precision and would have us truncate them — but the extra digits are the
+// fixture: they are what PyTorch said, and rounding them by hand would make this test compare
+// burst against my arithmetic instead of against PyTorch's.
+#[allow(clippy::excessive_precision)]
 fn gelu_is_the_exact_erf_form_not_the_tanh_one() {
     // x · Φ(x), from Python: PyTorch's F.gelu with approximate='none'.
-    for (x, want) in [(1.0f32, 0.8413447460685429f32), (-1.0, -0.15865525393145705), (3.0, 2.99595030590511), (-3.0, -0.004049694094890287), (0.0, 0.0)] {
-        assert!((gelu_exact(x) - want).abs() < 2e-7, "gelu({x}) = {} not {want}", gelu_exact(x));
+    for (x, want) in [
+        (1.0f32, 0.8413447460685429f32),
+        (-1.0, -0.15865525393145705),
+        (3.0, 2.99595030590511),
+        (-3.0, -0.004049694094890287),
+        (0.0, 0.0),
+    ] {
+        assert!(
+            (gelu_exact(x) - want).abs() < 2e-7,
+            "gelu({x}) = {} not {want}",
+            gelu_exact(x)
+        );
     }
     // The tanh form (approximate='tanh') is close but measurably different: 1.5e-4 at x = 1.
-    for (x, want) in [(1.0f32, 0.8411919906082768f32), (-1.0, -0.1588080093917233), (3.0, 2.996362607918227), (-3.0, -0.0036373920817729943)] {
-        assert!((gelu_tanh(x) - want).abs() < 2e-7, "gelu_tanh({x}) = {} not {want}", gelu_tanh(x));
+    for (x, want) in [
+        (1.0f32, 0.8411919906082768f32),
+        (-1.0, -0.1588080093917233),
+        (3.0, 2.996362607918227),
+        (-3.0, -0.0036373920817729943),
+    ] {
+        assert!(
+            (gelu_tanh(x) - want).abs() < 2e-7,
+            "gelu_tanh({x}) = {} not {want}",
+            gelu_tanh(x)
+        );
     }
     assert!((gelu_exact(1.0) - gelu_tanh(1.0)).abs() > 1e-4);
     // Far left, GELU is a tiny negative number, not 0 or noise: -10 · Φ(-10) ≈ -7.6e-23.
     let far = gelu_exact(-10.0);
-    assert!(far < 0.0 && (far / -7.619853e-23 - 1.0).abs() < 1e-5, "gelu(-10) = {far}");
+    assert!(
+        far < 0.0 && (far / -7.619853e-23 - 1.0).abs() < 1e-5,
+        "gelu(-10) = {far}"
+    );
 }
 
 // ---------- LayerNorm ----------
 
 #[test]
+// Reference values again: f64 literals assigned to f32, where the extra digits are what makes
+// the "eps is really inside" and "the variance is the biased one" assertions below distinguishable
+// at all. Truncating them would collapse the very differences being measured.
+#[allow(clippy::excessive_precision)]
 fn layer_norm_matches_hand_computed_values() {
     // x = [1, 2, 3, 4]: mean 2.5, biased variance (2.25 + 0.25 + 0.25 + 2.25) / 4 = 1.25.
     // x̂ = (x - 2.5) / √(1.25 + 1e-5) = [-1.3416354, -0.4472118, 0.4472118, 1.3416354].
@@ -75,7 +134,12 @@ fn layer_norm_matches_hand_computed_values() {
     let w = Var::constant(Tensor::from_vec(vec![1.0, 2.0, 0.5, -1.0], &[4]));
     let b = Var::constant(Tensor::from_vec(vec![0.0, 1.0, 0.0, 0.5], &[4]));
     let y = x.layer_norm(&w, &b, 1e-5).value().to_vec();
-    let want = [-1.3416354199689269f32, 0.105576386687382, 0.2236059033281545, -0.8416354199689269];
+    let want = [
+        -1.3416354199689269f32,
+        0.105576386687382,
+        0.2236059033281545,
+        -0.8416354199689269,
+    ];
     for (got, want) in y.iter().zip(want) {
         assert!((got - want).abs() < 2e-7, "{y:?}");
     }
@@ -122,7 +186,12 @@ fn fused_layer_norm_matches_one_built_from_small_ops() {
         };
         let weights = Var::constant(rand(&[4, 6], -1.0, 1.0, 5));
         (&y * &weights).sum().backward();
-        [y.value().to_vec(), x.grad().unwrap().to_vec(), w.grad().unwrap().to_vec(), b.grad().unwrap().to_vec()]
+        [
+            y.value().to_vec(),
+            x.grad().unwrap().to_vec(),
+            w.grad().unwrap().to_vec(),
+            b.grad().unwrap().to_vec(),
+        ]
     };
     let (f, u) = (run(true), run(false));
     for (a, b) in f.iter().zip(&u) {
@@ -137,15 +206,31 @@ fn fused_layer_norm_matches_one_built_from_small_ops() {
 #[test]
 fn new_ops_pass_gradcheck() {
     let mix = Var::constant(rand(&[2, 3, 3], -1.0, 1.0, 99));
-    let cases: Vec<(&str, Box<dyn Fn(&[Var]) -> Var>, Vec<Tensor>)> = vec![
+    let cases: Vec<GradcheckCase> = vec![
         (
             "layer_norm (x, weight and bias)",
             Box::new(|v: &[Var]| v[0].layer_norm(&v[1], &v[2], 1e-5).tanh().sum()),
-            vec![rand(&[3, 5], -2.0, 2.0, 1), rand(&[5], 0.5, 1.5, 2), rand(&[5], -0.5, 0.5, 3)],
+            vec![
+                rand(&[3, 5], -2.0, 2.0, 1),
+                rand(&[5], 0.5, 1.5, 2),
+                rand(&[5], -0.5, 0.5, 3),
+            ],
         ),
-        ("gelu (exact)", Box::new(|v: &[Var]| v[0].gelu().powf(2.0).sum()), vec![rand(&[4, 5], -3.0, 3.0, 4)]),
-        ("gelu (tanh)", Box::new(|v: &[Var]| v[0].gelu_tanh().powf(2.0).sum()), vec![rand(&[4, 5], -3.0, 3.0, 5)]),
-        ("causal_mask + softmax", Box::new(move |v: &[Var]| (&v[0].causal_mask().softmax() * &mix).sum()), vec![rand(&[2, 3, 3], -1.0, 1.0, 6)]),
+        (
+            "gelu (exact)",
+            Box::new(|v: &[Var]| v[0].gelu().powf(2.0).sum()),
+            vec![rand(&[4, 5], -3.0, 3.0, 4)],
+        ),
+        (
+            "gelu (tanh)",
+            Box::new(|v: &[Var]| v[0].gelu_tanh().powf(2.0).sum()),
+            vec![rand(&[4, 5], -3.0, 3.0, 5)],
+        ),
+        (
+            "causal_mask + softmax",
+            Box::new(move |v: &[Var]| (&v[0].causal_mask().softmax() * &mix).sum()),
+            vec![rand(&[2, 3, 3], -1.0, 1.0, 6)],
+        ),
     ];
     for (name, f, inputs) in cases {
         let err = gradcheck(f, &inputs);
@@ -159,11 +244,17 @@ fn causal_attention_and_a_block_pass_gradcheck() {
     let att = Attention::new(4, 2, &mut rng);
     let weights = Var::constant(rand(&[2, 3, 4], -1.0, 1.0, 12));
     let w2 = weights.clone();
-    let err = gradcheck(move |v: &[Var]| (&att.forward_causal(&v[0]) * &w2).sum(), &[rand(&[2, 3, 4], -1.0, 1.0, 13)]);
+    let err = gradcheck(
+        move |v: &[Var]| (&att.forward_causal(&v[0]) * &w2).sum(),
+        &[rand(&[2, 3, 4], -1.0, 1.0, 13)],
+    );
     assert!(err < TOL, "causal attention: error {err}");
 
     let block = Block::new(4, 2, &mut rng);
-    let err = gradcheck(move |v: &[Var]| (&block.forward(&v[0]) * &weights).sum(), &[rand(&[2, 3, 4], -1.0, 1.0, 14)]);
+    let err = gradcheck(
+        move |v: &[Var]| (&block.forward(&v[0]) * &weights).sum(),
+        &[rand(&[2, 3, 4], -1.0, 1.0, 14)],
+    );
     assert!(err < TOL, "block: error {err}");
 }
 
@@ -206,10 +297,18 @@ fn changing_a_later_token_never_changes_an_earlier_output() {
     for k in 0..8 {
         let mut b = a.clone();
         b[k] = (b[k] + 3) % 6;
-        let (la, lb) = (model.forward(&a, 1, 8).value().to_vec(), model.forward(&b, 1, 8).value().to_vec());
+        let (la, lb) = (
+            model.forward(&a, 1, 8).value().to_vec(),
+            model.forward(&b, 1, 8).value().to_vec(),
+        );
         for pos in 0..8 {
             let same = (0..6).all(|j| la[pos * 6 + j].to_bits() == lb[pos * 6 + j].to_bits());
-            assert_eq!(same, pos < k, "changed token {k}: position {pos} {}", if same { "didn't change" } else { "changed" });
+            assert_eq!(
+                same,
+                pos < k,
+                "changed token {k}: position {pos} {}",
+                if same { "didn't change" } else { "changed" }
+            );
         }
     }
 }
@@ -224,7 +323,11 @@ fn without_the_mask_earlier_outputs_do_change() {
     let y = Tensor::from_vec(v, &[1, 8, 4]);
     let first = |t: &Tensor, causal: bool| {
         let x = Var::constant(t.clone());
-        let out = if causal { att.forward_causal(&x) } else { att.forward(&x) };
+        let out = if causal {
+            att.forward_causal(&x)
+        } else {
+            att.forward(&x)
+        };
         out.value().to_vec()[..4].to_vec()
     };
     assert_ne!(first(&x, false), first(&y, false));
@@ -285,7 +388,17 @@ fn sampling_is_reproducible_and_greedy_at_temperature_zero() {
 fn train_on(text: &str, tied: bool, steps: usize) -> (Vec<f32>, Gpt, Chars) {
     let chars = Chars::new(text);
     let ids = chars.encode(text);
-    let model = Gpt::new(Config { vocab: chars.chars.len(), ctx: 16, width: 32, layers: 2, heads: 4, tied }, &mut Rng::new(1));
+    let model = Gpt::new(
+        Config {
+            vocab: chars.chars.len(),
+            ctx: 16,
+            width: 32,
+            layers: 2,
+            heads: 4,
+            tied,
+        },
+        &mut Rng::new(1),
+    );
     let mut opt = AdamW::new(model.parameters(), 3e-3);
     let mut rng = Rng::new(2);
     let mut losses = Vec::new();
@@ -319,7 +432,10 @@ fn training_is_bit_for_bit_repeatable_tied_or_not() {
     for tied in [false, true] {
         let (a, ..) = train_on(&text, tied, 5);
         let (b, ..) = train_on(&text, tied, 5);
-        assert_eq!(a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), b.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+        assert_eq!(
+            a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            b.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
     }
 }
 

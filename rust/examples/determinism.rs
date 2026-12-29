@@ -13,7 +13,10 @@ fn main() {
     let reps: usize = std::env::args().nth(1).and_then(|a| a.parse().ok()).unwrap_or(10);
 
     println!("burst determinism audit");
-    println!("cores available: {}", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
+    println!(
+        "cores available: {}",
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+    );
     match burst::device::gpu_available() {
         Ok(()) => println!("GPU: Metal, available"),
         Err(why) => println!("GPU: none ({why})"),
@@ -32,7 +35,11 @@ fn main() {
         println!("|---|---|---|");
         println!("| ordinary | {:.6} | 1.000 |", cost.off);
         println!("| deterministic | {:.6} | {:.3} |", cost.on, cost.ratio());
-        println!("| ordinary, measured again (the control) | {:.6} | {:.3} |", cost.off_again, cost.control_ratio());
+        println!(
+            "| ordinary, measured again (the control) | {:.6} | {:.3} |",
+            cost.off_again,
+            cost.control_ratio()
+        );
         println!();
         println!(
             "Noise floor: the slowest and fastest of the {} ordinary-mode runs differ by {:.1}%.",
@@ -57,7 +64,10 @@ fn main() {
         for (name, why) in &skipped {
             println!("  - {name}: {why}");
         }
-        println!("Those are unknown, not passed. {} of them did run.", report.exact_that_ran());
+        println!(
+            "Those are unknown, not passed. {} of them did run.",
+            report.exact_that_ran()
+        );
         println!();
     }
     if report.sound() {

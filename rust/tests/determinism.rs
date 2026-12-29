@@ -26,9 +26,9 @@ fn train_and_digest(steps: usize, rows: usize) -> Digest {
         loss.backward();
         opt.step();
     }
-    net.parameters()
-        .iter()
-        .fold(Digest::of_bytes(b"mlp"), |d, p| d.chain(Digest::of_f32(&p.value().to_vec())))
+    net.parameters().iter().fold(Digest::of_bytes(b"mlp"), |d, p| {
+        d.chain(Digest::of_f32(&p.value().to_vec()))
+    })
 }
 
 #[test]
@@ -54,7 +54,14 @@ fn a_different_shape_is_a_different_run_and_that_is_expected() {
 #[test]
 fn thread_count_changes_nothing_across_a_real_model() {
     let mut rng = Rng::new(7);
-    let cfg = Config { vocab: 24, ctx: 32, width: 64, layers: 2, heads: 4, tied: false };
+    let cfg = Config {
+        vocab: 24,
+        ctx: 32,
+        width: 64,
+        layers: 2,
+        heads: 4,
+        tied: false,
+    };
     let model = Gpt::new(cfg, &mut rng);
     let ids: Vec<usize> = (0..8 * 32).map(|_| (rng.next_u64() % 24) as usize).collect();
     let targets: Vec<usize> = (0..8 * 32).map(|_| (rng.next_u64() % 24) as usize).collect();
@@ -69,7 +76,9 @@ fn thread_count_changes_nothing_across_a_real_model() {
             .parameters()
             .iter()
             .fold(Digest::of_f32(&loss.value().to_vec()), |d, p| {
-                d.chain(Digest::of_f32(&p.grad().expect("every parameter has a gradient").to_vec()))
+                d.chain(Digest::of_f32(
+                    &p.grad().expect("every parameter has a gradient").to_vec(),
+                ))
             })
     };
 
@@ -102,7 +111,10 @@ fn deterministic_mode_refuses_a_size_dependent_device_choice() {
         let _d = determinism::enter();
         let _on = device::use_gpu(100_000);
     });
-    assert!(caught.is_err(), "use_gpu(100000) should have been refused in deterministic mode");
+    assert!(
+        caught.is_err(),
+        "use_gpu(100000) should have been refused in deterministic mode"
+    );
 }
 
 #[test]
@@ -122,7 +134,10 @@ fn a_threshold_set_before_entering_deterministic_mode_is_refused_too() {
         let a = Var::constant(Tensor::zeros(&[64, 64]));
         let _ = a.matmul(&a);
     });
-    assert!(caught.is_err(), "a threshold set before entering the mode escaped the refusal");
+    assert!(
+        caught.is_err(),
+        "a threshold set before entering the mode escaped the refusal"
+    );
 }
 
 #[test]

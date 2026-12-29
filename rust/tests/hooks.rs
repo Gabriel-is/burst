@@ -17,7 +17,14 @@ use burst::optim::{AdamW, Optimizer};
 use burst::rng::Rng;
 use burst::tensor::Tensor;
 
-const CFG: Config = Config { vocab: 23, ctx: 16, width: 32, layers: 2, heads: 4, tied: true };
+const CFG: Config = Config {
+    vocab: 23,
+    ctx: 16,
+    width: 32,
+    layers: 2,
+    heads: 4,
+    tied: true,
+};
 
 fn model_and_batch(seed: u64) -> (Gpt, Vec<usize>, Vec<usize>) {
     let mut rng = Rng::new(seed);
@@ -62,10 +69,9 @@ fn a_training_run_through_a_tapped_model_matches_a_known_digest() {
         loss.backward();
         opt.step();
     }
-    let after = model
-        .parameters()
-        .iter()
-        .fold(Digest::of_bytes(b"gpt"), |d, p| d.chain(Digest::of_f32(&p.value().to_vec())));
+    let after = model.parameters().iter().fold(Digest::of_bytes(b"gpt"), |d, p| {
+        d.chain(Digest::of_f32(&p.value().to_vec()))
+    });
     // Measured on `main` BEFORE the taps were added, with the same seed and the same ten steps,
     // then pasted here. That is the only way this assertion means what it claims: a digest taken
     // from the tapped build would merely say the tapped build agrees with itself.
@@ -92,7 +98,10 @@ fn attaching_a_watcher_does_not_change_the_answer_either() {
     let (_h, log) = hooks::record("*");
     let with = forward_digest(&model, &ids, &targets);
     assert_eq!(without, with, "watching changed the computation");
-    assert!(!log.borrow().is_empty(), "the watcher saw nothing, so it proved nothing");
+    assert!(
+        !log.borrow().is_empty(),
+        "the watcher saw nothing, so it proved nothing"
+    );
 }
 
 // ---------- the taps are where they say they are ----------
@@ -120,7 +129,11 @@ fn every_documented_tap_fires_with_the_shape_it_should_have() {
     }
 
     let shape_of = |name: &str| {
-        log.borrow().iter().find(|(n, _)| n == name).map(|(_, t)| t.shape().to_vec()).expect(name)
+        log.borrow()
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, t)| t.shape().to_vec())
+            .expect(name)
     };
     // The residual stream is [batch, tokens, width] all the way through.
     assert_eq!(shape_of("embed"), vec![4, 16, 32]);
@@ -140,7 +153,12 @@ fn a_blocks_output_is_the_next_blocks_input() {
     let (_h, log) = hooks::record("block.*");
     model.loss(&ids, &targets, 4, 16);
     let log = log.borrow();
-    let get = |name: &str| log.iter().find(|(n, _)| n == name).map(|(_, t)| t.to_vec()).expect(name);
+    let get = |name: &str| {
+        log.iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, t)| t.to_vec())
+            .expect(name)
+    };
     assert_eq!(Digest::of_f32(&get("block.0.out")), Digest::of_f32(&get("block.1.in")));
 }
 
@@ -176,11 +194,19 @@ fn a_coefficient_of_zero_is_the_same_as_no_hook_at_all() {
 
     // A direction that varies across channels, so this is not passing merely because ln_f would
     // have removed a uniform one anyway.
-    let direction =
-        Tensor::from_vec((0..32).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect(), &[1, 1, 32]);
+    let direction = Tensor::from_vec(
+        (0..32).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect(),
+        &[1, 1, 32],
+    );
     let d = direction.clone();
-    let _dial = hooks::on("block.1.out", move |_, x| Some(x + &Var::constant(d.clone()).scale(0.0)));
-    assert_eq!(plain, forward_digest(&model, &ids, &targets), "coefficient 0 moved the model");
+    let _dial = hooks::on("block.1.out", move |_, x| {
+        Some(x + &Var::constant(d.clone()).scale(0.0))
+    });
+    assert_eq!(
+        plain,
+        forward_digest(&model, &ids, &targets),
+        "coefficient 0 moved the model"
+    );
 }
 
 #[test]
@@ -198,13 +224,17 @@ fn a_dial_sweep_is_monotonic_in_its_coefficient() {
     hooks::clear();
     let (model, ids, targets) = model_and_batch(8);
     let baseline = model.loss(&ids, &targets, 4, 16).value().item();
-    let direction =
-        Tensor::from_vec((0..32).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect(), &[1, 1, 32]);
+    let direction = Tensor::from_vec(
+        (0..32).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect(),
+        &[1, 1, 32],
+    );
 
     let mut distances = Vec::new();
     for coeff in [0.5f32, 1.0, 2.0, 4.0] {
         let d = direction.clone();
-        let _dial = hooks::on("block.1.out", move |_, x| Some(x + &Var::constant(d.clone()).scale(coeff)));
+        let _dial = hooks::on("block.1.out", move |_, x| {
+            Some(x + &Var::constant(d.clone()).scale(coeff))
+        });
         let loss = model.loss(&ids, &targets, 4, 16).value().item();
         distances.push((loss - baseline).abs());
     }
@@ -222,15 +252,22 @@ fn a_constant_added_before_a_layernorm_does_almost_nothing() {
     let (model, ids, targets) = model_and_batch(12);
     let baseline = model.loss(&ids, &targets, 4, 16).value().item();
     let moved = |t: Tensor| {
-        let _dial = hooks::on("block.1.out", move |_, x| Some(x + &Var::constant(t.clone()).scale(4.0)));
+        let _dial = hooks::on("block.1.out", move |_, x| {
+            Some(x + &Var::constant(t.clone()).scale(4.0))
+        });
         (model.loss(&ids, &targets, 4, 16).value().item() - baseline).abs()
     };
 
     let uniform = moved(Tensor::from_vec(vec![1.0; 32], &[1, 1, 32]));
-    let varying =
-        moved(Tensor::from_vec((0..32).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect(), &[1, 1, 32]));
+    let varying = moved(Tensor::from_vec(
+        (0..32).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect(),
+        &[1, 1, 32],
+    ));
 
-    assert!(uniform < 1e-4, "a uniform shift should be normalised away, but moved the loss by {uniform}");
+    assert!(
+        uniform < 1e-4,
+        "a uniform shift should be normalised away, but moved the loss by {uniform}"
+    );
     assert!(
         varying > uniform * 100.0,
         "a varying direction should survive the LayerNorm: uniform {uniform}, varying {varying}"
@@ -250,12 +287,9 @@ fn gradients_flow_through_a_hook_on_a_real_model() {
             p.zero_grad();
         }
         model.loss(ids.as_slice(), targets.as_slice(), 4, 16).backward();
-        model
-            .parameters()
-            .iter()
-            .fold(Digest::of_bytes(b"g"), |d, p| {
-                d.chain(Digest::of_f32(&p.grad().expect("a gradient").to_vec()))
-            })
+        model.parameters().iter().fold(Digest::of_bytes(b"g"), |d, p| {
+            d.chain(Digest::of_f32(&p.grad().expect("a gradient").to_vec()))
+        })
     };
     let plain = grads(&model);
     let direction = Tensor::from_vec(vec![0.5; 32], &[1, 1, 32]);

@@ -14,7 +14,14 @@ use burst::hooks;
 use burst::rng::Rng;
 use burst::trajectory::{self, Recorder};
 
-const CFG: Config = Config { vocab: 23, ctx: 16, width: 32, layers: 2, heads: 4, tied: true };
+const CFG: Config = Config {
+    vocab: 23,
+    ctx: 16,
+    width: 32,
+    layers: 2,
+    heads: 4,
+    tied: true,
+};
 
 fn model_and_batch(seed: u64) -> (Gpt, Vec<usize>, Vec<usize>) {
     let mut rng = Rng::new(seed);
@@ -55,7 +62,12 @@ fn record_a_run(steps: usize, pattern: &str, suffix: &str, dir: &std::path::Path
         model.loss(&ids, &targets, 4, 16);
     }
     drop(_watch);
-    std::rc::Rc::try_unwrap(rec).ok().expect("one owner").into_inner().finish().expect("flushes");
+    std::rc::Rc::try_unwrap(rec)
+        .ok()
+        .expect("one owner")
+        .into_inner()
+        .finish()
+        .expect("flushes");
     path
 }
 
@@ -71,7 +83,9 @@ fn a_recorded_run_reads_back_with_every_frame_in_order() {
     let dir = temp_dir("order");
     let path = record_a_run(3, "block.*", ".out", &dir);
 
-    let got = trajectory::read_file(&path).expect("reads the file").expect("is a trajectory");
+    let got = trajectory::read_file(&path)
+        .expect("reads the file")
+        .expect("is a trajectory");
     assert!(got.problem.is_none(), "{:?}", got.problem);
     assert_eq!(got.meta_get("what"), Some("a burst test run"));
     // Two blocks, three steps.
@@ -125,7 +139,10 @@ fn a_run_killed_halfway_keeps_every_frame_it_finished() {
         // Whatever survived is correct, not merely present.
         assert_eq!(got.frames[0].values.shape(), &[4, 16, 32]);
     }
-    assert!(saw_truncation, "none of the cuts landed inside a frame, so this proved nothing");
+    assert!(
+        saw_truncation,
+        "none of the cuts landed inside a frame, so this proved nothing"
+    );
     std::fs::remove_dir_all(&dir).ok();
     hooks::clear();
 }
@@ -140,7 +157,10 @@ fn recording_nowhere_costs_the_same_bytes_as_recording_somewhere() {
     let on_disk = std::fs::metadata(&path).expect("stat").len();
 
     let (model, ids, targets) = model_and_batch(1);
-    let rec = std::rc::Rc::new(std::cell::RefCell::new(Recorder::to_null(&[("what", "a burst test run")])));
+    let rec = std::rc::Rc::new(std::cell::RefCell::new(Recorder::to_null(&[(
+        "what",
+        "a burst test run",
+    )])));
     let step = std::rc::Rc::new(std::cell::Cell::new(0u64));
     let sink = std::rc::Rc::clone(&rec);
     let at = std::rc::Rc::clone(&step);
@@ -156,7 +176,10 @@ fn recording_nowhere_costs_the_same_bytes_as_recording_somewhere() {
     }
     drop(_watch);
     let counted = rec.borrow().bytes();
-    assert_eq!(counted, on_disk, "the null sink counted {counted} where the file held {on_disk}");
+    assert_eq!(
+        counted, on_disk,
+        "the null sink counted {counted} where the file held {on_disk}"
+    );
     std::fs::remove_dir_all(&dir).ok();
     hooks::clear();
 }

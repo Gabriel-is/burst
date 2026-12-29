@@ -96,7 +96,12 @@ impl Population {
     pub fn member(&self, p: usize) -> Net {
         let (i, h, o) = self.sizes();
         let slice = |t: &Tensor, rows: usize, cols: usize| t.narrow(0, p, 1).contiguous().reshape(&[rows, cols]);
-        Net { w1: slice(&self.w1, i, h), b1: slice(&self.b1, 1, h), w2: slice(&self.w2, h, o), b2: slice(&self.b2, 1, o) }
+        Net {
+            w1: slice(&self.w1, i, h),
+            b1: slice(&self.b1, 1, h),
+            w2: slice(&self.w2, h, o),
+            b2: slice(&self.b2, 1, o),
+        }
     }
 
     /// Every member as its own separate network: the "many tiny models" way to hold them.
@@ -148,7 +153,12 @@ impl Population {
             let flat = t.reshape(&[s[0], s[1] * s[2]]).index_rows(ids);
             flat.reshape(&[ids.len(), s[1], s[2]])
         };
-        Population { w1: rows(&self.w1), b1: rows(&self.b1), w2: rows(&self.w2), b2: rows(&self.b2) }
+        Population {
+            w1: rows(&self.w1),
+            b1: rows(&self.b1),
+            w2: rows(&self.w2),
+            b2: rows(&self.b2),
+        }
     }
 
     /// Gaussian mutation: add sigma × (a normal random number) to every weight of every member
@@ -176,7 +186,9 @@ pub fn xor_task() -> (Tensor, Vec<f32>) {
 pub fn neg_mse(out: &Tensor, targets: &[f32]) -> Vec<f32> {
     let n = targets.len();
     let v = out.to_vec();
-    v.chunks(n).map(|ys| -ys.iter().zip(targets).map(|(y, t)| (y - t) * (y - t)).sum::<f32>() / n as f32).collect()
+    v.chunks(n)
+        .map(|ys| -ys.iter().zip(targets).map(|(y, t)| (y - t) * (y - t)).sum::<f32>() / n as f32)
+        .collect()
 }
 
 /// Settings for one run of evolution.
@@ -235,7 +247,15 @@ pub struct Run {
 
 /// Evolve a population on (x, targets) until the best fitness reaches `target` or
 /// `generations` run out.
-pub fn evolve(mut pop: Population, x: &Tensor, targets: &[f32], cfg: Evolution, generations: usize, target: f32, rng: &mut Rng) -> Run {
+pub fn evolve(
+    mut pop: Population,
+    x: &Tensor,
+    targets: &[f32],
+    cfg: Evolution,
+    generations: usize,
+    target: f32,
+    rng: &mut Rng,
+) -> Run {
     let mut best = vec![];
     let mut fitness = neg_mse(&pop.forward(x), targets);
     for g in 0..=generations {
@@ -246,7 +266,11 @@ pub fn evolve(mut pop: Population, x: &Tensor, targets: &[f32], cfg: Evolution, 
         pop = cfg.next(&pop, &fitness, rng);
         fitness = neg_mse(&pop.forward(x), targets);
     }
-    Run { best, population: pop, fitness }
+    Run {
+        best,
+        population: pop,
+        fitness,
+    }
 }
 
 #[cfg(test)]

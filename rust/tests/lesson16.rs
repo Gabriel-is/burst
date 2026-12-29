@@ -26,14 +26,25 @@ impl Worst {
     }
 
     fn compare(&mut self, fix: &Fixture, case: &str, name: &str, got: &[f32]) {
-        self.add(case, name, got, fix.values(&format!("{case}.f64.{name}")), fix.floats(&format!("{case}.f32.{name}")));
+        self.add(
+            case,
+            name,
+            got,
+            fix.values(&format!("{case}.f64.{name}")),
+            fix.floats(&format!("{case}.f32.{name}")),
+        );
     }
 
     /// And over the whole case, burst's worst may be at most twice PyTorch's worst. Array by
     /// array that would be too strict: where PyTorch happens to land 1 step from the truth and
     /// burst 3, both are just rounding.
     fn finish(&self, case: &str) {
-        assert!(self.ours <= 2.0 * self.theirs, "{case}: burst's worst {:.1e} vs PyTorch's {:.1e}", self.ours, self.theirs);
+        assert!(
+            self.ours <= 2.0 * self.theirs,
+            "{case}: burst's worst {:.1e} vs PyTorch's {:.1e}",
+            self.ours,
+            self.theirs
+        );
     }
 }
 
@@ -56,7 +67,13 @@ fn float32_inputs_read_back_exactly() {
     for name in ["ops.in.x", "norm.in.x", "gpt.in.p04", "gpt.f32.grad.p04"] {
         for &v in fix.floats(name) {
             assert_eq!(format!("{v:e}").parse::<f32>().unwrap().to_bits(), v.to_bits());
-            let digits = format!("{v:e}").split('e').next().unwrap().chars().filter(|c| c.is_ascii_digit()).count();
+            let digits = format!("{v:e}")
+                .split('e')
+                .next()
+                .unwrap()
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .count();
             assert!(digits <= 9, "{name}: {v} needs {digits} digits");
         }
     }
@@ -75,7 +92,11 @@ fn element_wise_ops_broadcasting_and_cross_entropy() {
 #[test]
 fn layer_norm_and_both_gelus() {
     let fix = Fixture::bundled();
-    let (x, w, b) = (Var::param(fix.tensor("norm.in.x")), Var::param(fix.tensor("norm.in.w")), Var::param(fix.tensor("norm.in.b")));
+    let (x, w, b) = (
+        Var::param(fix.tensor("norm.in.x")),
+        Var::param(fix.tensor("norm.in.w")),
+        Var::param(fix.tensor("norm.in.b")),
+    );
     let loss = norm_case(&x, &w, &b, &fix.tensor("norm.r"));
     loss.backward();
     check_grads(&fix, "norm", &loss, &[("x", &x), ("w", &w), ("b", &b)]);
@@ -181,8 +202,14 @@ fn key_bias_gradients_are_rounding_noise() {
         let truth = fix.values(&format!("gpt.f64.grad.p{j:02}"));
         let query = truth[..8].iter().fold(0.0f64, |m, &v| m.max(v.abs()));
         assert!(query > 1e-3, "p{j}: the query biases should have a real gradient");
-        assert!(truth[r.clone()].iter().all(|v| v.abs() < 1e-15), "p{j}: float64 key-bias gradient not ~0");
-        assert!(g[r].iter().all(|v| v.abs() < 1e-7), "p{j}: float32 key-bias gradient bigger than noise");
+        assert!(
+            truth[r.clone()].iter().all(|v| v.abs() < 1e-15),
+            "p{j}: float64 key-bias gradient not ~0"
+        );
+        assert!(
+            g[r].iter().all(|v| v.abs() < 1e-7),
+            "p{j}: float32 key-bias gradient bigger than noise"
+        );
     }
 }
 
@@ -198,12 +225,19 @@ fn adamw_turns_that_noise_into_steps_and_sgd_does_not() {
     let cfg = gpt_config(false);
     let (_, _, start) = train("adamw");
     let (ps, _, _) = train("adamw");
-    let burst = key_bias_travel(cfg, &start, |j| ps[j].value().to_vec().iter().map(|&x| x as f64).collect());
+    let burst = key_bias_travel(cfg, &start, |j| {
+        ps[j].value().to_vec().iter().map(|&x| x as f64).collect()
+    });
     let torch32 = key_bias_travel(cfg, &start, |j| fix.values(&format!("adamw.f32.p{j:02}")).to_vec());
     let torch64 = key_bias_travel(cfg, &start, |j| fix.values(&format!("adamw.f64.p{j:02}")).to_vec());
-    assert!(burst > 5.0 * torch64 && torch32 > 5.0 * torch64, "travel: burst {burst}, torch32 {torch32}, torch64 {torch64}");
+    assert!(
+        burst > 5.0 * torch64 && torch32 > 5.0 * torch64,
+        "travel: burst {burst}, torch32 {torch32}, torch64 {torch64}"
+    );
     let (sp, _, sstart) = train("sgd");
-    let sgd = key_bias_travel(cfg, &sstart, |j| sp[j].value().to_vec().iter().map(|&x| x as f64).collect());
+    let sgd = key_bias_travel(cfg, &sstart, |j| {
+        sp[j].value().to_vec().iter().map(|&x| x as f64).collect()
+    });
     assert!(sgd < 1e-6, "SGD moved the key biases by {sgd}");
 }
 

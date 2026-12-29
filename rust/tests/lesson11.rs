@@ -15,7 +15,10 @@ fn rigged() -> (Moe, Var) {
     let mut moe = Moe::new(2, 4, 2, Gate::Switch, &mut Rng::new(1));
     moe.router.weight = Var::param(Tensor::from_vec(vec![10.0, 0.0, 0.0, 10.0], &[2, 2]));
     moe.router.bias = Var::param(Tensor::zeros(&[2]));
-    let x = Var::constant(Tensor::from_vec(vec![1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0], &[5, 2]));
+    let x = Var::constant(Tensor::from_vec(
+        vec![1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        &[5, 2],
+    ));
     (moe, x)
 }
 
@@ -36,7 +39,10 @@ fn top1_capacity_drops_the_overflow_by_hand() {
     assert_eq!(r.capacity, 3);
     assert_eq!(r.wanted, vec![4, 1]);
     assert_eq!(r.counts, vec![3, 1]);
-    assert_eq!(r.kept, vec![vec![true], vec![true], vec![true], vec![false], vec![true]]);
+    assert_eq!(
+        r.kept,
+        vec![vec![true], vec![true], vec![true], vec![false], vec![true]]
+    );
     assert_eq!(r.dropped, 1);
     assert_eq!(r.drop_rate(), 0.2);
     assert_eq!(r.fully_dropped(), vec![3]);
@@ -53,7 +59,10 @@ fn top2_capacity_drops_by_hand() {
     let (moe, x) = rigged();
     let r = moe.forward_topk(&x, 2, 0.5);
     assert_eq!(r.capacity, 3);
-    assert_eq!(r.choices, vec![vec![0, 1], vec![0, 1], vec![0, 1], vec![0, 1], vec![1, 0]]);
+    assert_eq!(
+        r.choices,
+        vec![vec![0, 1], vec![0, 1], vec![0, 1], vec![0, 1], vec![1, 0]]
+    );
     let t = true;
     let f = false;
     assert_eq!(r.kept, vec![vec![t, t], vec![t, t], vec![t, f], vec![f, f], vec![t, f]]);
@@ -65,7 +74,9 @@ fn top2_capacity_drops_by_hand() {
     // Token 2 kept only its first slot: its output is gate 0 times expert 0, not renormalised.
     let probs = moe.router.forward(&x).softmax().value();
     let (p0, p1) = (probs.get(&[2, 0]), probs.get(&[2, 1]));
-    let alone = moe.experts[0].forward(&Var::constant(x.value().index_rows(&[2]))).value();
+    let alone = moe.experts[0]
+        .forward(&Var::constant(x.value().index_rows(&[2])))
+        .value();
     for j in 0..2 {
         let want = p0 / (p0 + p1) * alone.get(&[0, j]);
         assert!((r.output.value().get(&[2, j]) - want).abs() < 1e-6);
@@ -83,7 +94,10 @@ fn top2_output_is_the_renormalised_mix_of_two_experts() {
         let (pa, pb) = (probs.get(&[i, c[0]]), probs.get(&[i, c[1]]));
         assert!(pa >= pb && (0..4).all(|e| e == c[0] || e == c[1] || probs.get(&[i, e]) <= pb));
         let xi = Var::constant(x.value().index_rows(&[i]));
-        let (ya, yb) = (moe.experts[c[0]].forward(&xi).value(), moe.experts[c[1]].forward(&xi).value());
+        let (ya, yb) = (
+            moe.experts[c[0]].forward(&xi).value(),
+            moe.experts[c[1]].forward(&xi).value(),
+        );
         for j in 0..4 {
             let want = (pa * ya.get(&[0, j]) + pb * yb.get(&[0, j])) / (pa + pb);
             assert!((r.output.value().get(&[i, j]) - want).abs() < 1e-5, "token {i}");
@@ -115,7 +129,11 @@ fn top2_combine_passes_gradcheck() {
                 let mut v = t.to_vec();
                 v[i] += d;
                 let nudged = Tensor::from_vec(v, t.shape());
-                let r = if other { routing(&x0, &nudged) } else { routing(&nudged, &w0) };
+                let r = if other {
+                    routing(&x0, &nudged)
+                } else {
+                    routing(&nudged, &w0)
+                };
                 assert_eq!(r, base, "a nudge changed the routing");
             }
         }
@@ -145,10 +163,15 @@ fn dropped_tokens_get_exactly_zero_expert_gradient() {
             c[i * 4 + j] = 1.0 + j as f32;
         }
     }
-    (&r.output * &Var::constant(Tensor::from_vec(c, &[32, 4]))).sum().backward();
+    (&r.output * &Var::constant(Tensor::from_vec(c, &[32, 4])))
+        .sum()
+        .backward();
     for p in moe.parameters() {
         if let Some(g) = p.grad() {
-            assert!(g.to_vec().iter().all(|&v| v == 0.0), "a dropped token leaked gradient: {g:?}");
+            assert!(
+                g.to_vec().iter().all(|&v| v == 0.0),
+                "a dropped token leaked gradient: {g:?}"
+            );
         }
     }
 }
@@ -163,7 +186,10 @@ fn top1_with_no_capacity_limit_is_exactly_lesson_8_switch() {
     assert_eq!(a.routes, b.choices.iter().map(|c| c[0]).collect::<Vec<_>>());
     assert_eq!(a.counts, b.counts);
     assert_eq!(a.output.value().to_vec(), b.output.value().to_vec(), "outputs differ");
-    assert_eq!(a.balance_loss.value().item().to_bits(), b.balance_loss.value().item().to_bits());
+    assert_eq!(
+        a.balance_loss.value().item().to_bits(),
+        b.balance_loss.value().item().to_bits()
+    );
 
     // And the router learns the same thing from both.
     let c = Var::constant(Tensor::rand(&[40, 4], -1.0, 1.0, &mut Rng::new(8)));
@@ -176,4 +202,3 @@ fn top1_with_no_capacity_limit_is_exactly_lesson_8_switch() {
         assert!((p - q).abs() < 1e-6, "{p} vs {q}");
     }
 }
-

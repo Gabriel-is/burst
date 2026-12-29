@@ -18,7 +18,14 @@ use burst::optim::{AdamW, Optimizer};
 use burst::rng::Rng;
 use burst::snapshot::{Snapshot, Snapshotable};
 
-const CFG: Config = Config { vocab: 23, ctx: 32, width: 64, layers: 2, heads: 4, tied: true };
+const CFG: Config = Config {
+    vocab: 23,
+    ctx: 32,
+    width: 64,
+    layers: 2,
+    heads: 4,
+    tied: true,
+};
 
 struct Run {
     model: Gpt,
@@ -39,7 +46,14 @@ impl Run {
         let n = batch * len;
         let ids = (0..n).map(|_| (rng.next_u64() % 23) as usize).collect();
         let targets = (0..n).map(|_| (rng.next_u64() % 23) as usize).collect();
-        Run { model, opt, ids, targets, batch, len }
+        Run {
+            model,
+            opt,
+            ids,
+            targets,
+            batch,
+            len,
+        }
     }
 
     fn steps(&mut self, n: usize) -> f32 {
@@ -61,7 +75,13 @@ impl Run {
 
 impl Snapshotable for Run {
     fn snapshot_into(&self, into: &mut Snapshot, prefix: &str) {
-        let under = |n: &str| if prefix.is_empty() { n.to_string() } else { format!("{prefix}.{n}") };
+        let under = |n: &str| {
+            if prefix.is_empty() {
+                n.to_string()
+            } else {
+                format!("{prefix}.{n}")
+            }
+        };
         into.meta("app", "burst examples/snapshot")
             .meta("step", self.opt.t().to_string())
             .meta("git", burst::trace::git_commit());
@@ -70,7 +90,13 @@ impl Snapshotable for Run {
     }
 
     fn restore_from(&mut self, from: &Snapshot, prefix: &str) -> Result<(), burst::snapshot::Error> {
-        let under = |n: &str| if prefix.is_empty() { n.to_string() } else { format!("{prefix}.{n}") };
+        let under = |n: &str| {
+            if prefix.is_empty() {
+                n.to_string()
+            } else {
+                format!("{prefix}.{n}")
+            }
+        };
         self.model.restore_from(from, &under("model"))?;
         self.opt.restore_from(from, &under("opt"))
     }
@@ -82,14 +108,20 @@ fn main() {
     let branches: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(4);
     let half = steps / 2;
 
-    println!("A 2-layer 64-wide GPT, {} parameters, {steps} steps.\n", Run::new(1).model.parameter_count());
+    println!(
+        "A 2-layer 64-wide GPT, {} parameters, {steps} steps.\n",
+        Run::new(1).model.parameter_count()
+    );
 
     // ---------- 1. resume ----------
     println!("1. Stopping and resuming");
     let straight = {
         let mut r = Run::new(1);
         let loss = r.steps(steps);
-        println!("   {steps} steps straight through:        loss {loss:.6}, state {}", r.digest());
+        println!(
+            "   {steps} steps straight through:        loss {loss:.6}, state {}",
+            r.digest()
+        );
         r.digest()
     };
 
@@ -102,7 +134,11 @@ fn main() {
     r.restore(&origin).expect("restores");
     println!("   restored:                             state {}", r.digest());
     let loss = r.steps(steps - half);
-    println!("   then {} more steps:                   loss {loss:.6}, state {}", steps - half, r.digest());
+    println!(
+        "   then {} more steps:                   loss {loss:.6}, state {}",
+        steps - half,
+        r.digest()
+    );
     println!();
     if r.digest() == straight {
         println!("   Identical, bit for bit. Stopping cost nothing.\n");
@@ -114,7 +150,10 @@ fn main() {
     // ---------- 2. branch ----------
     println!("2. {branches} branches from one origin, one dial changed");
     println!("   (the learning rate, which is the easiest dial to see move)\n");
-    println!("   | branch | learning rate | state at the start | loss after {} steps |", steps - half);
+    println!(
+        "   | branch | learning rate | state at the start | loss after {} steps |",
+        steps - half
+    );
     println!("   |---|---|---|---|");
     let results = origin
         .branches(&mut r, branches, |i, run| {

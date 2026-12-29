@@ -41,7 +41,12 @@ impl Saved<'_> {
 
 /// The forward pass of lesson 17's stack, keeping what backward needs.
 pub fn forward_saving<'a>(dev: &Device, weights: &[[GpuTensor; 4]], x: &'a GpuTensor) -> (GpuTensor, Saved<'a>) {
-    let mut saved = Saved { input: x, later: vec![], us: vec![], gs: vec![] };
+    let mut saved = Saved {
+        input: x,
+        later: vec![],
+        us: vec![],
+        gs: vec![],
+    };
     for (l, [w1, b1, w2, b2]) in weights.iter().enumerate() {
         let x = saved.x(l);
         let u = dev.linear(x, w1, b1);
@@ -91,7 +96,12 @@ pub fn sgd_step(dev: &Device, weights: &[[GpuTensor; 4]], x: &GpuTensor, y: &Gpu
 }
 
 /// Forward and backward for mean squared error against y: (the output, every gradient).
-pub fn loss_grads(dev: &Device, weights: &[[GpuTensor; 4]], x: &GpuTensor, y: &GpuTensor) -> (GpuTensor, Vec<[GpuTensor; 4]>) {
+pub fn loss_grads(
+    dev: &Device,
+    weights: &[[GpuTensor; 4]],
+    x: &GpuTensor,
+    y: &GpuTensor,
+) -> (GpuTensor, Vec<[GpuTensor; 4]>) {
     let (out, saved) = forward_saving(dev, weights, x);
     let d = dev.sub_scale(&out, y, 2.0 / out.numel() as f32);
     let grads = backward(dev, weights, &saved, d);
@@ -112,8 +122,21 @@ pub struct GpuAdamW {
 
 impl GpuAdamW {
     pub fn new(dev: &Device, weights: &[[GpuTensor; 4]], lr: f32) -> GpuAdamW {
-        let zeros = || weights.iter().map(|ws| [0, 1, 2, 3].map(|i| dev.upload(&crate::Tensor::zeros(ws[i].shape())))).collect::<Vec<_>>();
-        GpuAdamW { lr, betas: (0.9, 0.999), eps: 1e-8, weight_decay: 0.01, m: zeros(), v: zeros(), t: 0 }
+        let zeros = || {
+            weights
+                .iter()
+                .map(|ws| [0, 1, 2, 3].map(|i| dev.upload(&crate::Tensor::zeros(ws[i].shape()))))
+                .collect::<Vec<_>>()
+        };
+        GpuAdamW {
+            lr,
+            betas: (0.9, 0.999),
+            eps: 1e-8,
+            weight_decay: 0.01,
+            m: zeros(),
+            v: zeros(),
+            t: 0,
+        }
     }
 
     /// One step: every weight updated in place from its gradient.
@@ -123,7 +146,17 @@ impl GpuAdamW {
         let fix = (1.0 - self.betas.0.powi(self.t), 1.0 - self.betas.1.powi(self.t));
         for l in 0..weights.len() {
             for i in 0..4 {
-                dev.adamw_step(&weights[l][i], &grads[l][i], &self.m[l][i], &self.v[l][i], self.lr, self.betas, self.eps, self.weight_decay, fix);
+                dev.adamw_step(
+                    &weights[l][i],
+                    &grads[l][i],
+                    &self.m[l][i],
+                    &self.v[l][i],
+                    self.lr,
+                    self.betas,
+                    self.eps,
+                    self.weight_decay,
+                    fix,
+                );
             }
         }
     }

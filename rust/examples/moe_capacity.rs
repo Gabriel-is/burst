@@ -13,7 +13,9 @@ fn main() {
     let (width, hidden, experts, clusters, n, steps) = (8, 16, 4, 4, 512, 600);
     let mut rng = Rng::new(7);
     let (x, y, group) = clustered_task(n, width, clusters, &mut rng);
-    let sizes: Vec<usize> = (0..clusters).map(|c| group.iter().filter(|&&g| g == c).count()).collect();
+    let sizes: Vec<usize> = (0..clusters)
+        .map(|c| group.iter().filter(|&&g| g == c).count())
+        .collect();
     println!("{n} tokens, {experts} experts, cluster sizes {sizes:?}, {steps} steps, balance weight 1.0");
     let (x, y) = (Var::constant(x), Var::constant(y));
 
@@ -54,16 +56,26 @@ fn main() {
                 }
                 let r = moe.forward_topk(&x, k, cf);
                 capped.push((&r.output - &y).powf(2.0).mean().value().item());
-                free += (&moe.forward_topk(&x, k, f32::INFINITY).output - &y).powf(2.0).mean().value().item();
+                free += (&moe.forward_topk(&x, k, f32::INFINITY).output - &y)
+                    .powf(2.0)
+                    .mean()
+                    .value()
+                    .item();
                 end += r.drop_rate();
                 gone += r.fully_dropped().len() as f32;
                 cap = r.capacity;
             }
             let s = seeds.clone().count() as f32;
             let mean = capped.iter().sum::<f32>() / s;
-            let (lo, hi) = capped.iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+            let (lo, hi) = capped
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
             let cap = if cf.is_finite() { cap.to_string() } else { "none".into() };
-            let cfs = if cf.is_finite() { format!("{cf}") } else { "no limit".into() };
+            let cfs = if cf.is_finite() {
+                format!("{cf}")
+            } else {
+                "no limit".into()
+            };
             println!(
                 "| {k} | {cfs} | {cap} | {mean:.4} ({lo:.4} to {hi:.4}) | {:.4} | {:.1}% | {:.1}% | {:.1}% | {:.1} |   ({:.1?})",
                 free / s,

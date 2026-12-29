@@ -16,7 +16,14 @@ fn bits(v: &[f32]) -> Vec<u32> {
 }
 
 fn tiny(vocab: usize, tied: bool) -> Config {
-    Config { vocab, ctx: 8, width: 8, layers: 2, heads: 2, tied }
+    Config {
+        vocab,
+        ctx: 8,
+        width: 8,
+        layers: 2,
+        heads: 2,
+        tied,
+    }
 }
 
 // ---------- dropout itself ----------
@@ -33,13 +40,22 @@ fn dropout_keeps_the_expected_value() {
     let x = rand(&[n], -1.0, 2.0, 1);
     let xv = x.to_vec();
     for (i, p) in [0.1f32, 0.3, 0.5, 0.9].into_iter().enumerate() {
-        let y = Var::constant(x.clone()).dropout(p, &mut Rng::new(10 + i as u64)).value().to_vec();
+        let y = Var::constant(x.clone())
+            .dropout(p, &mut Rng::new(10 + i as u64))
+            .value()
+            .to_vec();
         let (sx, sy): (f64, f64) = (xv.iter().map(|&v| v as f64).sum(), y.iter().map(|&v| v as f64).sum());
         let pd = p as f64;
         let spread = (xv.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() * pd / (1.0 - pd)).sqrt();
-        assert!((sy - sx).abs() < 5.0 * spread, "p {p}: sum {sy} vs {sx}, spread {spread}");
+        assert!(
+            (sy - sx).abs() < 5.0 * spread,
+            "p {p}: sum {sy} vs {sx}, spread {spread}"
+        );
         let zeroed = y.iter().filter(|&&v| v == 0.0).count() as f64 / n as f64;
-        assert!((zeroed - pd).abs() < 5.0 * (pd * (1.0 - pd) / n as f64).sqrt(), "p {p}: zeroed {zeroed}");
+        assert!(
+            (zeroed - pd).abs() < 5.0 * (pd * (1.0 - pd) / n as f64).sqrt(),
+            "p {p}: zeroed {zeroed}"
+        );
         // Survivors are scaled by exactly 1/(1 - p), in one f32 multiplication.
         let keep = 1.0 / (1.0 - p);
         assert!(xv.iter().zip(&y).all(|(&a, &b)| b == 0.0 || b == a * keep));
@@ -49,8 +65,16 @@ fn dropout_keeps_the_expected_value() {
 #[test]
 fn dropout_of_one_is_all_zeros_and_of_zero_changes_nothing() {
     let x = Var::constant(rand(&[50], -1.0, 1.0, 2));
-    assert!(x.dropout(1.0, &mut Rng::new(0)).value().to_vec().iter().all(|&v| v == 0.0));
-    assert_eq!(bits(&x.dropout(0.0, &mut Rng::new(0)).value().to_vec()), bits(&x.value().to_vec()));
+    assert!(x
+        .dropout(1.0, &mut Rng::new(0))
+        .value()
+        .to_vec()
+        .iter()
+        .all(|&v| v == 0.0));
+    assert_eq!(
+        bits(&x.dropout(0.0, &mut Rng::new(0)).value().to_vec()),
+        bits(&x.value().to_vec())
+    );
 }
 
 #[test]
@@ -60,7 +84,10 @@ fn eval_mode_is_exactly_the_identity() {
     d.set_training(false);
     let y = d.apply(&x);
     assert_eq!(bits(&y.value().to_vec()), bits(&x.value().to_vec()));
-    assert!(y.is_leaf(), "in eval mode no op is recorded: the input itself comes back");
+    assert!(
+        y.is_leaf(),
+        "in eval mode no op is recorded: the input itself comes back"
+    );
     d.set_training(true);
     assert_ne!(bits(&d.apply(&x).value().to_vec()), bits(&x.value().to_vec()));
 
@@ -70,7 +97,11 @@ fn eval_mode_is_exactly_the_identity() {
     let mut dropped = Gpt::new(tiny(5, false), &mut Rng::new(4));
     dropped.set_dropout(0.5, 9);
     let want = bits(&plain.forward(&ids, 1, 8).value().to_vec());
-    assert_ne!(bits(&dropped.forward(&ids, 1, 8).value().to_vec()), want, "training mode drops");
+    assert_ne!(
+        bits(&dropped.forward(&ids, 1, 8).value().to_vec()),
+        want,
+        "training mode drops"
+    );
     dropped.set_training(false);
     assert_eq!(bits(&dropped.forward(&ids, 1, 8).value().to_vec()), want);
 }
@@ -78,15 +109,25 @@ fn eval_mode_is_exactly_the_identity() {
 #[test]
 fn same_seed_same_mask() {
     let a = dropout_mask(&[1000], 0.3, &mut Rng::new(5));
-    assert_eq!(bits(&a.to_vec()), bits(&dropout_mask(&[1000], 0.3, &mut Rng::new(5)).to_vec()));
-    assert_ne!(bits(&a.to_vec()), bits(&dropout_mask(&[1000], 0.3, &mut Rng::new(6)).to_vec()));
+    assert_eq!(
+        bits(&a.to_vec()),
+        bits(&dropout_mask(&[1000], 0.3, &mut Rng::new(5)).to_vec())
+    );
+    assert_ne!(
+        bits(&a.to_vec()),
+        bits(&dropout_mask(&[1000], 0.3, &mut Rng::new(6)).to_vec())
+    );
     // And reseeding a Dropout layer replays its masks.
     let (d, x) = (Dropout::new(0.3, 5), Var::constant(Tensor::ones(&[1000])));
     let first = d.apply(&x).value().to_vec();
     assert_ne!(bits(&d.apply(&x).value().to_vec()), bits(&first), "the stream moves on");
     d.reseed(5);
     assert_eq!(bits(&d.apply(&x).value().to_vec()), bits(&first));
-    assert_eq!(bits(&first), bits(&a.to_vec()), "Dropout draws the same mask dropout_mask does");
+    assert_eq!(
+        bits(&first),
+        bits(&a.to_vec()),
+        "Dropout draws the same mask dropout_mask does"
+    );
 }
 
 #[test]
@@ -98,8 +139,11 @@ fn gradient_through_dropout_is_mask_times_scale_exactly() {
     (&y * &Var::constant(w.clone())).sum().backward();
     let mask = dropout_mask(&[300], p, &mut Rng::new(8)).to_vec();
     let keep = 1.0 / (1.0 - p);
-    assert!(mask.iter().all(|&m| m == 0.0 || m == keep), "mask entries are 0 or 1/(1 - p)");
-    assert!(mask.iter().any(|&m| m == 0.0) && mask.iter().any(|&m| m == keep));
+    assert!(
+        mask.iter().all(|&m| m == 0.0 || m == keep),
+        "mask entries are 0 or 1/(1 - p)"
+    );
+    assert!(mask.contains(&0.0) && mask.contains(&keep));
     let want: Vec<f32> = w.to_vec().iter().zip(&mask).map(|(w, m)| w * m).collect();
     assert_eq!(bits(&x.grad().unwrap().to_vec()), bits(&want));
 }
@@ -108,7 +152,10 @@ fn gradient_through_dropout_is_mask_times_scale_exactly() {
 fn dropout_passes_gradcheck_with_its_mask_fixed() {
     // A fixed mask makes dropout an ordinary function, so nudging can check it.
     let mask = dropout_mask(&[3, 5], 0.3, &mut Rng::new(9));
-    let err = gradcheck(move |v: &[Var]| v[0].dropout_with_mask(&mask).tanh().powf(2.0).sum(), &[rand(&[3, 5], -1.0, 1.0, 10)]);
+    let err = gradcheck(
+        move |v: &[Var]| v[0].dropout_with_mask(&mask).tanh().powf(2.0).sum(),
+        &[rand(&[3, 5], -1.0, 1.0, 10)],
+    );
     assert!(err < 5e-4, "dropout: error {err}");
 
     // A whole block with dropout in all three places: reseeding before every call gives every
@@ -132,7 +179,17 @@ fn dropout_training_repeats_bit_for_bit_and_eval_puts_the_mode_back() {
     let chars = Chars::new(&text);
     let ids = chars.encode(&text);
     let run = || {
-        let mut m = Gpt::new(Config { vocab: chars.chars.len(), ctx: 16, width: 16, layers: 2, heads: 2, tied: false }, &mut Rng::new(1));
+        let mut m = Gpt::new(
+            Config {
+                vocab: chars.chars.len(),
+                ctx: 16,
+                width: 16,
+                layers: 2,
+                heads: 2,
+                tied: false,
+            },
+            &mut Rng::new(1),
+        );
         m.set_dropout(0.2, 3);
         let mut opt = AdamW::new(m.parameters(), 3e-3);
         let mut rng = Rng::new(2);
@@ -160,7 +217,17 @@ fn a_checkpoint_brings_back_exactly_the_saved_model() {
     let text = "the cat sat on the mat. ".repeat(10);
     let chars = Chars::new(&text);
     let ids = chars.encode(&text);
-    let m = Gpt::new(Config { vocab: chars.chars.len(), ctx: 16, width: 16, layers: 1, heads: 2, tied: false }, &mut Rng::new(1));
+    let m = Gpt::new(
+        Config {
+            vocab: chars.chars.len(),
+            ctx: 16,
+            width: 16,
+            layers: 1,
+            heads: 2,
+            tied: false,
+        },
+        &mut Rng::new(1),
+    );
     let mut opt = AdamW::new(m.parameters(), 3e-3);
     let mut rng = Rng::new(2);
     let mut step = |opt: &mut AdamW| {
@@ -211,23 +278,41 @@ fn spread(v: &[f32]) -> f64 {
 #[test]
 fn gpt2_init_has_the_right_spreads() {
     let layers = 8;
-    let m = Gpt::new(Config { vocab: 50, ctx: 32, width: 64, layers, heads: 4, tied: false }, &mut Rng::new(3));
+    let m = Gpt::new(
+        Config {
+            vocab: 50,
+            ctx: 32,
+            width: 64,
+            layers,
+            heads: 4,
+            tied: false,
+        },
+        &mut Rng::new(3),
+    );
     gpt2_init(&m, &mut Rng::new(4));
     // Each spread is measured on 2,000 to 16,000 numbers, so it is within about 2% of the
     // true one (the spread of a sample spread is about σ/√(2n)); 6% is 3 or more of those.
-    let close = |got: f64, want: f64, what: &str| assert!((got / want - 1.0).abs() < 0.06, "{what}: spread {got}, want {want}");
+    let close =
+        |got: f64, want: f64, what: &str| assert!((got / want - 1.0).abs() < 0.06, "{what}: spread {got}, want {want}");
     close(spread(&m.tok.weight.value().to_vec()), 0.02, "token table");
     close(spread(&m.pos.value().to_vec()), 0.02, "positions");
     let resid = 0.02 / (2.0 * layers as f64).sqrt(); // 0.005 here
     for b in &m.blocks {
         close(spread(&b.att.in_proj.weight.value().to_vec()), 0.02, "attention in");
         close(spread(&b.fc.weight.value().to_vec()), 0.02, "MLP in");
-        close(spread(&b.att.out_proj.weight.value().to_vec()), resid, "attention out (residual)");
+        close(
+            spread(&b.att.out_proj.weight.value().to_vec()),
+            resid,
+            "attention out (residual)",
+        );
         close(spread(&b.proj.weight.value().to_vec()), resid, "MLP out (residual)");
         for bias in [&b.att.in_proj.bias, &b.att.out_proj.bias, &b.fc.bias, &b.proj.bias] {
             assert!(bias.value().to_vec().iter().all(|&x| x == 0.0));
         }
-        assert!(b.ln1.weight.value().to_vec().iter().all(|&x| x == 1.0), "LayerNorm is left at 1 and 0");
+        assert!(
+            b.ln1.weight.value().to_vec().iter().all(|&x| x == 1.0),
+            "LayerNorm is left at 1 and 0"
+        );
     }
 }
 
@@ -240,12 +325,25 @@ fn gpt2_init_fixes_the_tied_heads_huge_first_loss() {
     let v = 40;
     let ids: Vec<usize> = (0..64).map(|i| (i * 7) % v).collect();
     let (x, y) = (&ids[..32], &ids[1..33]);
-    let cfg = Config { vocab: v, ctx: 32, width: 64, layers: 2, heads: 4, tied: true };
+    let cfg = Config {
+        vocab: v,
+        ctx: 32,
+        width: 64,
+        layers: 2,
+        heads: 4,
+        tied: true,
+    };
     let default = Gpt::new(cfg, &mut Rng::new(5));
     let gpt2 = Gpt::new(cfg, &mut Rng::new(5));
     gpt2_init(&gpt2, &mut Rng::new(6));
-    let (ld, lg) = (default.loss(x, y, 1, 32).value().item(), gpt2.loss(x, y, 1, 32).value().item());
+    let (ld, lg) = (
+        default.loss(x, y, 1, 32).value().item(),
+        gpt2.loss(x, y, 1, 32).value().item(),
+    );
     let guess = (v as f32).ln();
-    assert!((lg - guess).abs() < 0.1, "GPT-2 start: {lg} nats, pure guessing is {guess}");
+    assert!(
+        (lg - guess).abs() < 0.1,
+        "GPT-2 start: {lg} nats, pure guessing is {guess}"
+    );
     assert!(ld > 5.0 * guess, "PyTorch's start, tied: {ld} nats");
 }

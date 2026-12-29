@@ -72,7 +72,11 @@ impl From<f64> for Value {
 /// Up to 64 bytes is interned, longer is inline (blackbox's rule).
 impl From<&str> for Value {
     fn from(v: &str) -> Self {
-        if v.len() <= 64 { Value::Str(v.to_string()) } else { Value::Text(v.to_string()) }
+        if v.len() <= 64 {
+            Value::Str(v.to_string())
+        } else {
+            Value::Text(v.to_string())
+        }
     }
 }
 impl From<String> for Value {
@@ -173,7 +177,12 @@ fn val(c: char) -> Option<u64> {
 
 /// The check character: each character's value times its place (from 1), summed, mod 31.
 fn check(s: &str) -> char {
-    let sum: u64 = s.chars().filter_map(val).enumerate().map(|(i, v)| (i as u64 + 1) * v).sum();
+    let sum: u64 = s
+        .chars()
+        .filter_map(val)
+        .enumerate()
+        .map(|(i, v)| (i as u64 + 1) * v)
+        .sum();
     ALPHA[(sum % 31) as usize] as char
 }
 
@@ -299,13 +308,21 @@ pub struct Trace {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn new_session() -> u32 {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    h.write_u128(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
     h.write_u32(std::process::id());
     (h.finish() & 0x3FFF_FFFF) as u32
 }
@@ -320,25 +337,33 @@ impl Trace {
         let stop = Arc::new(AtomicBool::new(false));
         let (alive, flag) = (t.dir.join(format!("bb-{}.alive", session_str(t.session))), stop.clone());
         fs::write(&alive, b"")?;
-        std::thread::Builder::new().name("trace-heartbeat".into()).spawn(move || {
-            while !flag.load(Ordering::Relaxed) {
-                let _ = fs::write(&alive, b"");
-                for _ in 0..50 {
-                    std::thread::sleep(Duration::from_millis(100));
-                    if flag.load(Ordering::Relaxed) {
-                        break;
+        std::thread::Builder::new()
+            .name("trace-heartbeat".into())
+            .spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    let _ = fs::write(&alive, b"");
+                    for _ in 0..50 {
+                        std::thread::sleep(Duration::from_millis(100));
+                        if flag.load(Ordering::Relaxed) {
+                            break;
+                        }
                     }
                 }
-            }
-            let _ = fs::remove_file(&alive);
-        })?;
+                let _ = fs::remove_file(&alive);
+            })?;
         t.alive = Some(stop);
         Ok(t)
     }
 
     /// A trace with a given session, start time and a hand-set clock ([`Trace::at`]): no
     /// heartbeat, no automatic `bb.clock`. For replaying a run's exact bytes and for tests.
-    pub fn replay(dir: impl Into<PathBuf>, app: &str, version: &str, session: u32, unix_ms: u64) -> std::io::Result<Trace> {
+    pub fn replay(
+        dir: impl Into<PathBuf>,
+        app: &str,
+        version: &str,
+        session: u32,
+        unix_ms: u64,
+    ) -> std::io::Result<Trace> {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
         Ok(Trace {
@@ -404,10 +429,19 @@ impl Trace {
     }
 
     fn open_segment(&self, seq: u64, us: u64) -> Option<Segment> {
-        let path = self.dir.join(format!("bb-{}-{:04}.bbx", session_str(self.session), self.segments));
+        let path = self
+            .dir
+            .join(format!("bb-{}-{:04}.bbx", session_str(self.session), self.segments));
         let file = File::create(&path).ok()?;
         let start = seq.saturating_sub(1);
-        let mut s = Segment { path, file, bytes: 0, strings: HashMap::new(), last_seq: start, last_us: us };
+        let mut s = Segment {
+            path,
+            file,
+            bytes: 0,
+            strings: HashMap::new(),
+            last_seq: start,
+            last_us: us,
+        };
         s.write(b"BBX1");
         let header = [
             ("app", Value::Str(self.app.clone())),
@@ -518,7 +552,10 @@ impl Trace {
 
     /// Numbers at one step (`train.eval {step, loss, ...}`), tied to a span. Returns its seq.
     pub fn metric(&mut self, kind: &str, span: &str, step: u64, values: &[(&str, f64)]) -> u64 {
-        let mut f = vec![("span", Value::Str(span.to_string())), ("step", Value::Int(step as i64))];
+        let mut f = vec![
+            ("span", Value::Str(span.to_string())),
+            ("step", Value::Int(step as i64)),
+        ];
         f.extend(values.iter().map(|&(k, v)| (k, Value::Float(v))));
         self.event(kind, &f)
     }
@@ -528,7 +565,13 @@ impl Trace {
         for r in rows {
             self.event(
                 "profile.op",
-                &[("span", Value::Str(span.to_string())), ("op", Value::from(r.name)), ("calls", Value::Int(r.calls as i64)), ("forward_s", Value::Float(r.forward)), ("backward_s", Value::Float(r.backward))],
+                &[
+                    ("span", Value::Str(span.to_string())),
+                    ("op", Value::from(r.name)),
+                    ("calls", Value::Int(r.calls as i64)),
+                    ("forward_s", Value::Float(r.forward)),
+                    ("backward_s", Value::Float(r.backward)),
+                ],
             );
         }
     }
@@ -548,7 +591,11 @@ impl Trace {
             let _ = fs::write(&p, bytes);
         }
         let head = String::from_utf8_lossy(&bytes[..512]).into_owned();
-        vec![("blob", Value::Str(name)), ("len", Value::Int(bytes.len() as i64)), ("head", Value::Text(head))]
+        vec![
+            ("blob", Value::Str(name)),
+            ("len", Value::Int(bytes.len() as i64)),
+            ("head", Value::Text(head)),
+        ]
     }
 }
 
@@ -566,7 +613,12 @@ impl Drop for Trace {
 /// (heartbeat in the last 30 s) and segments with a `.keep` from the last 14 days.
 fn prune(dir: &Path, cap: u64, me: u32) {
     let now = SystemTime::now();
-    let age = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok());
+    let age = |p: &Path| {
+        fs::metadata(p)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+    };
     let mine = format!("bb-{}-", session_str(me));
     let mut files: Vec<(SystemTime, u64, PathBuf)> = fs::read_dir(dir)
         .into_iter()
@@ -584,7 +636,10 @@ fn prune(dir: &Path, cap: u64, me: u32) {
         if total <= cap {
             break;
         }
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let session = name.strip_prefix("bb-").and_then(|r| r.split('-').next()).unwrap_or("");
         let live = age(&dir.join(format!("bb-{session}.alive"))).is_some_and(|a| a < Duration::from_secs(30));
         let kept = age(&path.with_extension("keep")).is_some_and(|a| a < Duration::from_secs(14 * 86400));
@@ -623,9 +678,18 @@ pub fn from_args(args: &mut Vec<String>) -> Option<Trace> {
 /// The git commit being run, with `-dirty` if tracked files have changed ("unknown" outside
 /// a git checkout).
 pub fn git_commit() -> String {
-    let run = |args: &[&str]| std::process::Command::new("git").args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    let run = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
     match run(&["rev-parse", "--short=12", "HEAD"]) {
-        Some(c) if run(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty()) => format!("{c}-dirty"),
+        Some(c) if run(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty()) => {
+            format!("{c}-dirty")
+        }
         Some(c) => c,
         None => "unknown".into(),
     }
@@ -652,7 +716,10 @@ mod tests {
         assert_eq!(varint(300), [0xac, 0x02]);
         assert_eq!(varint(16_384), [0x80, 0x80, 0x01]);
         // 64 bits need 10 groups of 7; the last holds the single top bit.
-        assert_eq!(varint(u64::MAX), [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
+        assert_eq!(
+            varint(u64::MAX),
+            [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
+        );
     }
 
     #[test]

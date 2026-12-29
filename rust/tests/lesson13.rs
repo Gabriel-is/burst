@@ -9,6 +9,9 @@ use burst::optim::{AdamW, Optimizer};
 use burst::rng::Rng;
 use burst::{Tensor, Var};
 
+/// A named operation to gradcheck, the closure that builds it, and its inputs.
+type GradcheckCase = (&'static str, Box<dyn Fn(&[Var]) -> Var>, Vec<Tensor>);
+
 fn rand(shape: &[usize], seed: u64) -> Tensor {
     Tensor::rand(shape, -1.0, 1.0, &mut Rng::new(seed))
 }
@@ -60,7 +63,12 @@ fn gpu_training_matches_cpu_within_a_tolerance() {
     };
     // Not bit-for-bit: the GPU fuses each multiply and add into one rounding (FMA), the CPU
     // rounds twice. Those last-digit differences then grow a little with every step.
-    let worst_loss = cpu.0.iter().zip(&gpu.0).map(|(a, b)| (a - b).abs() / (1.0 + a.abs())).fold(0.0f32, f32::max);
+    let worst_loss = cpu
+        .0
+        .iter()
+        .zip(&gpu.0)
+        .map(|(a, b)| (a - b).abs() / (1.0 + a.abs()))
+        .fold(0.0f32, f32::max);
     // One exception, found by this test: the attention's key bias (in_proj bias, entries
     // width..2*width; parameter 3). Adding the same number to every score in a softmax row
     // changes nothing, so its true gradient is exactly 0 and what it gets is rounding noise
@@ -83,8 +91,15 @@ fn gpu_training_matches_cpu_within_a_tolerance() {
     eprintln!("40 steps, CPU vs GPU: losses within {worst_loss:.1e}, parameters within {worst_param:.1e}, key bias within {key_bias:.1e}");
     assert!(worst_loss < 1e-4, "losses differ by {worst_loss}");
     assert!(worst_param < 1e-4, "parameters differ by {worst_param}");
-    assert!(key_bias < 2.0 * 40.0 * 1e-2, "even noise steps are at most about lr each");
-    assert!(cpu.0.last().unwrap() < &(cpu.0[0] * 0.5), "it should actually learn: {:?}", cpu.0);
+    assert!(
+        key_bias < 2.0 * 40.0 * 1e-2,
+        "even noise steps are at most about lr each"
+    );
+    assert!(
+        cpu.0.last().unwrap() < &(cpu.0[0] * 0.5),
+        "it should actually learn: {:?}",
+        cpu.0
+    );
 }
 
 #[test]
@@ -113,12 +128,32 @@ fn gpu_backed_gradcheck_passes() {
     let _on = use_gpu(0).unwrap();
     let att = Attention::new(4, 2, &mut Rng::new(11));
     let weights = Var::constant(rand(&[2, 3, 4], 12));
-    let cases: Vec<(&str, Box<dyn Fn(&[Var]) -> Var>, Vec<Tensor>)> = vec![
-        ("matmul", Box::new(|v: &[Var]| v[0].matmul(&v[1]).tanh().sum()), vec![rand(&[3, 4], 1), rand(&[4, 2], 2)]),
-        ("matmul of a transpose", Box::new(|v: &[Var]| v[0].t().matmul(&v[1]).sum()), vec![rand(&[4, 3], 3), rand(&[4, 2], 4)]),
-        ("bmm", Box::new(|v: &[Var]| v[0].bmm(&v[1]).tanh().sum()), vec![rand(&[2, 3, 4], 5), rand(&[2, 4, 5], 6)]),
-        ("bmm of transposes", Box::new(|v: &[Var]| v[0].transpose(1, 2).bmm(&v[1]).tanh().sum()), vec![rand(&[2, 4, 3], 7), rand(&[2, 4, 2], 8)]),
-        ("attention", Box::new(move |v: &[Var]| (&att.forward(&v[0]) * &weights).sum()), vec![rand(&[2, 3, 4], 13)]),
+    let cases: Vec<GradcheckCase> = vec![
+        (
+            "matmul",
+            Box::new(|v: &[Var]| v[0].matmul(&v[1]).tanh().sum()),
+            vec![rand(&[3, 4], 1), rand(&[4, 2], 2)],
+        ),
+        (
+            "matmul of a transpose",
+            Box::new(|v: &[Var]| v[0].t().matmul(&v[1]).sum()),
+            vec![rand(&[4, 3], 3), rand(&[4, 2], 4)],
+        ),
+        (
+            "bmm",
+            Box::new(|v: &[Var]| v[0].bmm(&v[1]).tanh().sum()),
+            vec![rand(&[2, 3, 4], 5), rand(&[2, 4, 5], 6)],
+        ),
+        (
+            "bmm of transposes",
+            Box::new(|v: &[Var]| v[0].transpose(1, 2).bmm(&v[1]).tanh().sum()),
+            vec![rand(&[2, 4, 3], 7), rand(&[2, 4, 2], 8)],
+        ),
+        (
+            "attention",
+            Box::new(move |v: &[Var]| (&att.forward(&v[0]) * &weights).sum()),
+            vec![rand(&[2, 3, 4], 13)],
+        ),
     ];
     for (name, f, inputs) in cases {
         let err = gradcheck(f, &inputs);
@@ -167,5 +202,8 @@ fn the_key_bias_gradient_is_only_rounding_noise() {
     let biggest = |r: std::ops::Range<usize>| g[r].iter().fold(0.0f32, |m, x| m.max(x.abs()));
     let (query, key, value) = (biggest(0..16), biggest(16..32), biggest(32..48));
     eprintln!("largest bias gradient: query {query:.1e}, key {key:.1e}, value {value:.1e}");
-    assert!(key < 1e-6 && key * 1e3 < query.min(value), "query {query}, key {key}, value {value}");
+    assert!(
+        key < 1e-6 && key * 1e3 < query.min(value),
+        "query {query}, key {key}, value {value}"
+    );
 }

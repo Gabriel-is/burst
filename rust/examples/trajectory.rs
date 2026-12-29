@@ -19,7 +19,14 @@ use burst::optim::{AdamW, Optimizer};
 use burst::rng::Rng;
 use burst::trajectory::{self, Recorder};
 
-const CFG: Config = Config { vocab: 23, ctx: 32, width: 64, layers: 3, heads: 4, tied: true };
+const CFG: Config = Config {
+    vocab: 23,
+    ctx: 32,
+    width: 64,
+    layers: 3,
+    heads: 4,
+    tied: true,
+};
 
 fn measure(reps: usize, mut f: impl FnMut()) -> (f64, f64) {
     f();
@@ -93,7 +100,9 @@ fn main() {
     };
 
     let to_disk = {
-        let rec = Rc::new(RefCell::new(Recorder::to_file(dir.join("cost.bbtraj"), &[]).expect("opens")));
+        let rec = Rc::new(RefCell::new(
+            Recorder::to_file(dir.join("cost.bbtraj"), &[]).expect("opens"),
+        ));
         let sink = Rc::clone(&rec);
         let _w = hooks::watch("block.*", move |name, x| {
             if name.ends_with(".out") {
@@ -106,7 +115,11 @@ fn main() {
 
     println!("   | | ms a forward pass | x plain | spread |");
     println!("   |---|---|---|---|");
-    println!("   | not recording | {:.3} | 1.000 | {:.1}% |", plain * 1000.0, plain_spread * 100.0);
+    println!(
+        "   | not recording | {:.3} | 1.000 | {:.1}% |",
+        plain * 1000.0,
+        plain_spread * 100.0
+    );
     println!(
         "   | recording to nowhere (tap + copy + encode) | {:.3} | {:.3} | {:.1}% |",
         to_null.0 .0 * 1000.0,
@@ -143,7 +156,10 @@ fn main() {
     println!("   Adding the disk on top:   {}", share(to_disk.0));
     if (to_disk.0 / plain - 1.0) <= band {
         println!();
-        println!("   Both are inside the {:.1}% noise band, so what was measured is: nearly free, to", band * 100.0);
+        println!(
+            "   Both are inside the {:.1}% noise band, so what was measured is: nearly free, to",
+            band * 100.0
+        );
         println!("   the precision this measurement has. Which is the argument for switching it on");
         println!("   early — the cost is small and the data is impossible to backfill.");
         if band > 0.25 {
@@ -153,7 +169,10 @@ fn main() {
         }
     } else {
         println!();
-        println!("   That is outside the {:.1}% noise band, so it is a real cost worth weighing.", band * 100.0);
+        println!(
+            "   That is outside the {:.1}% noise band, so it is a real cost worth weighing.",
+            band * 100.0
+        );
     }
     println!();
 
@@ -181,7 +200,12 @@ fn main() {
         opt.step();
     }
     drop(watcher);
-    let frames = Rc::try_unwrap(rec).ok().expect("one owner").into_inner().finish().expect("flushes");
+    let frames = Rc::try_unwrap(rec)
+        .ok()
+        .expect("one owner")
+        .into_inner()
+        .finish()
+        .expect("flushes");
     let size = std::fs::metadata(&path).expect("stat").len();
     println!("   {frames} frames, {size} bytes, over {steps} steps\n");
 
@@ -224,12 +248,13 @@ fn main() {
     println!("   instead of the file carrying one: a whole-file digest would make a killed run");
     println!("   lose everything, which for a recording meant to be switched on and forgotten is");
     println!("   the wrong trade.");
-
 }
 
 /// A tiny sparkline, so the table is readable without a plotting library.
 fn burst_sparkline(xs: &[f32]) -> String {
-    const BLOCKS: [char; 8] = ['\u{2581}', '\u{2582}', '\u{2583}', '\u{2584}', '\u{2585}', '\u{2586}', '\u{2587}', '\u{2588}'];
+    const BLOCKS: [char; 8] = [
+        '\u{2581}', '\u{2582}', '\u{2583}', '\u{2584}', '\u{2585}', '\u{2586}', '\u{2587}', '\u{2588}',
+    ];
     let finite: Vec<f32> = xs.iter().copied().filter(|x| x.is_finite()).collect();
     if finite.is_empty() {
         return "(nothing finite)".into();

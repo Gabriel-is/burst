@@ -29,11 +29,23 @@ impl Fixture {
         for line in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
             let mut parts = line.split_whitespace();
             let name = parts.next().unwrap().to_string();
-            let shape: Vec<usize> = parts.next().expect("no shape").split('x').map(|s| s.parse().unwrap()).collect();
+            let shape: Vec<usize> = parts
+                .next()
+                .expect("no shape")
+                .split('x')
+                .map(|s| s.parse().unwrap())
+                .collect();
             let words: Vec<&str> = parts.collect();
-            let values: Vec<f64> = words.iter().map(|v| v.parse().unwrap_or_else(|_| panic!("{name}: bad number {v}"))).collect();
+            let values: Vec<f64> = words
+                .iter()
+                .map(|v| v.parse().unwrap_or_else(|_| panic!("{name}: bad number {v}")))
+                .collect();
             f32s.insert(name.clone(), words.iter().map(|v| v.parse::<f32>().unwrap()).collect());
-            assert_eq!(values.len(), shape.iter().product::<usize>(), "{name}: count doesn't match shape {shape:?}");
+            assert_eq!(
+                values.len(),
+                shape.iter().product::<usize>(),
+                "{name}: count doesn't match shape {shape:?}"
+            );
             arrays.insert(name, (shape, values));
         }
         Fixture { arrays, f32s }
@@ -72,7 +84,9 @@ impl Fixture {
     }
 
     fn entry(&self, name: &str) -> &(Vec<usize>, Vec<f64>) {
-        self.arrays.get(name).unwrap_or_else(|| panic!("fixture has no array {name}"))
+        self.arrays
+            .get(name)
+            .unwrap_or_else(|| panic!("fixture has no array {name}"))
     }
 }
 
@@ -100,7 +114,10 @@ pub fn ops_case(x: &Var, y: &Var, targets: &[usize]) -> Var {
     let d = b.add(&c).softmax();
     let logits = b.mul(&c).add(&d.log()).sub(&x.powf(3.0).scale(0.1));
     let ones = Var::constant(Tensor::ones(&y.shape()));
-    logits.cross_entropy(targets).add(&x.relu().sum_dim(0).mean()).add(&x.div(&yy.add(&ones)).sum())
+    logits
+        .cross_entropy(targets)
+        .add(&x.relu().sum_dim(0).mean())
+        .add(&x.div(&yy.add(&ones)).sum())
 }
 
 /// Case 2: LayerNorm, then exact GELU and tanh GELU, each weighted by fixed random numbers r so
@@ -110,14 +127,27 @@ pub fn norm_case(x: &Var, w: &Var, b: &Var, r: &Tensor) -> Var {
     let rows = r.shape()[0];
     let cols = r.shape()[1];
     let rv = r.to_vec();
-    let flipped: Vec<f32> = (0..rows).rev().flat_map(|i| rv[i * cols..(i + 1) * cols].to_vec()).collect();
-    let (r, rf) = (Var::constant(r.clone()), Var::constant(Tensor::from_vec(flipped, r.shape())));
+    let flipped: Vec<f32> = (0..rows)
+        .rev()
+        .flat_map(|i| rv[i * cols..(i + 1) * cols].to_vec())
+        .collect();
+    let (r, rf) = (
+        Var::constant(r.clone()),
+        Var::constant(Tensor::from_vec(flipped, r.shape())),
+    );
     h.gelu().mul(&r).sum().add(&h.scale(2.0).gelu_tanh().mul(&rf).sum())
 }
 
 /// Case 3's model: vocab 7, ctx 6, width 8, 2 layers of 2 heads.
 pub fn gpt_config(tied: bool) -> Config {
-    Config { vocab: 7, ctx: 6, width: 8, layers: 2, heads: 2, tied }
+    Config {
+        vocab: 7,
+        ctx: 6,
+        width: 8,
+        layers: 2,
+        heads: 2,
+        tied,
+    }
 }
 
 /// A burst GPT holding the fixture's starting values `<prefix>p00`, `<prefix>p01`, ... in
@@ -145,7 +175,12 @@ pub fn key_bias_range(cfg: Config, j: usize) -> Option<std::ops::Range<usize>> {
 /// The values with any key-bias entries of parameter j taken out.
 pub fn without_key_bias<T: Copy>(cfg: Config, j: usize, v: &[T]) -> Vec<T> {
     match key_bias_range(cfg, j) {
-        Some(r) => v.iter().enumerate().filter(|(i, _)| !r.contains(i)).map(|(_, &x)| x).collect(),
+        Some(r) => v
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !r.contains(i))
+            .map(|(_, &x)| x)
+            .collect(),
         None => v.to_vec(),
     }
 }

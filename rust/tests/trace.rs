@@ -52,7 +52,12 @@ struct Times {
 
 fn times() -> Times {
     let text = std::fs::read_to_string(fixtures().join("times.txt")).unwrap();
-    let mut t = Times { session: 0, unix_ms: 0, us: HashMap::new(), clock: HashMap::new() };
+    let mut t = Times {
+        session: 0,
+        unix_ms: 0,
+        us: HashMap::new(),
+        clock: HashMap::new(),
+    };
     for line in text.lines() {
         let w: Vec<u64> = line.split(' ').skip(1).map(|x| x.parse().unwrap()).collect();
         match line.split(' ').next().unwrap() {
@@ -80,15 +85,56 @@ fn same_bytes_as_blackbox() {
     };
 
     tick(&mut t);
-    let run = t.span_start("run", None, &[("seed", 7.into()), ("commit", "abc123".into()), ("config", Value::Text(r#"{"p":97,"frac":0.5,"steps":40000,"wd":1.0,"world":"lawful"}"#.into()))]);
+    let run = t.span_start(
+        "run",
+        None,
+        &[
+            ("seed", 7.into()),
+            ("commit", "abc123".into()),
+            (
+                "config",
+                Value::Text(r#"{"p":97,"frac":0.5,"steps":40000,"wd":1.0,"world":"lawful"}"#.into()),
+            ),
+        ],
+    );
     tick(&mut t);
     let ev = t.span_start("eval", Some(&run), &[("phase", "train".into())]);
     tick(&mut t);
-    t.event("train.eval", &[("step", 0.into()), ("loss", 2.5f64.into()), ("bits", 1.2345678901f64.into()), ("lr", 0.001f64.into()), ("phase", "train".into()), ("span", Value::Str(run.clone()))]);
+    t.event(
+        "train.eval",
+        &[
+            ("step", 0.into()),
+            ("loss", 2.5f64.into()),
+            ("bits", 1.2345678901f64.into()),
+            ("lr", 0.001f64.into()),
+            ("phase", "train".into()),
+            ("span", Value::Str(run.clone())),
+        ],
+    );
     tick(&mut t);
-    t.event("train.eval", &[("step", 100.into()), ("loss", (-0.75f64).into()), ("bits", f64::NAN.into()), ("lr", f64::INFINITY.into()), ("phase", "train".into()), ("span", Value::Str(run.clone()))]);
+    t.event(
+        "train.eval",
+        &[
+            ("step", 100.into()),
+            ("loss", (-0.75f64).into()),
+            ("bits", f64::NAN.into()),
+            ("lr", f64::INFINITY.into()),
+            ("phase", "train".into()),
+            ("span", Value::Str(run.clone())),
+        ],
+    );
     tick(&mut t);
-    t.event("misc", &[("delta", (-3i64).into()), ("big", i64::MIN.into()), ("none", Value::Null), ("no", false.into()), ("yes", true.into()), ("long", LONG.into())]);
+    t.event(
+        "misc",
+        &[
+            ("delta", (-3i64).into()),
+            ("big", i64::MIN.into()),
+            ("none", Value::Null),
+            ("no", false.into()),
+            ("yes", true.into()),
+            ("long", LONG.into()),
+        ],
+    );
     tick(&mut t);
     let c1 = t.claim(Some(&run), "loss fell below 2", 1.9f64.into());
     tick(&mut t);
@@ -111,7 +157,11 @@ fn same_bytes_as_blackbox() {
     tick(&mut t);
     let large = t.blob(&big);
     t.event("out", &large);
-    for s in [r#"{"phase":"train","step":100}"#, r#"{"phase":"train","step":100}"#, r#"{"phase":"train","step":200}"#] {
+    for s in [
+        r#"{"phase":"train","step":100}"#,
+        r#"{"phase":"train","step":100}"#,
+        r#"{"phase":"train","step":200}"#,
+    ] {
         tick(&mut t);
         t.snapshot(s);
     }
@@ -141,7 +191,12 @@ fn same_bytes_as_blackbox() {
     for (name, bytes) in &want {
         let mine = &got[name];
         let first = mine.iter().zip(bytes).position(|(a, b)| a != b);
-        assert!(mine == bytes, "{name}: {} bytes vs blackbox's {}, first difference at {first:?}", mine.len(), bytes.len());
+        assert!(
+            mine == bytes,
+            "{name}: {} bytes vs blackbox's {}, first difference at {first:?}",
+            mine.len(),
+            bytes.len()
+        );
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -173,7 +228,12 @@ fn trace_from_args_only_when_asked() {
         assert!(burst::trace::from_args(&mut args).is_none());
     }
     let dir = scratch("trace-args");
-    let mut args: Vec<String> = vec!["97".into(), "--trace".into(), dir.to_string_lossy().into_owned(), "0.5".into()];
+    let mut args: Vec<String> = vec![
+        "97".into(),
+        "--trace".into(),
+        dir.to_string_lossy().into_owned(),
+        "0.5".into(),
+    ];
     assert!(burst::trace::from_args(&mut args).is_some());
     assert_eq!(args, ["97", "0.5"]);
     let _ = std::fs::remove_dir_all(&dir);

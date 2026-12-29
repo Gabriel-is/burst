@@ -49,7 +49,12 @@ impl Value {
     }
 
     fn node(data: f64, op: Op, inputs: Vec<Value>) -> Value {
-        Value(Rc::new(RefCell::new(Node { data, grad: 0.0, op, inputs })))
+        Value(Rc::new(RefCell::new(Node {
+            data,
+            grad: 0.0,
+            op,
+            inputs,
+        })))
     }
 
     pub fn data(&self) -> f64 {
@@ -284,7 +289,11 @@ impl Neuron {
     }
 
     pub fn forward(&self, x: &[Value]) -> Value {
-        let sum = self.weights.iter().zip(x).fold(self.bias.clone(), |acc, (w, xi)| acc + w * xi);
+        let sum = self
+            .weights
+            .iter()
+            .zip(x)
+            .fold(self.bias.clone(), |acc, (w, xi)| acc + w * xi);
         if self.squash {
             sum.tanh()
         } else {
@@ -303,13 +312,19 @@ impl Mlp {
     pub fn new(sizes: &[usize], rng: &mut Rng) -> Mlp {
         let last = sizes.len() - 2;
         let layers = (0..sizes.len() - 1)
-            .map(|l| (0..sizes[l + 1]).map(|_| Neuron::new(sizes[l], l != last, rng)).collect())
+            .map(|l| {
+                (0..sizes[l + 1])
+                    .map(|_| Neuron::new(sizes[l], l != last, rng))
+                    .collect()
+            })
             .collect();
         Mlp { layers }
     }
 
     pub fn forward(&self, x: &[Value]) -> Vec<Value> {
-        self.layers.iter().fold(x.to_vec(), |acts, layer| layer.iter().map(|n| n.forward(&acts)).collect())
+        self.layers.iter().fold(x.to_vec(), |acts, layer| {
+            layer.iter().map(|n| n.forward(&acts)).collect()
+        })
     }
 
     /// Every adjustable number in the network: what training changes.
@@ -373,8 +388,16 @@ mod tests {
             let at = |xv: f64, yv: f64| f(&Value::new(xv), &Value::new(yv)).data();
             let dx = (at(x0 + h, y0) - at(x0 - h, y0)) / (2.0 * h);
             let dy = (at(x0, y0 + h) - at(x0, y0 - h)) / (2.0 * h);
-            assert!((x.grad() - dx).abs() < 1e-6, "df/dx at ({x0}, {y0}): backward {} vs numeric {dx}", x.grad());
-            assert!((y.grad() - dy).abs() < 1e-6, "df/dy at ({x0}, {y0}): backward {} vs numeric {dy}", y.grad());
+            assert!(
+                (x.grad() - dx).abs() < 1e-6,
+                "df/dx at ({x0}, {y0}): backward {} vs numeric {dx}",
+                x.grad()
+            );
+            assert!(
+                (y.grad() - dy).abs() < 1e-6,
+                "df/dy at ({x0}, {y0}): backward {} vs numeric {dy}",
+                y.grad()
+            );
         }
     }
 
@@ -382,7 +405,12 @@ mod tests {
     fn mlp_learns_xor() {
         let mut rng = Rng::new(0);
         let net = Mlp::new(&[2, 4, 1], &mut rng);
-        let data = [([0.0, 0.0], 0.0), ([0.0, 1.0], 1.0), ([1.0, 0.0], 1.0), ([1.0, 1.0], 0.0)];
+        let data = [
+            ([0.0, 0.0], 0.0),
+            ([0.0, 1.0], 1.0),
+            ([1.0, 0.0], 1.0),
+            ([1.0, 1.0], 0.0),
+        ];
         let mut loss = f64::INFINITY;
         for _ in 0..2000 {
             let total = data.iter().fold(Value::new(0.0), |acc, (x, target)| {

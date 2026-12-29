@@ -49,7 +49,10 @@ fn column_totals_match_the_cpu_bit_for_bit() {
     let a = rand(&[300, 7], 3);
     let got = dev.download(&dev.sum_rows(&dev.upload(&a)));
     let want = a.sum_dim(0);
-    assert_eq!(got.to_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.to_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    assert_eq!(
+        got.to_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        want.to_vec().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -76,7 +79,11 @@ fn setup(width: usize, layers: usize, rows: usize) -> (MlpStack, Tensor, Tensor)
 }
 
 fn params(model: &MlpStack) -> Vec<[Var; 4]> {
-    model.blocks.iter().map(|b| [0, 1, 2, 3].map(|i| Var::param(b[i].clone()))).collect()
+    model
+        .blocks
+        .iter()
+        .map(|b| [0, 1, 2, 3].map(|i| Var::param(b[i].clone())))
+        .collect()
 }
 
 #[test]
@@ -124,13 +131,24 @@ fn sgd_on_the_gpu_follows_sgd_on_the_cpu() {
     let mut gpu_losses = vec![];
     for _ in 0..30 {
         let out = dev.download(&sgd_step(&dev, &weights, &gx, &gy, lr)); // one command buffer a step
-        let mse = out.to_vec().iter().zip(y.to_vec()).map(|(o, t)| ((o - t) as f64).powi(2)).sum::<f64>() / out.numel() as f64;
+        let mse = out
+            .to_vec()
+            .iter()
+            .zip(y.to_vec())
+            .map(|(o, t)| ((o - t) as f64).powi(2))
+            .sum::<f64>()
+            / out.numel() as f64;
         gpu_losses.push(mse as f32);
     }
     for (s, (c, g)) in cpu_losses.iter().zip(&gpu_losses).enumerate() {
         assert!((c - g).abs() <= 1e-4 * c, "step {s}: CPU {c}, GPU {g}");
     }
-    assert!(gpu_losses[29] < 0.6 * gpu_losses[0], "{} -> {}", gpu_losses[0], gpu_losses[29]);
+    assert!(
+        gpu_losses[29] < 0.6 * gpu_losses[0],
+        "{} -> {}",
+        gpu_losses[0],
+        gpu_losses[29]
+    );
     // And the weights after 30 steps agree too.
     for (cpu, gpu) in ps.iter().zip(&weights) {
         for i in 0..4 {

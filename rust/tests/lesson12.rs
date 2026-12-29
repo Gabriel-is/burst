@@ -113,14 +113,22 @@ fn rounding_matches_a_brute_force_nearest_search() {
         } else {
             // Concentrate half on fp16's range, where its subnormals and overflow live.
             let e = (rng.next_u64() % 44) as i32 - 27;
-            (rng.uniform() as f32 + 1.0) * p2(e) * if rng.next_u64() % 2 == 0 { 1.0 } else { -1.0 }
+            (rng.uniform() as f32 + 1.0) * p2(e) * if rng.next_u64().is_multiple_of(2) { 1.0 } else { -1.0 }
         };
         if x.is_nan() {
             continue;
         }
         let (want16, wantb) = (brute_nearest(x, &fp16, fp16_over), brute_nearest(x, &bf16, bf16_over));
-        assert_eq!(Format::Fp16.round(x).to_bits() & 0x7FFF_FFFF, want16.to_bits() & 0x7FFF_FFFF, "fp16 of {x:e}");
-        assert_eq!(Format::Bf16.round(x).to_bits() & 0x7FFF_FFFF, wantb.to_bits() & 0x7FFF_FFFF, "bf16 of {x:e}");
+        assert_eq!(
+            Format::Fp16.round(x).to_bits() & 0x7FFF_FFFF,
+            want16.to_bits() & 0x7FFF_FFFF,
+            "fp16 of {x:e}"
+        );
+        assert_eq!(
+            Format::Bf16.round(x).to_bits() & 0x7FFF_FFFF,
+            wantb.to_bits() & 0x7FFF_FFFF,
+            "bf16 of {x:e}"
+        );
     }
 }
 
@@ -133,7 +141,10 @@ fn cast_rounds_forward_and_rounds_the_gradient_backward() {
     (&y * &k).sum().backward();
     // The gradients arriving at the cast are k: 1e-8 underflows to 0, 1 + 2^-12 rounds to 1.
     assert_eq!(x.grad().unwrap().to_vec(), vec![0.0, 1.0]);
-    assert_eq!(round_to(&Tensor::from_vec(vec![0.1], &[1]), Format::Bf16).to_vec(), vec![bf16_to_f32(0x3DCD)]);
+    assert_eq!(
+        round_to(&Tensor::from_vec(vec![0.1], &[1]), Format::Bf16).to_vec(),
+        vec![bf16_to_f32(0x3DCD)]
+    );
 }
 
 #[test]
@@ -141,10 +152,24 @@ fn bf16_weights_lose_small_updates_and_a_master_copy_keeps_them() {
     let f32_run = spiral_storage_run(Storage::F32, 1e-3, 1000, 42);
     let bf16 = spiral_storage_run(Storage::Bf16, 1e-3, 1000, 42);
     let master = spiral_storage_run(Storage::Bf16Master, 1e-3, 1000, 42);
-    assert!(bf16.vanished > 0.8, "only {:.1}% of updates vanished", 100.0 * bf16.vanished);
+    assert!(
+        bf16.vanished > 0.8,
+        "only {:.1}% of updates vanished",
+        100.0 * bf16.vanished
+    );
     assert_eq!(master.vanished, 0.0);
-    assert!(bf16.loss > 2.0 * master.loss, "bf16 {} vs master {}", bf16.loss, master.loss);
-    assert!((master.loss - f32_run.loss).abs() < 0.1 * f32_run.loss, "master {} vs f32 {}", master.loss, f32_run.loss);
+    assert!(
+        bf16.loss > 2.0 * master.loss,
+        "bf16 {} vs master {}",
+        bf16.loss,
+        master.loss
+    );
+    assert!(
+        (master.loss - f32_run.loss).abs() < 0.1 * f32_run.loss,
+        "master {} vs f32 {}",
+        master.loss,
+        f32_run.loss
+    );
 }
 
 #[test]
@@ -155,6 +180,11 @@ fn fp16_gradients_underflow_and_loss_scaling_rescues_them() {
     let f32_run = spiral_amp_run(false, Scaling::None, 3e-6, 1e-2, 300, 42);
     assert_eq!(plain.flushed, 1.0, "every gradient should have underflowed");
     assert!(plain.accuracy < 0.5, "it learned anyway: {}", plain.accuracy);
-    assert!(scaled.flushed < 0.1 && scaled.accuracy > 0.95, "scaled: {:.3} flushed, {} right", scaled.flushed, scaled.accuracy);
+    assert!(
+        scaled.flushed < 0.1 && scaled.accuracy > 0.95,
+        "scaled: {:.3} flushed, {} right",
+        scaled.flushed,
+        scaled.accuracy
+    );
     assert!(f32_run.accuracy > 0.95);
 }
