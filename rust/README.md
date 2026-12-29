@@ -1228,7 +1228,7 @@ cargo test --release --test determinism          # the same promises, as tests
 | Source | Status | Why |
 |---|---|---|
 | RNG | **pinned** | `src/rng.rs` is a seeded xorshift64\*: same seed, same stream, every machine and every version. PyTorch's `manual_seed` aims at this but doesn't promise it across devices or releases. |
-| Thread count | **safe by construction** | The CPU kernel gives each output row to exactly one thread, which sums it in index order (lesson 7). Splitting *rows* between threads cannot change any row's sum. `determinism::pin_threads` fixes the count anyway, so the partition is reproducible too and a divergence can never be blamed on the core count. |
+| Thread count | **safe by construction** | The CPU kernel gives each output row to exactly one thread, which sums it in index order (lesson 7). Splitting *rows* between threads cannot change any row's sum. `determinism::enter` pins the count anyway, so the partition is reproducible too and a divergence can never be blamed on the core count. |
 | GPU reduction order | **safe by construction** | The Metal kernels accumulate each output element in one thread, over tiles taken in order. No atomics, no cross-thread sum splitting, so nothing for the scheduler to change. This is the thing most GPU stacks don't give you. |
 | Device chosen by size | **refused** | `device::use_gpu(min_work)` sends matmuls of at least `min_work` multiply-adds to the GPU and leaves smaller ones on the CPU. The two kernels group their sums differently, so **changing a batch size can move a matmul across that line and silently change the answer.** In deterministic mode any threshold but "all" (`0`) or "none" (`usize::MAX`) is refused. |
 | Silent GPU fallback | **refused** | If a Metal call failed, `device::bmm` fell back to the CPU kernel and returned CPU bits from what the caller believed was a GPU run, with nothing said. That is the worst kind of divergence, because the run looks fine. In deterministic mode it stops instead. |
@@ -1260,7 +1260,16 @@ or failed.
 | GPU matmul at k=100 vs padded to k=128 | no, measured | yes | 0 (identical) | nothing, and it measured identical: the Metal kernel accumulates its k-tiles in order too |
 | CPU kernel vs Metal kernel | no, measured | no | 1.907e-6 | nothing; different grouping. Do not compare a CPU run to a GPU run bit for bit |
 
-Three of those are worth reading twice.
+Four of those are worth reading twice.
+
+**The thread check has to be big enough to use threads**, and the first version of it was not.
+The CPU kernels run single-threaded below `kernels::PARALLEL_WORK` (2^18 multiply-adds), so a
+small model compares single-threaded against single-threaded and *cannot fail* however broken a
+kernel is — a check that proves nothing while printing "must be exact: yes". It now uses a model
+whose matmuls clear that threshold, and `kernels::take_widest_split` reports whether work really
+was split, so the check reports itself as **skipped** rather than passed if it was not. Two tests
+hold that in place: one asserts the big model does parallelise, and its control asserts the small
+one does not, so the size was chosen for a measured reason rather than an arbitrary one.
 
 **Adding rows below yours does not change yours.** The CPU kernel takes four rows at a time and
 walks the reduction in the same order whatever the row count is, so the first four rows of a
@@ -1288,15 +1297,24 @@ Apple M6 with 12 cores (`cargo run --release --example determinism -- 60`):
 
 | mode | seconds | x ordinary |
 |---|---|---|
-| ordinary | 0.002073 | 1.000 |
-| deterministic | 0.002062 | 0.995 |
-| ordinary, measured again (the control) | 0.002049 | 0.988 |
+| ordinary | 0.002117 | 1.000 |
+| deterministic | 0.002063 | 0.974 |
+| ordinary, measured again (the control) | 0.002079 | 0.982 |
 
-The third row is the control: ordinary mode measured twice, changing nothing. Its distance from
-1.000 is the run-to-run noise on the machine — 1.2% in that run — and the deterministic-mode
-difference is 0.5%, which is smaller than the noise it would have to beat to mean anything. **What was measured is "no cost to the
-precision of this measurement", not "no cost".** The example prints that comparison itself and
-says which of the two it found, so the claim can't drift from the number.
+**The noise floor is the thing to read first.** Across all 120 ordinary-mode runs the slowest and
+the fastest differ by **13.7%**. Deterministic mode came out at 0.974x — *faster*, which it
+cannot actually be, which is the clearest possible demonstration that a difference of a few
+percent on this machine means nothing at all.
+
+So the honest statement is **"no cost, to the precision this measurement has"** — not "no cost".
+The example works that out from its own numbers and prints the conclusion, with three rules it
+applies rather than a sentence that was typed once: a ratio at or below 1.0 is never reported as
+a negative cost (a mode that adds no arithmetic cannot make things faster); the noise band comes
+from the measured spread across every ordinary run, not from comparing two best-of-N minima,
+because minima cluster tightly and comparing them understates the spread badly; and only a
+difference outside that band is called a cost. An earlier version of this got it wrong in exactly
+that way, reporting "deterministic mode really is costing -2.1%, and that wants explaining" — a
+negative cost, declared significant. There is a test for each of the three rules now.
 
 What it costs in **options** is real, though, and is the actual price: you cannot mix devices by
 size, and you cannot let a failed GPU call quietly become a CPU one.

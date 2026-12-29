@@ -19,7 +19,7 @@
 //! | RNG | **pinned already** | [`crate::rng::Rng`] is a seeded xorshift; same seed, same stream, every machine. |
 //! | Thread count | **safe by construction** | The CPU kernel gives each output row to exactly one thread, which sums it in index order ([`crate::kernels`]). Splitting rows between threads cannot change any row's sum. [`pin_threads`] fixes the count anyway, so the partition itself is reproducible. |
 //! | GPU reduction order | **safe by construction** | The Metal kernels accumulate each output element in one thread, over tiles in a fixed order. No atomics, no cross-thread sum splitting, so no scheduler dependence. |
-//! | Shape | **cannot be pinned** | [`crate::tensor::pairwise_sum`] groups by halves, so a sum of 1,000 numbers is grouped differently from a sum of 1,024. GPU matmul walks tiles whose count depends on `k`. Padding a batch changes the bits of every row in it. Measure it ([`Report::shape_divergence`]); do not expect it to be zero. |
+//! | Shape | **cannot be pinned** | [`crate::tensor::pairwise_sum`] groups by halves, so a sum of 1,000 numbers is grouped differently from a sum of 1,024. GPU matmul walks tiles whose count depends on `k`. Padding a batch changes the bits of every row in it. Measure it (see [`audit`]); do not expect it to be zero. |
 //! | CPU vs GPU | **cannot be pinned** | Different grouping, so different rounding. Pick one and stay on it for a given experiment. |
 //! | Device chosen by size | **refused in deterministic mode** | [`crate::device::use_gpu`] takes a `min_work` threshold, so a matmul above it lands on the GPU and one below it on the CPU — in the same model, with no signal. Change the batch size and a matmul can cross the line and quietly change device, and therefore bits. Deterministic mode rejects any threshold but "all" or "none". |
 //! | Silent GPU fallback | **refused in deterministic mode** | If a Metal call fails, [`crate::device::bmm`] falls back to the CPU kernel and returns CPU bits with no warning. Deterministic mode makes that a panic instead of a silent divergence. |
@@ -41,8 +41,9 @@
 //! Deterministic mode as defined here costs **nothing in arithmetic**: it does not add a slower
 //! kernel or a serialising barrier, because burst's kernels were already written to accumulate
 //! in a fixed order. It costs **options**: you cannot mix devices by size, and you cannot let a
-//! failed GPU call quietly become a CPU one. The measured figure is in `BENCHMARKS.md`; run
-//! `cargo run --release --example determinism` to reproduce it on your machine.
+//! failed GPU call quietly become a CPU one. The measured figure is in `rust/README.md`, beside the command
+//! that produced it: run `cargo run --release --example determinism` to reproduce it on your
+//! own machine.
 //!
 //! The honest caveat is that this is a guarantee about *burst*. It is not a guarantee that two
 //! different shapes agree, or that the CPU and the GPU agree. Those two are measured rather
@@ -59,12 +60,26 @@ use std::cell::Cell;
 pub struct Digest(pub u64);
 
 impl Digest {
+    /// FNV-1a's offset basis and prime. These are **the** constants, not constants that happen
+    /// to work: [`crate::trace::fnv64`] already had them, so a test pins these two against that
+    /// function rather than trusting that they were typed correctly. (They were not, the first
+    /// time — `PRIME` had an extra zero nibble, which still mixes but is not FNV.)
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x1000_0000_01b3;
+    const PRIME: u64 = 0x100_0000_01b3;
 
+    /// The same function as [`crate::trace::fnv64`], and literally so: there is one
+    /// implementation, in `trace`, because two copies of a hash is two chances to mistype a
+    /// constant.
     pub fn of_bytes(bytes: &[u8]) -> Digest {
-        let mut h = Digest::OFFSET;
-        for &b in bytes {
+        Digest(crate::trace::fnv64(bytes))
+    }
+
+    /// Add more bytes to a digest already in progress. FNV-1a is a rolling hash, so digesting
+    /// a stream in pieces gives the same answer as digesting it whole — which is what lets a
+    /// big tensor be folded in without building a byte buffer for it.
+    fn feed(self, bytes: impl IntoIterator<Item = u8>) -> Digest {
+        let mut h = self.0;
+        for b in bytes {
             h ^= b as u64;
             h = h.wrapping_mul(Digest::PRIME);
         }
@@ -75,24 +90,12 @@ impl Digest {
     /// same slice. NaN hashes as whatever NaN it is, which is the behaviour we want here:
     /// a run that produced a different NaN produced a different run.
     pub fn of_f32(xs: &[f32]) -> Digest {
-        let mut h = Digest::OFFSET;
-        for x in xs {
-            for b in x.to_bits().to_le_bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(Digest::PRIME);
-            }
-        }
-        Digest(h)
+        Digest(Digest::OFFSET).feed(xs.iter().flat_map(|x| x.to_bits().to_le_bytes()))
     }
 
     /// Fold another digest in, so a model's digest is its parameters' digests in order.
     pub fn chain(self, other: Digest) -> Digest {
-        let mut h = self.0;
-        for b in other.0.to_le_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(Digest::PRIME);
-        }
-        Digest(h)
+        self.feed(other.0.to_le_bytes())
     }
 }
 
@@ -119,20 +122,51 @@ pub fn is_on() -> bool {
 }
 
 /// While this lives, this thread is in deterministic mode. Dropping it puts back whatever was
-/// set before, so scopes nest.
+/// set before — both the mode and the thread pin — so scopes nest.
 pub struct Deterministic {
     before: bool,
+    before_threads: Option<usize>,
 }
 
 impl Drop for Deterministic {
     fn drop(&mut self) {
         ON.with(|c| c.set(self.before));
+        THREADS.with(|c| c.set(self.before_threads));
     }
 }
 
 /// Turn deterministic mode on for this thread until the guard is dropped.
+///
+/// This **also pins the thread count**, to however many cores the machine reports now. Pinning
+/// is part of what the mode means, so it should not be a second call that can be forgotten; and
+/// pinning to the current machine's count rather than to 1 means entering the mode does not
+/// quietly make everything single-threaded. Pass your own count to [`pin_threads`] afterwards if
+/// you want a specific one — the guard restores whatever was set before it, not what it set.
 pub fn enter() -> Deterministic {
-    Deterministic { before: ON.with(|c| c.replace(true)) }
+    let before = ON.with(|c| c.replace(true));
+    let before_threads = THREADS.with(|c| {
+        c.replace(Some(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)))
+    });
+    Deterministic { before, before_threads }
+}
+
+/// Pin the thread count for as long as the returned guard lives, then put back whatever was
+/// set before. Prefer this to a bare [`pin_threads`] pair: resetting to `None` by hand throws
+/// away a caller's pin, which is how a nested measurement silently stops measuring what it
+/// meant to.
+pub fn pin_threads_scoped(n: Option<usize>) -> PinnedThreads {
+    PinnedThreads { before: THREADS.with(|c| c.replace(n.map(|n| n.max(1)))) }
+}
+
+/// The guard from [`pin_threads_scoped`].
+pub struct PinnedThreads {
+    before: Option<usize>,
+}
+
+impl Drop for PinnedThreads {
+    fn drop(&mut self) {
+        THREADS.with(|c| c.set(self.before));
+    }
 }
 
 /// Fix how many threads the CPU kernels split work between, instead of asking the machine how
@@ -207,6 +241,49 @@ mod tests {
             assert!(is_on(), "the inner guard dropping must not turn the outer one off");
         }
         assert!(!is_on());
+    }
+
+    #[test]
+    fn the_digest_is_the_same_fnv_the_tracer_uses() {
+        // The constants are not "constants that work", they are FNV-1a's. trace::fnv64 has its
+        // own by-hand test against known vectors, so pinning to it pins both. This test exists
+        // because the first version of PRIME had an extra zero nibble: it still mixed, so
+        // nothing failed, and the doc comment claiming FNV-1a was quietly wrong.
+        for case in [b"".as_slice(), b"a", b"burst", b"the quick brown fox"] {
+            assert_eq!(Digest::of_bytes(case).0, crate::trace::fnv64(case), "{case:?}");
+        }
+        assert_eq!(Digest::PRIME, 0x100_0000_01b3, "FNV-1a 64-bit prime");
+        assert_eq!(Digest::OFFSET, 0xcbf2_9ce4_8422_2325, "FNV-1a 64-bit offset basis");
+    }
+
+    #[test]
+    fn digesting_floats_is_digesting_their_bytes() {
+        let xs = [1.0f32, -2.5, 0.0, -0.0, f32::INFINITY];
+        let bytes: Vec<u8> = xs.iter().flat_map(|x| x.to_bits().to_le_bytes()).collect();
+        assert_eq!(Digest::of_f32(&xs), Digest::of_bytes(&bytes));
+    }
+
+    #[test]
+    fn entering_deterministic_mode_pins_the_threads_as_advertised() {
+        assert_eq!(pinned_threads(), None);
+        {
+            let _d = enter();
+            assert!(pinned_threads().is_some(), "enter() is documented as pinning the thread count");
+        }
+        assert_eq!(pinned_threads(), None, "and it must put back what it found");
+    }
+
+    #[test]
+    fn a_scoped_pin_restores_the_one_it_replaced() {
+        // The bare pin_threads(Some(n)) / pin_threads(None) pair throws away a caller's pin,
+        // which is how a nested measurement silently stops measuring what it meant to.
+        let _outer = pin_threads_scoped(Some(4));
+        assert_eq!(pinned_threads(), Some(4));
+        {
+            let _inner = pin_threads_scoped(Some(9));
+            assert_eq!(pinned_threads(), Some(9));
+        }
+        assert_eq!(pinned_threads(), Some(4), "the inner scope clobbered the outer pin");
     }
 
     #[test]

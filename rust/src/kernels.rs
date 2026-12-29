@@ -22,8 +22,23 @@ use std::thread;
 /// Below this many multiply-adds, starting threads costs more than it saves.
 const PARALLEL_WORK: usize = 1 << 18;
 
+thread_local! {
+    /// The largest number of threads any kernel on this thread has actually split work between
+    /// since [`take_widest_split`]. A determinism check that claims to compare 1 thread against
+    /// many has to be able to prove it ran multithreaded at all — otherwise it compares
+    /// single-threaded against single-threaded and cannot fail.
+    static WIDEST_SPLIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The widest split used since the last call, then reset to 0. `1` means every kernel ran on one
+/// thread; `0` means no kernel ran at all.
+pub fn take_widest_split() -> usize {
+    WIDEST_SPLIT.with(|c| c.replace(0))
+}
+
 fn threads_for(work: usize, max_split: usize) -> usize {
     if work < PARALLEL_WORK {
+        WIDEST_SPLIT.with(|c| c.set(c.get().max(1)));
         return 1;
     }
     // A pinned count (see [`crate::determinism::pin_threads`]) wins over asking the machine, so
@@ -32,7 +47,9 @@ fn threads_for(work: usize, max_split: usize) -> usize {
     // pinning it means a divergence can never be blamed on the core count.
     let cores = crate::determinism::pinned_threads()
         .unwrap_or_else(|| thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
-    cores.min(max_split).max(1)
+    let threads = cores.min(max_split).max(1);
+    WIDEST_SPLIT.with(|c| c.set(c.get().max(threads)));
+    threads
 }
 
 /// The lesson 1 triple loop, on slices, for comparison. Loop order i, j, p: the inner loop

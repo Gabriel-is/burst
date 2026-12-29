@@ -89,8 +89,27 @@ pub struct Report {
 
 impl Report {
     /// True when every check that had to be bit-identical was.
+    ///
+    /// A *skipped* exact check does not make this false — there was nothing to find out — but it
+    /// does not make it true either, so read [`Report::skipped_exact`] beside it. Saying "every
+    /// check passed" on a machine where two of them never ran is how a gate stops being a gate.
     pub fn sound(&self) -> bool {
         self.checks.iter().all(Check::passed)
+    }
+
+    /// The exact checks that could not run here, and why. On a machine with no GPU this is the
+    /// two GPU ones.
+    pub fn skipped_exact(&self) -> Vec<(&str, &str)> {
+        self.checks
+            .iter()
+            .filter(|c| c.must_be_exact)
+            .filter_map(|c| c.skipped.as_deref().map(|why| (c.name, why)))
+            .collect()
+    }
+
+    /// How many checks that had to be bit-identical actually ran.
+    pub fn exact_that_ran(&self) -> usize {
+        self.checks.iter().filter(|c| c.must_be_exact && c.skipped.is_none()).count()
     }
 
     pub fn get(&self, name: &str) -> Option<&Check> {
@@ -112,10 +131,13 @@ impl Report {
                 (None, Some(false)) => "no".into(),
                 (None, None) => "-".into(),
             };
-            let div = match c.divergence {
-                Some(d) if d == 0.0 => "0 (identical)".to_string(),
-                Some(d) => format!("{d:.3e}"),
-                None => "-".into(),
+            // Label from `bitwise_equal`, not from the size of the difference: a difference of
+            // 0.0 between two different bit patterns is not "identical".
+            let div = match (c.divergence, c.bitwise_equal) {
+                (Some(_), Some(true)) => "0 (identical)".to_string(),
+                (Some(d), _) if d.is_nan() => "differs, but not by an amount (NaN or signed zero)".into(),
+                (Some(d), _) => format!("{d:.3e}"),
+                (None, _) => "-".into(),
             };
             s.push_str(&format!(
                 "| {} | {} | {} | {} | {} |\n",
@@ -131,10 +153,31 @@ impl Report {
 }
 
 /// Largest absolute difference between two slices, and whether every bit matched.
+///
+/// The difference is **NaN** when the two disagree in a way a subtraction cannot measure: one
+/// side NaN and the other not, or two bit-patterns that subtract to zero but are not the same
+/// bits (+0.0 against -0.0). Reporting 0.0 for those would say "identical" about a run that
+/// was not, which is the one thing this function must not do.
 pub fn compare(a: &[f32], b: &[f32]) -> (bool, f32) {
     assert_eq!(a.len(), b.len(), "comparing {} numbers with {}", a.len(), b.len());
     let exact = Digest::of_f32(a) == Digest::of_f32(b);
-    let worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    let mut worst = 0.0f32;
+    let mut unmeasurable = false;
+    for (x, y) in a.iter().zip(b) {
+        if x.to_bits() == y.to_bits() {
+            continue;
+        }
+        let d = (x - y).abs();
+        if d.is_nan() || d == 0.0 {
+            // Different bits, no difference a subtraction can see.
+            unmeasurable = true;
+        } else {
+            worst = worst.max(d);
+        }
+    }
+    if unmeasurable && worst == 0.0 {
+        return (exact, f32::NAN);
+    }
     (exact, worst)
 }
 
@@ -145,6 +188,18 @@ fn reference(seed: u64, batch: usize, len: usize) -> (Gpt, Vec<usize>, Vec<usize
     let cfg = Config { vocab: 17, ctx: 16, width: 32, layers: 2, heads: 4, tied: true };
     let model = Gpt::new(cfg, &mut rng);
     let n = batch * len;
+    let ids: Vec<usize> = (0..n).map(|_| (rng.next_u64() % 17) as usize).collect();
+    let targets: Vec<usize> = (0..n).map(|_| (rng.next_u64() % 17) as usize).collect();
+    (model, ids, targets)
+}
+
+/// A model big enough that its matmuls clear `kernels::PARALLEL_WORK` and the CPU kernels
+/// really do split work between threads. 16 x 32 tokens at width 128.
+fn big_reference(seed: u64) -> (Gpt, Vec<usize>, Vec<usize>) {
+    let mut rng = Rng::new(seed);
+    let cfg = Config { vocab: 17, ctx: 32, width: 128, layers: 2, heads: 4, tied: true };
+    let model = Gpt::new(cfg, &mut rng);
+    let n = 16 * 32;
     let ids: Vec<usize> = (0..n).map(|_| (rng.next_u64() % 17) as usize).collect();
     let targets: Vec<usize> = (0..n).map(|_| (rng.next_u64() % 17) as usize).collect();
     (model, ids, targets)
@@ -203,20 +258,43 @@ pub fn fresh_build_repeats() -> Check {
 
 /// One thread against many. Must be bit-identical: each output row is summed by exactly one
 /// thread, in index order, so the partition cannot change any row's answer.
+///
+/// This check has to be **big enough to actually use threads.** The CPU kernels run
+/// single-threaded below `kernels::PARALLEL_WORK` (2^18 multiply-adds), so a small model
+/// compares single-threaded against single-threaded and cannot fail however broken the kernels
+/// are. So it uses a model whose matmuls clear that threshold, and then checks with
+/// [`crate::kernels::take_widest_split`] that work really was split — if it was not, the check
+/// reports itself as skipped rather than quietly passing.
 pub fn threads_change_nothing() -> Check {
-    let (model, ids, targets) = reference(2, 4, 8);
-    determinism::pin_threads(Some(1));
-    let one = forward_backward(&model, &ids, &targets, 4, 8);
-    determinism::pin_threads(Some(16));
-    let many = forward_backward(&model, &ids, &targets, 4, 8);
-    determinism::pin_threads(None);
+    const NAME: &str = "1 thread vs 16 threads";
+    const MATTERS: &str = "a kernel is splitting a sum across threads, so the answer depends on the scheduler";
+    // Width 128 and 16 x 32 tokens: the qkv matmul alone is 512 x 128 x 384 = 25M multiply-adds,
+    // comfortably past the threshold.
+    let (model, ids, targets) = big_reference(2);
+
+    let _pin = determinism::pin_threads_scoped(Some(1));
+    crate::kernels::take_widest_split();
+    let one = forward_backward(&model, &ids, &targets, 16, 32);
+    let split_at_one = crate::kernels::take_widest_split();
+
+    let _pin = determinism::pin_threads_scoped(Some(16));
+    let many = forward_backward(&model, &ids, &targets, 16, 32);
+    let split_at_many = crate::kernels::take_widest_split();
+
+    if split_at_many <= 1 {
+        return Check::skipped(
+            NAME,
+            MATTERS,
+            true,
+            format!(
+                "nothing ran multithreaded (widest split was {split_at_many} at 16 threads, \
+                 {split_at_one} at 1), so this check would compare single-threaded against \
+                 single-threaded and could not fail"
+            ),
+        );
+    }
     let (exact, worst) = compare(&one, &many);
-    Check::exact(
-        "1 thread vs 16 threads",
-        "a kernel is splitting a sum across threads, so the answer depends on the scheduler",
-        exact,
-        worst,
-    )
+    Check::exact(NAME, MATTERS, exact, worst)
 }
 
 /// The same rows, computed on their own and as the first few of a much taller batch. This is
@@ -373,18 +451,25 @@ pub fn rng_repeats() -> Check {
     )
 }
 
-/// What one timing measurement cost, in seconds: best of `reps`, which is the run least
-/// interfered with by other work on the machine.
+/// What one timing measurement cost, in seconds.
+///
+/// `off`, `on` and `off_again` are each the **best** of `reps` runs — the run least interfered
+/// with by other work on the machine. `off_spread` is what the noise actually is, and it is a
+/// separate number because best-of-N minima cluster tightly: comparing two minima
+/// systematically *understates* the spread, so an ordinary fluctuation looks like a result.
+/// That is not hypothetical — it is the mistake the first version of this made, which reported
+/// deterministic mode as "costing -2.1%, and that wants explaining".
 #[derive(Clone, Copy, Debug)]
 pub struct Cost {
-    /// Ordinary mode.
+    /// Ordinary mode, best of `reps`.
     pub off: f64,
-    /// Deterministic mode.
+    /// Deterministic mode, best of `reps`.
     pub on: f64,
-    /// Ordinary mode again, measured a second time. Its ratio to `off` is the **noise floor**:
-    /// the spread you get from changing nothing at all. A claim that deterministic mode costs
-    /// nothing is only worth anything next to this number.
+    /// Ordinary mode again, best of `reps`. The control: nothing was changed.
     pub off_again: f64,
+    /// `(slowest - fastest) / fastest` over every ordinary-mode run. **This is the noise floor**:
+    /// what the machine does when nothing at all is different.
+    pub off_spread: f64,
 }
 
 impl Cost {
@@ -393,20 +478,52 @@ impl Cost {
         self.on / self.off
     }
 
-    /// Ordinary mode as a multiple of itself, measured twice: the noise floor.
-    pub fn noise_ratio(&self) -> f64 {
+    /// Ordinary mode as a multiple of itself, measured twice.
+    pub fn control_ratio(&self) -> f64 {
         self.off_again / self.off
     }
 
-    /// Is the deterministic-mode difference smaller than the run-to-run noise? If so the honest
-    /// statement is "no cost was measurable", not "no cost".
-    pub fn within_noise(&self) -> bool {
-        (self.ratio() - 1.0).abs() <= (self.noise_ratio() - 1.0).abs().max(0.01)
+    /// How wide a difference has to be before it means anything: the measured spread of
+    /// ordinary mode, never treated as narrower than 1%.
+    pub fn noise_band(&self) -> f64 {
+        self.off_spread.max(0.01)
+    }
+
+    /// Did deterministic mode measure *slower* by more than the noise? Only this counts as a
+    /// cost. A ratio at or below 1.0 is not a negative cost — it is a mode that did not measure
+    /// slower, and "it went faster" is not a thing this change can do.
+    pub fn measured_a_cost(&self) -> bool {
+        self.ratio() - 1.0 > self.noise_band()
+    }
+
+    /// The honest one-line reading of the numbers.
+    pub fn verdict(&self) -> String {
+        let band = self.noise_band() * 100.0;
+        if self.measured_a_cost() {
+            format!(
+                "deterministic mode measured {:.1}% slower, which is outside the {band:.1}% noise band. \
+                 That is a real cost and wants explaining.",
+                (self.ratio() - 1.0) * 100.0
+            )
+        } else if self.ratio() <= 1.0 {
+            format!(
+                "deterministic mode measured no slower than ordinary ({:.3}x). Ordinary mode varies by \
+                 {band:.1}% run to run on its own, so the honest reading is: no cost, to the precision \
+                 this measurement has.",
+                self.ratio()
+            )
+        } else {
+            format!(
+                "deterministic mode measured {:.1}% slower, inside the {band:.1}% noise band. The honest \
+                 reading is: no cost, to the precision this measurement has — not 'no cost' full stop.",
+                (self.ratio() - 1.0) * 100.0
+            )
+        }
     }
 }
 
 /// Time the reference computation in ordinary mode, in deterministic mode, and in ordinary mode
-/// again. The third one is the control.
+/// again, keeping every ordinary-mode time so the noise can be measured rather than guessed.
 pub fn measure_cost(reps: usize) -> Cost {
     let (model, ids, targets) = reference(7, 8, 16);
     let once = || {
@@ -414,19 +531,27 @@ pub fn measure_cost(reps: usize) -> Cost {
         std::hint::black_box(forward_backward(&model, &ids, &targets, 8, 16));
         start.elapsed().as_secs_f64()
     };
-    let best = |reps: usize| (0..reps).map(|_| once()).fold(f64::INFINITY, f64::min);
+    let all = |reps: usize| (0..reps).map(|_| once()).collect::<Vec<f64>>();
+    let best = |xs: &[f64]| xs.iter().copied().fold(f64::INFINITY, f64::min);
+    let worst = |xs: &[f64]| xs.iter().copied().fold(0.0f64, f64::max);
+
     // Warm up, so the first timed run is not paying for cold caches.
     once();
-    let off = best(reps);
+    let first = all(reps);
     let on = {
-        let _d = determinism::enter();
-        determinism::pin_threads(Some(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)));
-        let t = best(reps);
-        determinism::pin_threads(None);
-        t
+        let _d = determinism::enter(); // this pins the threads too
+        best(&all(reps))
     };
-    let off_again = best(reps);
-    Cost { off, on, off_again }
+    let second = all(reps);
+
+    let ordinary: Vec<f64> = first.iter().chain(&second).copied().collect();
+    let off = best(&first);
+    Cost {
+        off,
+        on,
+        off_again: best(&second),
+        off_spread: (worst(&ordinary) - best(&ordinary)) / best(&ordinary),
+    }
 }
 
 /// Every check, plus the measured cost of deterministic mode.
@@ -470,7 +595,87 @@ mod tests {
     #[test]
     fn thread_count_does_not_change_a_single_bit() {
         let c = threads_change_nothing();
+        assert!(
+            c.skipped.is_none(),
+            "the thread check skipped itself, so it proved nothing: {:?}",
+            c.skipped
+        );
         assert_eq!(c.bitwise_equal, Some(true), "largest difference {:?}", c.divergence);
+    }
+
+    #[test]
+    fn the_thread_check_is_big_enough_to_actually_use_threads() {
+        // Without this, `threads_change_nothing` silently compares single-threaded against
+        // single-threaded: every matmul in a small model is under kernels::PARALLEL_WORK, so
+        // threads_for returns 1 on both legs and the check cannot fail however broken a kernel
+        // is. That is exactly what the first version of it did.
+        let (model, ids, targets) = big_reference(2);
+        let _pin = determinism::pin_threads_scoped(Some(8));
+        crate::kernels::take_widest_split();
+        forward_backward(&model, &ids, &targets, 16, 32);
+        let widest = crate::kernels::take_widest_split();
+        assert!(widest > 1, "nothing was split between threads (widest split {widest})");
+    }
+
+    #[test]
+    fn a_small_model_would_not_have_been_big_enough() {
+        // The control for the test above: proof that the size matters and was not chosen
+        // arbitrarily. The old reference model never parallelises at all.
+        let (model, ids, targets) = reference(2, 4, 8);
+        let _pin = determinism::pin_threads_scoped(Some(8));
+        crate::kernels::take_widest_split();
+        forward_backward(&model, &ids, &targets, 4, 8);
+        assert_eq!(
+            crate::kernels::take_widest_split(),
+            1,
+            "the small model now parallelises, so the big one is no longer needed"
+        );
+    }
+
+    #[test]
+    fn compare_does_not_call_different_bits_identical() {
+        // +0.0 and -0.0 subtract to 0.0 and are not the same bits. Reporting "0 (identical)"
+        // for that pair would say a run matched when it did not.
+        let (exact, worst) = compare(&[0.0], &[-0.0]);
+        assert!(!exact);
+        assert!(worst.is_nan(), "a difference a subtraction cannot see must not read as 0.0");
+
+        let (exact, worst) = compare(&[f32::NAN], &[1.0]);
+        assert!(!exact);
+        assert!(worst.is_nan());
+
+        // And a plain numeric difference still reports its size.
+        let (exact, worst) = compare(&[1.0, 2.0], &[1.0, 2.5]);
+        assert!(!exact);
+        assert!((worst - 0.5).abs() < 1e-7);
+    }
+
+    #[test]
+    fn a_negative_measured_cost_is_never_called_a_cost() {
+        // The bug this replaced: a ratio under 1.0 was declared "outside the noise" and printed
+        // as "costing -2.1%, and that wants explaining".
+        let faster = Cost { off: 1.0, on: 0.9, off_again: 1.0, off_spread: 0.001 };
+        assert!(!faster.measured_a_cost());
+        assert!(faster.verdict().contains("no slower"), "{}", faster.verdict());
+        assert!(!faster.verdict().contains('-'), "a negative percentage: {}", faster.verdict());
+
+        // A real cost, well outside a small noise band, is still reported as one.
+        let slower = Cost { off: 1.0, on: 1.5, off_again: 1.0, off_spread: 0.01 };
+        assert!(slower.measured_a_cost());
+        assert!(slower.verdict().contains("real cost"), "{}", slower.verdict());
+
+        // Inside the measured noise band: not a cost.
+        let noisy = Cost { off: 1.0, on: 1.05, off_again: 1.0, off_spread: 0.20 };
+        assert!(!noisy.measured_a_cost());
+        assert!(noisy.verdict().contains("no cost, to the precision"), "{}", noisy.verdict());
+    }
+
+    #[test]
+    fn a_skipped_exact_check_is_reported_as_unknown_not_as_a_pass() {
+        let report = run(0);
+        // On a machine with a GPU nothing is skipped; without one, two are. Either way the
+        // report must be able to say which, rather than counting them as passed.
+        assert_eq!(report.exact_that_ran() + report.skipped_exact().len(), 5);
     }
 
     #[test]

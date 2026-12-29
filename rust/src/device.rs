@@ -182,9 +182,16 @@ pub(crate) fn bmm(a: &Tensor, b: &Tensor, batch: usize, m: usize, k: usize, n: u
 
     #[allow(unused_mut)]
     let mut out = None;
+    #[allow(unused_mut)]
+    let mut why_not: Option<String> = None;
     #[cfg(target_os = "macos")]
     if on_gpu {
-        out = with_gpu(|g| g.bmm_t(&av, a_t, &bv, b_t, batch, m, k, n)).ok();
+        match with_gpu(|g| g.bmm_t(&av, a_t, &bv, b_t, batch, m, k, n)) {
+            Ok(v) => out = Some(v),
+            // Keep the reason: a refusal that cannot say why Metal failed sends you looking in
+            // the wrong place.
+            Err(e) => why_not = Some(e),
+        }
     }
     let used_gpu = out.is_some();
     if on_gpu && !used_gpu {
@@ -193,7 +200,10 @@ pub(crate) fn bmm(a: &Tensor, b: &Tensor, batch: usize, m: usize, k: usize, n: u
         // worst kind, because the run looks fine. Outside deterministic mode we keep the old
         // behaviour (the point of lessons 13-20 is that the CPU path always works); inside it,
         // stop.
-        crate::determinism::refuse("a Metal call failed and the CPU kernel would answer instead");
+        let reason = why_not.as_deref().unwrap_or("no reason given");
+        crate::determinism::refuse(&format!(
+            "a Metal call failed ({reason}) and the CPU kernel would answer instead"
+        ));
     }
     let out = out.unwrap_or_else(|| {
         // (If a GPU call ever fell through to here, re-gather anything read transposed.)

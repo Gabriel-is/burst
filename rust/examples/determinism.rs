@@ -32,33 +32,40 @@ fn main() {
         println!("|---|---|---|");
         println!("| ordinary | {:.6} | 1.000 |", cost.off);
         println!("| deterministic | {:.6} | {:.3} |", cost.on, cost.ratio());
-        println!("| ordinary, measured again (the control) | {:.6} | {:.3} |", cost.off_again, cost.noise_ratio());
+        println!("| ordinary, measured again (the control) | {:.6} | {:.3} |", cost.off_again, cost.control_ratio());
         println!();
         println!(
-            "Deterministic mode measured {:.3}x the ordinary time. Changing nothing at all and\n\
-             measuring again gave {:.3}x, so the run-to-run noise on this machine is about {:.1}%.",
-            cost.ratio(),
-            cost.noise_ratio(),
-            (cost.noise_ratio() - 1.0).abs() * 100.0
+            "Noise floor: the slowest and fastest of the {} ordinary-mode runs differ by {:.1}%.",
+            reps * 2,
+            cost.off_spread * 100.0
         );
-        if cost.within_noise() {
-            println!("The difference is inside that noise, so what was measured is: no cost, to the");
-            println!("precision this measurement has. Not 'no cost' full stop.");
-        } else {
-            println!("The difference is OUTSIDE that noise: deterministic mode really is costing");
-            println!("{:.1}% here, and that wants explaining.", (cost.ratio() - 1.0) * 100.0);
+        println!("{}", cost.verdict());
+        if !cost.measured_a_cost() {
+            println!(
+                "There is nothing to pay because burst's kernels already accumulate in a fixed\n\
+                 order, so the mode adds no arithmetic: it pins the thread count and refuses the\n\
+                 two things that would diverge silently (a size-dependent device choice, and a\n\
+                 failed GPU call answered by the CPU)."
+            );
         }
-        println!(
-            "The reason there is nothing to pay: burst's kernels already accumulate in a fixed\n\
-             order, so the mode adds no arithmetic. It only pins the thread count and refuses the\n\
-             two things that would diverge silently (a size-dependent device choice, and a failed\n\
-             GPU call answered by the CPU)."
-        );
     }
 
     println!();
+    let skipped = report.skipped_exact();
+    if !skipped.is_empty() {
+        println!("{} check(s) that must be exact could not run here:", skipped.len());
+        for (name, why) in &skipped {
+            println!("  - {name}: {why}");
+        }
+        println!("Those are unknown, not passed. {} of them did run.", report.exact_that_ran());
+        println!();
+    }
     if report.sound() {
-        println!("Every check that had to be bit-identical was.");
+        if skipped.is_empty() {
+            println!("Every check that had to be bit-identical was.");
+        } else {
+            println!("Every check that could run and had to be bit-identical was.");
+        }
     } else {
         println!("FAILED: a check that had to be bit-identical was not.");
         for c in report.checks.iter().filter(|c| !c.passed()) {
