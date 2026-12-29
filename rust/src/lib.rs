@@ -40,6 +40,7 @@
 //! - [`rng`]: a seeded random number generator, so every run is reproducible.
 
 pub mod autograd;
+pub mod bench;
 pub mod compare;
 pub mod data;
 pub mod determinism;
