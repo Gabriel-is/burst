@@ -85,17 +85,35 @@ impl Drop for OnGpu {
 
 /// Send matmuls with at least `min_work` multiply-adds to the GPU (0 = all of them).
 /// Err if there's no GPU; then nothing changes and everything stays on the CPU.
+/// A threshold is "all of them" (0) or "none of them" (`usize::MAX`). Anything in between makes
+/// the device depend on the shape, which makes the bits depend on the shape.
+fn shape_dependent(min_work: usize) -> bool {
+    min_work != 0 && min_work != usize::MAX
+}
+
+/// Why a middling threshold is refused in deterministic mode. One message, because the check
+/// happens in two places and the two must not drift apart.
+fn threshold_complaint(min_work: usize) -> String {
+    format!(
+        "matmuls of at least {min_work} multiply-adds would go to the GPU and smaller ones would \
+         stay on the CPU. The two kernels group their sums differently, so changing a batch size \
+         could move a matmul across that line and silently change the answer. Use use_gpu(0) for \
+         all of them or use_gpu(usize::MAX) for none"
+    )
+}
+
 /// A threshold other than "all of them" or "none of them" makes the device depend on the
 /// shape, which makes the bits depend on the shape. See [`crate::determinism`].
+///
+/// Refused here *and* at the dispatch site in [`bmm`], because the two orders are both real:
+/// entering deterministic mode and then calling `use_gpu(100_000)` is caught here, and calling
+/// `use_gpu(100_000)` and *then* entering deterministic mode is caught there. Only checking
+/// here would leave the second order running with the hazard fully live, which is what an
+/// earlier version of this did.
 pub fn use_gpu(min_work: usize) -> Result<OnGpu, String> {
     gpu_available()?;
-    if min_work != 0 && min_work != usize::MAX {
-        crate::determinism::refuse(&format!(
-            "use_gpu({min_work}) would send matmuls of at least {min_work} multiply-adds to the \
-             GPU and leave smaller ones on the CPU. The two kernels group their sums differently, \
-             so changing a batch size could move a matmul across that line and silently change \
-             the answer. Use use_gpu(0) for all of them or usize::MAX for none"
-        ));
+    if shape_dependent(min_work) {
+        crate::determinism::refuse(&format!("use_gpu({min_work}) is being called: {}", threshold_complaint(min_work)));
     }
     let before = MIN_WORK.with(|c| c.replace(Some(min_work)));
     Ok(OnGpu { before })
@@ -175,7 +193,20 @@ pub fn set_direct_transposes(on: bool) {
 pub(crate) fn bmm(a: &Tensor, b: &Tensor, batch: usize, m: usize, k: usize, n: usize) -> Vec<f32> {
     let start = Instant::now();
     let work = batch * m * k * n;
-    let on_gpu = cfg!(target_os = "macos") && MIN_WORK.with(|c| c.get()).is_some_and(|min| work >= min);
+    let min_work = MIN_WORK.with(|c| c.get());
+    // The authoritative place to catch a shape-dependent device choice: whatever order the
+    // threshold and the deterministic scope were set up in, every matmul comes through here.
+    // `is_on()` is one thread-local read, and the message is only built when it is true, so
+    // nothing is paid for this outside deterministic mode.
+    if crate::determinism::is_on() && min_work.is_some_and(shape_dependent) {
+        let min = min_work.expect("just checked");
+        crate::determinism::refuse(&format!(
+            "a matmul of {work} multiply-adds is being dispatched while a threshold of {min} is \
+             set: {}",
+            threshold_complaint(min)
+        ));
+    }
+    let on_gpu = cfg!(target_os = "macos") && min_work.is_some_and(|min| work >= min);
     let direct = on_gpu && DIRECT_TRANSPOSES.with(|c| c.get());
     let ((av, a_t), (bv, b_t)) = (gather(a, direct), gather(b, direct));
     let gathered = Instant::now();

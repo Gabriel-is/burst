@@ -106,6 +106,39 @@ fn deterministic_mode_refuses_a_size_dependent_device_choice() {
 }
 
 #[test]
+fn a_threshold_set_before_entering_deterministic_mode_is_refused_too() {
+    // The order that got missed: set the threshold first, *then* enter deterministic mode. The
+    // check in use_gpu has already happened by then, so if that were the only check the hazard
+    // the whole mode exists to refuse would be fully live inside a deterministic scope.
+    if device::gpu_available().is_err() {
+        eprintln!("no GPU here; the refusal is about use_gpu, which needs one");
+        return;
+    }
+    let caught = std::panic::catch_unwind(|| {
+        let _on = device::use_gpu(100_000).expect("allowed outside deterministic mode");
+        let _d = determinism::enter();
+        // The matmul is the thing that would be answered by the wrong device, so it is the
+        // thing that has to be stopped.
+        let a = Var::constant(Tensor::zeros(&[64, 64]));
+        let _ = a.matmul(&a);
+    });
+    assert!(caught.is_err(), "a threshold set before entering the mode escaped the refusal");
+}
+
+#[test]
+fn an_all_or_nothing_threshold_dispatches_fine_inside_deterministic_mode() {
+    // The control: the refusal must not fire on the thresholds that are allowed, or it would
+    // make deterministic mode unusable rather than safe.
+    let _d = determinism::enter();
+    let a = Var::constant(Tensor::zeros(&[64, 64]));
+    let _ = a.matmul(&a); // no threshold set at all
+    if device::gpu_available().is_ok() {
+        let _on = device::use_gpu(0).expect("all of them is allowed");
+        let _ = a.matmul(&a);
+    }
+}
+
+#[test]
 fn a_size_dependent_device_choice_is_still_allowed_outside_deterministic_mode() {
     // Lessons 13 and 17 measure with exactly this, so it must keep working.
     if device::gpu_available().is_err() {
