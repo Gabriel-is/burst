@@ -1320,6 +1320,12 @@ detach it. `Attached` is therefore deliberately **not `Send`**, with a `compile_
 holding it that way. What this module cannot do is notice a hook that reads the
 clock or an unseeded random number; seed anything random in a hook, as the rest of burst does.
 
+One footgun it does catch: a hook that runs a forward pass **re-enters its own tap**, which
+without a guard recurses until the stack runs out — and "compare this activation against the same
+model's baseline" is a natural thing to write. Sixteen hooks deep is a named panic that says what
+to do about it, rather than a crash with no explanation. One level of nesting (a hook that taps
+something else) is fine and is tested.
+
 ## Determinism: same state in, same bits out
 burst is meant to be an instrument, and an instrument you cannot re-read is not an instrument.
 Everything the research plan wants — snapshots you can resume from, branches that share an

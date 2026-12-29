@@ -150,8 +150,12 @@ pub type Recorded = Rc<RefCell<Vec<(String, Tensor)>>>;
 /// Collect every tensor passing through taps matching `pattern`.
 ///
 /// This copies each one, so it costs memory proportional to what goes through it. Use a narrow
-/// pattern, or [`crate::trajectory`] if what you want is a long run streamed to disk rather
-/// than a short one held in memory.
+/// pattern for a long run; streaming a long one to disk instead is a separate job and does not
+/// live here yet.
+///
+/// **Do not hold a borrow of the log across a forward pass.** The watcher takes
+/// `borrow_mut()` to append, so `let seen = log.borrow(); model.loss(..)` panics with a
+/// `BorrowMutError`. Read the log after the pass, or clone out of it.
 pub fn record(pattern: impl Into<String>) -> (Attached, Recorded) {
     let into: Recorded = Rc::new(RefCell::new(Vec::new()));
     let sink = Rc::clone(&into);
@@ -199,8 +203,18 @@ impl BlockTaps {
 
     /// Unnumbered names, for a block being driven on its own. Two blocks driven this way would
     /// both report `attn`, so use [`BlockTaps::numbered`] for anything with more than one.
-    pub fn bare() -> BlockTaps {
-        BlockTaps { input: "in".into(), attn: "attn".into(), mlp: "mlp".into(), out: "out".into() }
+    ///
+    /// Built once and shared. Returning a fresh one each call would have put four allocations
+    /// back on a forward path, which is the exact mistake the rest of this type exists to undo —
+    /// and a review caught it being reintroduced here.
+    pub fn bare() -> &'static BlockTaps {
+        static BARE: std::sync::OnceLock<BlockTaps> = std::sync::OnceLock::new();
+        BARE.get_or_init(|| BlockTaps {
+            input: "in".into(),
+            attn: "attn".into(),
+            mlp: "mlp".into(),
+            out: "out".into(),
+        })
     }
 }
 
@@ -219,6 +233,30 @@ pub fn tap(name: &str, x: &Var) -> Var {
 
 /// The part that is allowed to be slow, kept out of [`tap`] so the fast path stays small enough
 /// to inline.
+thread_local! {
+    /// How deep inside a hook we are. A hook that runs a forward pass re-enters its own tap, and
+    /// without this that recurses until the stack runs out — a plausible thing to write, too:
+    /// "compare this activation against the same model's baseline" is a natural watcher.
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// How many hooks deep this thread currently is. 0 outside a hook.
+pub fn depth() -> u32 {
+    DEPTH.with(|d| d.get())
+}
+
+/// Deeper than any sane nesting, and shallow enough to stop long before the stack does.
+const MAX_DEPTH: u32 = 16;
+
+/// Puts the depth back however the hook returns, panic included.
+struct Deeper;
+
+impl Drop for Deeper {
+    fn drop(&mut self) {
+        DEPTH.with(|d| d.set(d.get() - 1));
+    }
+}
+
 #[cold]
 fn tap_slow(name: &str, x: &Var) -> Var {
     // The matching hooks are lifted out of the list — as `Rc` clones, not references — and the
@@ -233,6 +271,22 @@ fn tap_slow(name: &str, x: &Var) -> Var {
             .map(|e| (e.id, std::rc::Rc::clone(&e.change)))
             .collect()
     });
+    // Stop runaway recursion with a message, rather than a stack overflow with none. A hook
+    // that runs a forward pass re-enters the tap it is attached to; one level of that is a
+    // reasonable thing to want, sixteen is a bug.
+    let here = DEPTH.with(|d| {
+        let n = d.get() + 1;
+        d.set(n);
+        n
+    });
+    let _deeper = Deeper;
+    assert!(
+        here <= MAX_DEPTH,
+        "a hook on tap {name:?} is {here} hooks deep. A hook that runs a forward pass re-enters \
+         its own tap; give it a narrower pattern, or check hooks::depth() inside it and do the \
+         plain thing at the top level"
+    );
+
     let mut out = x.clone();
     for (id, change) in applicable {
         // A hook may have been dropped by an earlier hook in this same list. Skip it if so:
@@ -394,6 +448,63 @@ mod tests {
         });
         assert_eq!(tap("t", &v(&[2.0])).value().to_vec(), vec![10.0]);
         assert!(!any(), "clear() from inside a hook left the fast path slow");
+    }
+
+    #[test]
+    fn a_runaway_recursive_hook_is_stopped_with_a_message() {
+        // A hook that runs a forward pass re-enters its own tap. Without a guard that recurses
+        // until the stack runs out, which gives you a crash with no explanation; "compare this
+        // activation against the same model's baseline" is a natural thing to write, so this is
+        // a footgun worth a named panic.
+        clear();
+        let _h = on("t", |name, x| {
+            let _ = tap(name, x); // straight back into itself
+            None
+        });
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tap("t", &v(&[1.0]));
+        }));
+        clear();
+        let msg = caught.expect_err("a hook that re-enters itself should be stopped");
+        let text = msg
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| msg.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default();
+        assert!(text.contains("hooks deep"), "unhelpful panic: {text}");
+    }
+
+    #[test]
+    fn the_depth_counter_goes_back_down_even_when_a_hook_panics() {
+        clear();
+        {
+            let _h = on("t", |_, _| panic!("a hook that blows up"));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tap("t", &v(&[1.0]));
+            }));
+        }
+        clear();
+        assert_eq!(depth(), 0, "a panicking hook left the depth counter raised");
+    }
+
+    #[test]
+    fn one_level_of_nesting_is_fine() {
+        // The guard must stop runaway recursion without forbidding a hook that taps something
+        // else, which is a reasonable thing to do.
+        clear();
+        let _outer = on("outer", |_, x| Some(tap("inner", x).scale(2.0)));
+        let _inner = on("inner", |_, x| Some(x.scale(3.0)));
+        assert_eq!(tap("outer", &v(&[1.0])).value().to_vec(), vec![6.0]);
+        clear();
+    }
+
+    #[test]
+    fn bare_tap_names_are_one_shared_instance() {
+        // They used to be built fresh on every call, which put four allocations back on a forward
+        // path — the exact mistake BlockTaps exists to undo.
+        let a = BlockTaps::bare();
+        let b = BlockTaps::bare();
+        assert!(std::ptr::eq(a, b), "bare() allocated a second time");
     }
 
     #[test]
