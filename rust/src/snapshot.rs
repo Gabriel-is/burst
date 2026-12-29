@@ -77,23 +77,23 @@
 //! | A model of a different size | `WrongCount`, naming the thing that differs |
 //! | An optimizer put onto the wrong weights | `ParamsMoved`, with both digests |
 //!
-//! **The all-or-nothing guarantee is per [`Snapshotable`], not per composite.** Each impl here
-//! reads and checks everything before writing anything, so a refused `Gpt`, `AdamW` or `Sgd`
-//! restore leaves its subject untouched. A *composite* subject — one whose `restore_from` calls
-//! two others in turn, as the examples and tests do — does not inherit that: a snapshot with good
-//! `model.*` entries and a bad `opt.*` one restores the weights and then fails. If you need the
-//! stronger property across a composite, snapshot the subject before restoring into it and put
-//! that back on error.
-//!
 //! The digest covers the whole file and is checked **before** any length prefix inside it is
 //! believed, so an *accidentally* corrupt file cannot send the reader somewhere strange on the
 //! way to finding out it is corrupt. It is a checksum and not a signature: FNV-1a is trivial to
 //! forge, so a deliberately crafted file can carry a correct digest. The reader therefore does
 //! not treat the digest as permission to trust the contents — dimensions are multiplied with
 //! `checked_mul`, counts are not pre-allocated for, and a shape that cannot exist is an error
-//! rather than an overflow. A failed restore also leaves the subject untouched: everything is read and
-//! checked before anything is written, because a model half-restored is worse than one not
-//! restored — it still runs.
+//! rather than an overflow.
+//!
+//! **A failed restore leaves the subject untouched — per [`Snapshotable`], not per composite.**
+//! Each impl here reads and checks everything before writing anything, because a model
+//! half-restored is worse than one not restored: it still runs. A *composite* subject — one whose
+//! `restore_from` calls two others in turn, as the examples and tests do — does **not** inherit
+//! that: a snapshot with good `model.*` entries and a bad `opt.*` one restores the weights and
+//! then fails. If you need the stronger property across a composite, snapshot the subject before
+//! restoring into it and put that back on error. (The qualification used to sit ten lines above
+//! the sentence it qualified, so a reader arriving at the claim still met it unqualified. In a
+//! module whose own history is claims outrunning the code, that ordering was the bug.)
 
 use std::collections::BTreeMap;
 use std::fmt;

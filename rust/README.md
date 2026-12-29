@@ -1227,7 +1227,7 @@ A snapshot here is all of it.
 
 ```
 cargo run --release --example snapshot          # resume, branch, and read it back
-cargo test --release --test snapshot            # 39 tests, including the negative control
+cargo test --release --test snapshot            # 40 tests, including the negative control
 ```
 
 ### 1. Resume

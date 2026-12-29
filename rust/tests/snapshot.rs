@@ -745,6 +745,45 @@ fn a_snapshot_written_back_out_keeps_the_version_it_was_read_with() {
 }
 
 #[test]
+fn a_composite_restore_is_not_all_or_nothing_and_the_docs_say_so() {
+    // Pins the limitation the module doc and the README now state, so that if someone later makes
+    // composite restores transactional, THIS fails and the docs get updated with the code instead
+    // of going quietly stale. Which is the failure mode this whole PR kept hitting.
+    //
+    // Each Snapshotable reads-and-checks before writing, so a refused Gpt restore leaves its model
+    // untouched (a_restore_that_fails_partway_through_leaves_the_model_alone covers that). A
+    // composite does not inherit it: Run::restore_from does the model, then the optimizer, so a
+    // snapshot with good model.* and a bad opt.* writes the weights and then errors.
+    let mut source = Run::new(81, 0.0);
+    source.steps(3);
+    let full = source.snapshot();
+
+    // Good model entries, optimizer entries missing.
+    let mut maimed = Snapshot::new();
+    for name in full.names() {
+        if name.starts_with("opt.") {
+            continue;
+        }
+        maimed.put(name, full.get(name).expect("it is there").clone());
+    }
+
+    let mut target = Run::new(82, 0.0); // different weights
+    let before: Vec<Digest> =
+        target.model.parameters().iter().map(|p| Digest::of_f32(&p.value().to_vec())).collect();
+    assert!(target.restore(&maimed).is_err(), "a snapshot with no optimizer entries should fail");
+    let after: Vec<Digest> =
+        target.model.parameters().iter().map(|p| Digest::of_f32(&p.value().to_vec())).collect();
+
+    assert_ne!(
+        before, after,
+        "the documented limitation is that a composite restore DOES write the model before the \
+         optimizer fails. If this now passes untouched, composite restores have become \
+         transactional — which is an improvement, so update the module doc and the README and \
+         delete this test rather than loosening it"
+    );
+}
+
+#[test]
 fn an_optimizer_restored_onto_the_wrong_weights_is_refused() {
     // The failure this guard exists for: restore AdamW's m and v onto weights it never saw, and
     // training carries on looking perfectly healthy while stepping on averages of someone else's
