@@ -23,8 +23,8 @@ fn clear(params: &[Var]) {
 
 pub struct Sgd {
     params: Vec<Var>,
-    lr: f32,
-    momentum: f32,
+    pub lr: f32,
+    pub momentum: f32,
     velocity: Vec<Option<Tensor>>,
 }
 
@@ -32,6 +32,29 @@ impl Sgd {
     pub fn new(params: Vec<Var>, lr: f32, momentum: f32) -> Sgd {
         let velocity = vec![None; params.len()];
         Sgd { params, lr, momentum, velocity }
+    }
+
+    pub fn params(&self) -> &[Var] {
+        &self.params
+    }
+
+    /// The momentum buffers. A slot is `None` until the first step that gave its parameter a
+    /// gradient, and that is not the same as zeros: the first step uses `v = g`, not
+    /// `v = momentum * 0 + g`. Anything saving this state has to keep the difference.
+    pub fn velocity(&self) -> &[Option<Tensor>] {
+        &self.velocity
+    }
+
+    /// Put the momentum buffers back ([`crate::snapshot`]). One slot per parameter.
+    pub fn set_velocity(&mut self, velocity: Vec<Option<Tensor>>) {
+        assert_eq!(
+            velocity.len(),
+            self.params.len(),
+            "{} momentum slots for {} parameters",
+            velocity.len(),
+            self.params.len()
+        );
+        self.velocity = velocity;
     }
 }
 
@@ -84,6 +107,49 @@ impl AdamW {
     pub fn decay_matrices_only(mut self) -> AdamW {
         self.decay = self.params.iter().map(|p| p.shape().len() >= 2).collect();
         self
+    }
+
+    pub fn params(&self) -> &[Var] {
+        &self.params
+    }
+
+    /// The running average of the gradient, one tensor per parameter.
+    pub fn m(&self) -> &[Tensor] {
+        &self.m
+    }
+
+    /// The running average of the squared gradient.
+    pub fn v(&self) -> &[Tensor] {
+        &self.v
+    }
+
+    /// How many steps this optimizer has taken. The piece most often left out of a saved
+    /// state, and the loudest when it is: the step is divided by `1 - beta^t`, so a run resumed
+    /// at `t = 0` takes a bias-corrected first step — the size of the learning rate in the
+    /// gradient's direction, however small the gradient — which shows up as a kick in the loss
+    /// curve at exactly the point you resumed, and looks like a bug in the model.
+    pub fn t(&self) -> i32 {
+        self.t
+    }
+
+    /// Which parameters weight decay touches.
+    pub fn decay(&self) -> &[bool] {
+        &self.decay
+    }
+
+    /// Put `m`, `v` and the step count back ([`crate::snapshot`]).
+    pub fn set_state(&mut self, m: Vec<Tensor>, v: Vec<Tensor>, t: i32) {
+        assert_eq!(m.len(), self.params.len(), "{} m tensors for {} parameters", m.len(), self.params.len());
+        assert_eq!(v.len(), self.params.len(), "{} v tensors for {} parameters", v.len(), self.params.len());
+        self.m = m;
+        self.v = v;
+        self.t = t;
+    }
+
+    /// Put the weight-decay mask back ([`crate::snapshot`]).
+    pub fn set_decay(&mut self, decay: Vec<bool>) {
+        assert_eq!(decay.len(), self.params.len(), "{} decay flags for {} parameters", decay.len(), self.params.len());
+        self.decay = decay;
     }
 }
 

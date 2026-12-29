@@ -29,6 +29,7 @@ cargo run --release --example resident_train -- 512 256 4 20   # lesson 19: SGD 
 cargo run --release --example resident_adam -- 512 256   # lesson 20: AdamW on the CPU vs on the GPU (a few seconds)
 cargo run --release --example grok -- 23 0.5 1000 --trace runs   # appendix: the same run, traced (a few seconds)
 cargo run --release --example determinism     # determinism: the audit and what the mode costs (instant)
+cargo run --release --example snapshot        # snapshot: resume bit-identically, then branch (a few seconds)
 cargo run --release --example hooks           # taps: what they cost, reading, steering (a few seconds)
 cargo run --release --example trajectory      # trajectory: cost, what it records, a killed run
 ```
@@ -1203,6 +1204,167 @@ CPU's AdamW's weights to within 1e-6 (the GPU fuses multiply-adds, the CPU round
 30 AdamW training steps on the GPU follow 30 on the CPU (every loss within 1e-4 relative, the
 loss more than halves, the final weights agree to 1e-4); and `write` waits for queued work
 that still reads the old numbers.
+
+## Snapshot, restore and branch
+`Checkpoint` from lesson 15 copies the parameters, which is exactly what early stopping needs
+and **not** enough to carry a run on from. Restore the weights alone and the next step is
+different, because three other things moved:
+
+- **the optimizer's state.** AdamW divides its step by `1 - beta^t`. Resume at `t = 0` and the
+  first step is a bias-corrected step 1: the size of the learning rate in the gradient's
+  direction, however small the gradient. That is a visible kick in the loss curve at exactly the
+  point you resumed, and it looks like a bug in the model.
+- **the dropout stream.** How many numbers it has drawn depends on the shapes it was applied to,
+  so it cannot be worked out from a step count. Restore without it and the next masks are
+  different ones, so training walks a different path — with no error and entirely plausible
+  numbers.
+- **the data order**, wherever the batches are being chosen from — `Rng` is `Snapshotable` too,
+  and there is a test that a run drawing real batches with `gpt::random_windows` resumes
+  bit-identically. That one was a documentation claim with nothing behind it until a review asked
+  where the implementation was.
+
+A snapshot here is all of it.
+
+```
+cargo run --release --example snapshot          # resume, branch, and read it back
+cargo test --release --test snapshot            # 40 tests, including the negative control
+```
+
+### 1. Resume
+The claim, and it is checked rather than hoped: **a run stopped at step N and resumed from a
+snapshot ends up with the same bits as a run that never stopped.** From
+`cargo run --release --example snapshot` (a 2-layer 64-wide GPT, 103,616 parameters, dropout
+0.1, 20 steps):
+
+```
+20 steps straight through:        loss 3.767880, state 471c2d9444ea1185
+snapshot taken at step 10:                       state 1d58516a0d1088f7
+wandered on 10 more steps:                       state 471c2d9444ea1185
+restored:                                        state 1d58516a0d1088f7
+then 10 more steps:               loss 3.767880, state 471c2d9444ea1185
+```
+
+The run deliberately carries on *past* the snapshot before going back, so the restore has
+something real to undo — a restore that quietly did nothing would pass a weaker version of this.
+
+`tests/snapshot.rs` has the negative control that gives the rest of the file its teeth: resume
+from a lesson-15 `Checkpoint` instead, which saves the parameters and nothing else, and assert
+the result is **not** the same. If that ever starts coming out equal, the other tests have
+stopped proving anything.
+
+### 2. Branch
+The instrument the dial experiments need: one fixed origin, N continuations, one variable
+changed and everything else identical by construction rather than by care.
+
+```rust
+origin.branches(&mut run, 4, |i, run| {
+    run.opt.lr = 0.001 * (i + 1) as f32;   // one dial, four settings
+    run.steps(10)
+})
+```
+
+`branches` does the restoring, including before the first branch, so it cannot be forgotten.
+Doing it by hand is one missed restore away from a branch that started from the *previous*
+branch's ending — and that mistake is invisible, because the numbers are plausible. Each branch
+reports the state it actually started from, so the claim is checked rather than asserted:
+
+| branch | learning rate | state at the start | loss after 10 steps |
+|---|---|---|---|
+| 0 | 0.0010 | 1d58516a0d1088f7 | 4.766165 |
+| 1 | 0.0020 | 1d58516a0d1088f7 | 4.170985 |
+| 2 | 0.0030 | 1d58516a0d1088f7 | 3.767880 |
+| 3 | 0.0040 | 1d58516a0d1088f7 | 3.722592 |
+
+Branch 2 is at the learning rate the straight-through run used, and it lands on 3.767880 — the
+same loss, which is the whole property in one row.
+
+The digests above will not match on your machine, and should not: `meta` holds the git commit,
+and the digest covers the metadata as well as the numbers. Two snapshots of the same weights
+taken at different commits really are different snapshots, and saying so is the point.
+
+### 3. The format
+Little-endian, one pass to write and one to read, no dependencies. Varints and the FNV hash are
+reused from the tracing appendix rather than written twice.
+
+```text
+magic     8 bytes   "BURSTSNP"
+version   u32       format version; 1 is the only one that exists
+flags     u32       reserved, must be 0
+meta      varint n, then n x (string key, string value)
+entries   varint n, then n x: string name, u8 kind, varint rank, rank x varint dim, payload
+digest    u64       FNV-1a over every byte above
+```
+
+**Self-describing**: the names, kinds and shapes are in the file, so `Snapshot::describe` can
+say what is in one without knowing what wrote it.
+
+```
+burst snapshot, format version 1: 106 entries, 310876 numbers, 1245275 bytes
+metadata:
+  app = burst examples/snapshot
+  git = ba29bfb1dd3f
+  step = 10
+entries:
+  model.cfg.vocab: u64 23
+  model.cfg.width: u64 64
+  model.param.count: u64 28
+  model.param.0: tensor [23, 64], 1472 numbers
+  ...
+```
+
+`meta` is free-form strings — what wrote it, the git commit, the step — because a string stays
+readable.
+
+**Not compressed and not interned.** Parameters are nearly all of the bytes and they do not
+compress usefully, so a compressor would be complexity and a dependency for nothing.
+
+**Three copies of every number, not four.** The parameters once, plus AdamW's `m` and `v`. The
+optimizer does *not* store the parameters again; it stores a **digest** of them and checks it on
+the way back in. That saved a quarter of the file (1,660,124 bytes to 1,245,275 for the example
+model) and removed a question nobody wants to answer — when the model and the optimizer each
+hold a copy of the same weights, which one wins on restore? The check is "the same weights", not
+"weights of the same shape", because restoring an optimizer onto weights it never saw gives an
+`m` and `v` that are averages of someone else's gradients, there is no shape mismatch to catch
+it, and training carries on looking perfectly healthy. Overhead above the raw numbers is 1,883
+bytes, or 0.15%.
+
+The byte total will not match exactly on your machine, and nor will the digests: `meta` holds the
+git commit, whose string length differs between a clean tree and a dirty one, so both the size and
+the digest move with it. The entry count and the number of numbers are the stable figures. A review
+round caught two different byte totals being quoted here for exactly this reason.
+
+### Failing loudly
+A snapshot read later must either give the right answer or say it cannot. Each of these is an
+error that names the problem:
+
+| Wrong | What you get |
+|---|---|
+| Not a snapshot | `NotASnapshot`, with the bytes it found |
+| A version this build does not know | `UnknownVersion`, with both versions, refusing to guess |
+| One flipped bit anywhere | `BadDigest`, with both digests. A test flips every byte of the body in turn and checks each one is caught |
+| Truncated | `Truncated`, with how much was wanted and how much was left |
+| A missing or duplicated entry | `MissingEntry` / `DuplicateEntry`, with the name |
+| An entry of the wrong shape or kind | `WrongShape` / `WrongKind`, with both |
+| A model of a different size | `WrongCount` naming the thing that differs, e.g. "snapshot has 32 width, the model has 64" — caught by the config before any shape check, so the message is about the model and not about entry 17 |
+| An optimizer put onto the wrong weights | `ParamsMoved`, with both digests |
+| A shape whose dimensions cannot multiply | `ImpossibleShape`, with the shape |
+
+The digest covers the whole file and is checked before any length prefix inside it is believed,
+so an accidentally corrupt file cannot send the reader somewhere strange on the way to finding
+out it is corrupt. It is a **checksum, not a signature** — FNV-1a is trivial to forge — so the
+reader does not treat a correct digest as permission to trust the contents: dimensions are
+multiplied with `checked_mul`, counts are not pre-allocated for, and a shape that cannot exist is
+an error rather than an overflow. There is a test that feeds it a crafted file whose shape is
+`[u64::MAX, u64::MAX]` with a valid digest. A failed restore also leaves the subject untouched: everything is read and checked
+before anything is written, because a model half-restored is worse than one not restored — it
+still runs.
+
+**That guarantee is per `Snapshotable`, not per composite**, and it is worth being exact because an
+unqualified version of this sentence is the kind of claim this repo keeps getting wrong. `Gpt`,
+`AdamW` and `Sgd` each honour it. A composite subject whose `restore_from` calls two of them in
+turn — as `examples/snapshot.rs` does — does not: a snapshot with good `model.*` entries and a bad
+`opt.*` one restores the weights and then fails. Snapshot the subject before restoring into it if
+you need the stronger property across a composite.
 
 ## Trajectory recording
 The sequence of intermediate states, streamed to disk as they happen. This went in early for one
