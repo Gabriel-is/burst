@@ -85,8 +85,18 @@ impl Drop for OnGpu {
 
 /// Send matmuls with at least `min_work` multiply-adds to the GPU (0 = all of them).
 /// Err if there's no GPU; then nothing changes and everything stays on the CPU.
+/// A threshold other than "all of them" or "none of them" makes the device depend on the
+/// shape, which makes the bits depend on the shape. See [`crate::determinism`].
 pub fn use_gpu(min_work: usize) -> Result<OnGpu, String> {
     gpu_available()?;
+    if min_work != 0 && min_work != usize::MAX {
+        crate::determinism::refuse(&format!(
+            "use_gpu({min_work}) would send matmuls of at least {min_work} multiply-adds to the \
+             GPU and leave smaller ones on the CPU. The two kernels group their sums differently, \
+             so changing a batch size could move a matmul across that line and silently change \
+             the answer. Use use_gpu(0) for all of them or usize::MAX for none"
+        ));
+    }
     let before = MIN_WORK.with(|c| c.replace(Some(min_work)));
     Ok(OnGpu { before })
 }
@@ -177,6 +187,14 @@ pub(crate) fn bmm(a: &Tensor, b: &Tensor, batch: usize, m: usize, k: usize, n: u
         out = with_gpu(|g| g.bmm_t(&av, a_t, &bv, b_t, batch, m, k, n)).ok();
     }
     let used_gpu = out.is_some();
+    if on_gpu && !used_gpu {
+        // The GPU was asked for and could not do it. Falling back to the CPU kernel here returns
+        // CPU bits from what the caller believes was a GPU run: a silent divergence, and the
+        // worst kind, because the run looks fine. Outside deterministic mode we keep the old
+        // behaviour (the point of lessons 13-20 is that the CPU path always works); inside it,
+        // stop.
+        crate::determinism::refuse("a Metal call failed and the CPU kernel would answer instead");
+    }
     let out = out.unwrap_or_else(|| {
         // (If a GPU call ever fell through to here, re-gather anything read transposed.)
         let (ac, bc) = (a_t.then(|| a.to_vec()), b_t.then(|| b.to_vec()));

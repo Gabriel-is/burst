@@ -26,7 +26,12 @@ fn threads_for(work: usize, max_split: usize) -> usize {
     if work < PARALLEL_WORK {
         return 1;
     }
-    let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    // A pinned count (see [`crate::determinism::pin_threads`]) wins over asking the machine, so
+    // the row partition is the same on a 4-core box and a 16-core one. The *answer* does not
+    // depend on this either way — each output row is summed by one thread in index order — but
+    // pinning it means a divergence can never be blamed on the core count.
+    let cores = crate::determinism::pinned_threads()
+        .unwrap_or_else(|| thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
     cores.min(max_split).max(1)
 }
 

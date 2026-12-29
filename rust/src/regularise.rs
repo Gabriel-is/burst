@@ -83,6 +83,19 @@ impl Dropout {
         *self.rng.borrow_mut() = Rng::new(seed);
     }
 
+    /// Where the mask stream has got to. Part of a model's state, and easy to forget: restore
+    /// the weights without this and the next masks are different ones, so training carries on
+    /// along a different path. How many numbers it has drawn depends on the shapes it was
+    /// applied to, so it cannot be worked out from a step count either.
+    pub fn rng_state(&self) -> u64 {
+        self.rng.borrow().state()
+    }
+
+    /// Put the mask stream back where [`Dropout::rng_state`] found it.
+    pub fn set_rng_state(&self, state: u64) {
+        *self.rng.borrow_mut() = Rng::from_state(state);
+    }
+
     pub fn apply(&self, x: &Var) -> Var {
         if !self.training.get() || self.p == 0.0 {
             return x.clone();

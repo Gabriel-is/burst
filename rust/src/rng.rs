@@ -49,6 +49,24 @@ impl Rng {
     pub fn range(&mut self, lo: f64, hi: f64) -> f64 {
         lo + (hi - lo) * self.uniform()
     }
+
+    /// Where the stream is now: the whole state, which is one number.
+    ///
+    /// A seed says where a stream *started*. To carry on a run from the middle you need where
+    /// it got to, which is this. Saving the seed and replaying from it would work too, and
+    /// would cost as much time as the run did.
+    pub fn state(&self) -> u64 {
+        self.0
+    }
+
+    /// Put a stream back exactly where [`Rng::state`] found it. Not the same as `new`: `new`
+    /// mixes its argument, this does not.
+    pub fn from_state(state: u64) -> Rng {
+        // The state must never be 0, or xorshift is stuck at 0 forever. A saved state can
+        // never be 0 (new() ors in 1 and the step preserves non-zero), so this only guards
+        // against a hand-written or corrupted value.
+        Rng(if state == 0 { 1 } else { state })
+    }
 }
 
 #[cfg(test)]
@@ -61,6 +79,24 @@ mod tests {
         for _ in 0..100 {
             assert_eq!(a.next_u64(), b.next_u64());
         }
+    }
+
+    #[test]
+    fn a_stream_carries_on_from_its_saved_state() {
+        let mut a = Rng::new(7);
+        for _ in 0..50 {
+            a.next_u64();
+        }
+        let mut b = Rng::from_state(a.state());
+        for _ in 0..50 {
+            assert_eq!(a.next_u64(), b.next_u64());
+        }
+    }
+
+    #[test]
+    fn a_zero_state_does_not_wedge_the_stream() {
+        let mut r = Rng::from_state(0);
+        assert_ne!(r.next_u64(), 0);
     }
 
     #[test]
