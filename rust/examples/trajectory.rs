@@ -36,7 +36,10 @@ fn measure(reps: usize, mut f: impl FnMut()) -> (f64, f64) {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let steps: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(20);
+    // At least one step: with none, the file is only its header, and section 3's cuts slice into
+    // the metadata rather than into a frame, so `read` correctly returns a header error into an
+    // expect(). `-- 0 1` used to panic.
+    let steps: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(20).max(1);
     let reps: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(10);
 
     let mut rng = Rng::new(1);
@@ -46,8 +49,17 @@ fn main() {
     let ids: Vec<usize> = (0..n).map(|_| (rng.next_u64() % 23) as usize).collect();
     let targets: Vec<usize> = (0..n).map(|_| (rng.next_u64() % 23) as usize).collect();
 
+    // Cleaned up on the way out however this ends: several `expect`s below would otherwise leave
+    // a few MB behind on a panic.
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
     let dir = std::env::temp_dir().join(format!("burst-trajectory-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
+    let _scratch = Scratch(dir.clone());
     let path = dir.join("run.bbtraj");
 
     println!(
@@ -213,7 +225,6 @@ fn main() {
     println!("   lose everything, which for a recording meant to be switched on and forgotten is");
     println!("   the wrong trade.");
 
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// A tiny sparkline, so the table is readable without a plotting library.

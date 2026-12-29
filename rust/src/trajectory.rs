@@ -68,6 +68,11 @@ pub enum Error {
     /// A frame's digest does not match its bytes.
     BadFrame { frame: usize, stored: u64, computed: u64 },
     BadUtf8 { frame: usize },
+    /// A frame's body does not parse: its step, name or shape is missing or malformed. Its own
+    /// variant rather than BadUtf8's, because "the name is not UTF-8" and "the shape ran off the
+    /// end of the frame" are different failures and reporting one as the other sends you looking
+    /// in the wrong place.
+    BadFrameBody { frame: usize, what: &'static str },
     Header { what: &'static str },
 }
 
@@ -95,6 +100,9 @@ impl std::fmt::Display for Error {
                 "frame {frame} is corrupt: it says {stored:016x}, its bytes say {computed:016x}"
             ),
             Error::BadUtf8 { frame } => write!(f, "frame {frame} has a name that is not UTF-8"),
+            Error::BadFrameBody { frame, what } => {
+                write!(f, "frame {frame} does not parse: {what}")
+            }
             Error::Header { what } => write!(f, "trajectory header is malformed: {what}"),
         }
     }
@@ -171,7 +179,10 @@ impl Recorder {
         Ok(Recorder { sink, frames: 0, bytes })
     }
 
-    /// Record to a file. The parent directory must exist.
+    /// Record to a file, **creating it or truncating an existing one**. The "appends" in this
+    /// struct's description is about the byte stream — frames are only ever added to the end,
+    /// never seeked back over — not about the file: pointing this at an existing recording
+    /// replaces it. The parent directory must exist.
     pub fn to_file(path: impl AsRef<Path>, meta: &[(&str, &str)]) -> std::io::Result<Recorder> {
         Recorder::start(Sink::File(BufWriter::new(File::create(path)?)), meta)
     }
@@ -328,23 +339,44 @@ pub fn read(bytes: &[u8]) -> Result<Reading, Error> {
         }
 
         let mut p = at;
-        let bad = |frames: &Vec<Frame>| Error::BadUtf8 { frame: frames.len() };
-        let step = varint(bytes, &mut p).ok_or_else(|| bad(&frames))?;
-        let name = string(bytes, &mut p).ok_or_else(|| bad(&frames))?;
-        let rank = varint(bytes, &mut p).ok_or_else(|| bad(&frames))? as usize;
+        let at_frame = frames.len();
+        let bad = move |what: &'static str| Error::BadFrameBody { frame: at_frame, what };
+        let step = varint(bytes, &mut p).ok_or_else(|| bad("the step is missing"))?;
+        let name_at = p;
+        let name = match string(bytes, &mut p) {
+            Some(n) => n,
+            // Tell the two apart: a length that ran off the end of the frame, and bytes that
+            // are not UTF-8.
+            None if name_at < body_end => return Err(Error::BadUtf8 { frame: at_frame }),
+            None => return Err(bad("the name runs past the end of the frame")),
+        };
+        let rank = varint(bytes, &mut p).ok_or_else(|| bad("the rank is missing"))? as usize;
+        // The rank comes out of the file. Each dimension is at least one byte, so a rank larger
+        // than the bytes left cannot be real — and handing it to Vec::with_capacity would abort
+        // the process with "capacity overflow" instead of returning the error this function
+        // promises. A 38-byte file with rank = u64::MAX used to do exactly that.
+        if rank > body_end.saturating_sub(p) {
+            return Err(bad("the rank is larger than the bytes left in the frame"));
+        }
         let mut shape = Vec::with_capacity(rank);
         for _ in 0..rank {
-            shape.push(varint(bytes, &mut p).ok_or_else(|| bad(&frames))? as usize);
+            shape.push(varint(bytes, &mut p).ok_or_else(|| bad("a dimension is missing"))? as usize);
         }
-        let n: usize = shape.iter().product();
+        // Same for the element count: checked, and required to match the bytes actually left,
+        // which also covers trailing rubbish inside a body that the writer could not produce.
+        let n = shape
+            .iter()
+            .try_fold(1usize, |acc, d| acc.checked_mul(*d))
+            .ok_or_else(|| bad("the dimensions multiply to more than can exist"))?;
+        if n.checked_mul(4) != Some(body_end.saturating_sub(p)) {
+            return Err(bad("the shape does not account for exactly the bytes in the frame"));
+        }
         let mut values = Vec::with_capacity(n);
         for _ in 0..n {
-            if p + 4 > body_end {
-                return Ok(truncated(meta, frames, bytes.len() - frame_start));
-            }
             values.push(f32::from_le_bytes(bytes[p..p + 4].try_into().expect("4 bytes")));
             p += 4;
         }
+        debug_assert_eq!(p, body_end);
         frames.push(Frame { step, name, values: Tensor::from_vec(values, &shape) });
         at = body_end + 8;
     }
@@ -519,6 +551,66 @@ mod tests {
         assert!(v[0].is_nan());
         assert_eq!(v[1].to_bits(), (-0.0f32).to_bits(), "-0.0 must not come back as 0.0");
         assert_eq!(v[3], f32::INFINITY);
+    }
+
+    /// Build a frame by hand with a chosen rank, so a crafted file can be tested without a
+    /// writer that is able to produce one.
+    fn forged_frame(rank_bytes: &[u8]) -> Vec<u8> {
+        let mut head = Vec::new();
+        head.extend_from_slice(MAGIC);
+        head.extend_from_slice(&VERSION.to_le_bytes());
+        head.extend_from_slice(&0u32.to_le_bytes());
+        put_varint(&mut head, 0); // no metadata
+
+        let mut body = Vec::new();
+        put_varint(&mut body, 0); // step
+        put_string(&mut body, "t"); // name
+        body.extend_from_slice(rank_bytes); // the rank, as given
+
+        let mut frame = Vec::new();
+        put_varint(&mut frame, body.len() as u64);
+        frame.extend_from_slice(&body);
+        let digest = fnv64(&frame);
+        frame.extend_from_slice(&digest.to_le_bytes());
+
+        head.extend_from_slice(&frame);
+        head
+    }
+
+    #[test]
+    fn a_crafted_rank_is_an_error_and_not_a_capacity_overflow() {
+        // The frame digest is unkeyed, so anyone writing a file can match it — which means `rank`
+        // and the element count reach the reader as hostile input. Handing them to
+        // `Vec::with_capacity` aborted the process with "capacity overflow": a 38-byte file with
+        // rank = u64::MAX was enough. That contradicts this module's whole contract, which is
+        // that a damaged file is *reported* rather than fatal.
+        let mut max = Vec::new();
+        put_varint(&mut max, u64::MAX);
+        match read(&forged_frame(&max)) {
+            Err(Error::BadFrameBody { .. }) => {}
+            other => panic!("a rank of u64::MAX gave {other:?}"),
+        }
+
+        // And a large-but-finite rank, which would have OOMed rather than overflowed.
+        let mut big = Vec::new();
+        put_varint(&mut big, 1 << 40);
+        assert!(matches!(read(&forged_frame(&big)), Err(Error::BadFrameBody { .. })));
+    }
+
+    #[test]
+    fn a_shape_that_does_not_account_for_the_frames_bytes_is_refused() {
+        // Claim a 2 x 2 shape in a frame that carries no numbers. Nothing the writer can produce,
+        // and it used to be read as a tensor of whatever happened to follow.
+        let mut rank2 = Vec::new();
+        put_varint(&mut rank2, 2);
+        put_varint(&mut rank2, 2);
+        put_varint(&mut rank2, 2);
+        match read(&forged_frame(&rank2)) {
+            Err(Error::BadFrameBody { what, .. }) => {
+                assert!(what.contains("exactly the bytes"), "{what}")
+            }
+            other => panic!("expected BadFrameBody, got {other:?}"),
+        }
     }
 
     #[test]

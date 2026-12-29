@@ -1215,7 +1215,7 @@ file.
 
 ```
 cargo run --release --example trajectory    # cost, what it records, and a killed run
-cargo test --release --test trajectory      # 6 tests
+cargo test --release --test trajectory      # 6 integration tests, 13 unit
 ```
 
 ```rust
@@ -1244,6 +1244,13 @@ recording:
 
 The frame that was not finished is **reported**, not guessed at, and the ones before it are
 returned and correct.
+
+Because the frame digest is unkeyed, anyone writing a file can match it — so the rank and the
+element count arrive as hostile input, not merely damaged input. Both are bounds-checked against
+the bytes actually in the frame before anything is allocated. A review found that they were not:
+a **38-byte** crafted file with `rank = u64::MAX` aborted the process with "capacity overflow"
+rather than returning the error this module's whole contract is built on. There is a test for
+that file now, and for a shape that does not account for exactly the bytes in its frame.
 
 ```text
 magic     8 bytes   "BURSTTRJ"
