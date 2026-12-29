@@ -123,6 +123,8 @@ pub enum Error {
     ParamsMoved { stored: u64, found: u64 },
     /// A shape whose dimensions multiply to more than can exist.
     ImpossibleShape { name: String, shape: Vec<usize> },
+    /// An optimizer step count that is negative, or too large to be one.
+    ImpossibleStepCount { found: i64 },
     /// A varint with more continuation bytes than a u64 can hold. Its own variant rather than
     /// `Truncated`: a number that does not fit and a file that ends early are different failures,
     /// and reporting one as the other with invented byte counts helps nobody.
@@ -169,6 +171,12 @@ impl fmt::Display for Error {
                 f,
                 "snapshot has {found} {what}, the thing being restored has {wanted}. \
                  This is a snapshot of a different model"
+            ),
+            Error::ImpossibleStepCount { found } => write!(
+                f,
+                "snapshot says this optimizer has taken {found} steps, which is not a number of \
+                 steps anything has taken. A negative count would make AdamW's bias correction \
+                 negative and flip the sign of every step"
             ),
             Error::BadVarint { at } => write!(
                 f,
@@ -538,8 +546,28 @@ impl Snapshot {
         Ok(Snapshot { version, meta, entries })
     }
 
+    /// Write to disk, atomically: into a temporary file beside the target, then rename over it.
+    ///
+    /// `fs::write` truncates in place, so a crash partway through saving over an existing
+    /// checkpoint loses both the new snapshot and the old one. The digest means whatever
+    /// survives fails loudly rather than being misread, which is the contract — but for a long
+    /// run that checkpoints over one path, "fails loudly" still means the run is gone. A rename
+    /// is atomic on the same filesystem, so the old file is intact until the new one is complete.
     pub fn save(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
-        std::fs::write(path, self.to_bytes())
+        let path = path.as_ref();
+        // Beside the target, not in /tmp: rename is only atomic within one filesystem.
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(format!(".{}.tmp", std::process::id()));
+        let tmp = std::path::PathBuf::from(tmp);
+        std::fs::write(&tmp, self.to_bytes())?;
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // Do not leave the temporary file behind if the rename failed.
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
     }
 
     /// Read a snapshot from disk. An IO failure and a bad snapshot are different problems, so
@@ -810,7 +838,14 @@ impl Snapshotable for crate::optim::AdamW {
             m.push(from.tensor(&key(prefix, &format!("m.{i}")), shape)?);
             v.push(from.tensor(&key(prefix, &format!("v.{i}")), shape)?);
         }
-        let t = from.i64(&key(prefix, "t"))? as i32;
+        // Not `as i32`: that silently truncates, so a corrupt-but-correctly-digested t of 2^32
+        // would restore as 0, and a negative t makes AdamW's 1 - beta^t negative and flips the
+        // sign of every step. The contract is "the right answer or say it cannot".
+        let stored_t = from.i64(&key(prefix, "t"))?;
+        let t = i32::try_from(stored_t)
+            .ok()
+            .filter(|t| *t >= 0)
+            .ok_or(Error::ImpossibleStepCount { found: stored_t })?;
         let lr = from.f32(&key(prefix, "lr"))?;
         let b1 = from.f32(&key(prefix, "beta1"))?;
         let b2 = from.f32(&key(prefix, "beta2"))?;

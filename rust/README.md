@@ -1227,7 +1227,7 @@ A snapshot here is all of it.
 
 ```
 cargo run --release --example snapshot          # resume, branch, and read it back
-cargo test --release --test snapshot            # 36 tests, including the negative control
+cargo test --release --test snapshot            # 38 tests, including the negative control
 ```
 
 ### 1. Resume
@@ -1299,7 +1299,7 @@ digest    u64       FNV-1a over every byte above
 say what is in one without knowing what wrote it.
 
 ```
-burst snapshot, format version 1: 104 entries, 310876 numbers, 1245229 bytes
+burst snapshot, format version 1: 106 entries, 310876 numbers, 1245275 bytes
 metadata:
   app = burst examples/snapshot
   git = ba29bfb1dd3f
@@ -1320,12 +1320,12 @@ compress usefully, so a compressor would be complexity and a dependency for noth
 
 **Three copies of every number, not four.** The parameters once, plus AdamW's `m` and `v`. The
 optimizer does *not* store the parameters again; it stores a **digest** of them and checks it on
-the way back in. That saved a quarter of the file (1,660,124 bytes to 1,245,229 for the example
+the way back in. That saved a quarter of the file (1,660,124 bytes to 1,245,275 for the example
 model) and removed a question nobody wants to answer — when the model and the optimizer each
 hold a copy of the same weights, which one wins on restore? The check is "the same weights", not
 "weights of the same shape", because restoring an optimizer onto weights it never saw gives an
 `m` and `v` that are averages of someone else's gradients, there is no shape mismatch to catch
-it, and training carries on looking perfectly healthy. Overhead above the raw numbers is 1,837
+it, and training carries on looking perfectly healthy. Overhead above the raw numbers is 1,883
 bytes, or 0.15%.
 
 ### Failing loudly

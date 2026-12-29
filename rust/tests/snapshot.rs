@@ -482,10 +482,7 @@ fn a_non_canonical_varint_is_refused_so_the_bytes_stay_canonical() {
     let good = tiny_snapshot().to_bytes();
     let mut body = good[..good.len() - 8].to_vec();
     body.splice(16..17, [0x80u8, 0x00]); // the meta count, spelled the long way
-    let digest = body.iter().fold(0xcbf2_9ce4_8422_2325u64, |mut h, &b| {
-        h ^= b as u64;
-        h.wrapping_mul(0x100_0000_01b3)
-    });
+    let digest = burst::trace::fnv64(&body);
     body.extend_from_slice(&digest.to_le_bytes());
     assert!(
         matches!(Snapshot::from_bytes(&body).unwrap_err(), Error::BadVarint { .. }),
@@ -503,10 +500,7 @@ fn a_duplicated_metadata_key_is_refused_like_a_duplicated_entry() {
     let mut body = good[..good.len() - 8].to_vec();
     let at = body.windows(4).position(|w| w == b"bbbb").expect("the key is in there");
     body[at..at + 4].copy_from_slice(b"aaaa");
-    let digest = body.iter().fold(0xcbf2_9ce4_8422_2325u64, |mut h, &b| {
-        h ^= b as u64;
-        h.wrapping_mul(0x100_0000_01b3)
-    });
+    let digest = burst::trace::fnv64(&body);
     body.extend_from_slice(&digest.to_le_bytes());
     match Snapshot::from_bytes(&body).unwrap_err() {
         Error::DuplicateEntry { name } => assert!(name.contains("metadata key"), "{name}"),
@@ -538,6 +532,65 @@ fn an_optimizer_with_a_short_v_says_so_rather_than_naming_an_entry() {
 }
 
 #[test]
+fn an_impossible_step_count_is_refused_rather_than_truncated() {
+    // `as i32` silently truncated, so a corrupt-but-correctly-digested t of 2^32 restored as 0 —
+    // and a negative t makes AdamW's 1 - beta^t negative, which flips the sign of every step.
+    // Unreachable from burst's own writer, which is exactly why it needs checking: the contract
+    // is "the right answer or say it cannot".
+    let p = Var::param(Tensor::from_vec(vec![1.0, 2.0], &[2]));
+    let mut opt = AdamW::new(vec![p.clone()], 0.01);
+    p.powf(2.0).sum().backward();
+    opt.step();
+    let saved = opt.snapshot();
+
+    for bad in [1i64 << 32, -1, i64::MIN] {
+        let mut forged = Snapshot::new();
+        for name in saved.names() {
+            let value = if name == "t" { Value::I64(bad) } else { saved.get(name).expect("there").clone() };
+            forged.put(name, value);
+        }
+        let mut fresh = AdamW::new(vec![p.clone()], 0.01);
+        assert_eq!(
+            fresh.restore(&forged).unwrap_err(),
+            Error::ImpossibleStepCount { found: bad },
+            "t = {bad} was accepted"
+        );
+    }
+}
+
+#[test]
+fn saving_over_an_existing_snapshot_does_not_destroy_it_until_the_new_one_is_whole() {
+    // fs::write truncates in place, so a crash partway through saving over a checkpoint loses
+    // both the new snapshot and the old one. save() writes beside the target and renames, so
+    // this checks the obvious consequence: the temporary file is not left behind, and the
+    // target is a complete snapshot afterwards.
+    let dir = std::env::temp_dir().join(format!("burst-snapshot-atomic-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("ckpt.burst");
+
+    let mut first = Run::new(51, 0.0);
+    first.steps(1);
+    first.snapshot().save(&path).expect("writes");
+    let before = std::fs::read(&path).expect("reads");
+
+    let mut second = Run::new(51, 0.0);
+    second.steps(5);
+    second.snapshot().save(&path).expect("overwrites");
+    let after = std::fs::read(&path).expect("reads");
+
+    assert_ne!(before, after, "the second save did not take effect");
+    assert_eq!(Snapshot::from_bytes(&after).expect("valid").digest(), second.snapshot().digest());
+    let leftovers: Vec<_> = std::fs::read_dir(&dir)
+        .expect("lists")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "save left temporary files behind: {leftovers:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn a_varint_that_cannot_fit_gets_its_own_error_not_truncateds() {
     // Distinct failures get distinct codes: "this number does not fit" and "the file ends early"
     // are different problems, and reporting the first as the second (with invented byte counts)
@@ -549,10 +602,7 @@ fn a_varint_that_cannot_fit_gets_its_own_error_not_truncateds() {
     // continuation bytes: more than a u64 can hold.
     let mut body = good[..good.len() - 8].to_vec();
     body.splice(16..17, std::iter::repeat_n(0x80u8, 11));
-    let digest = body.iter().fold(0xcbf2_9ce4_8422_2325u64, |mut h, &b| {
-        h ^= b as u64;
-        h.wrapping_mul(0x100_0000_01b3)
-    });
+    let digest = burst::trace::fnv64(&body);
     body.extend_from_slice(&digest.to_le_bytes());
     assert!(matches!(Snapshot::from_bytes(&body).unwrap_err(), Error::BadVarint { .. }));
 }
@@ -616,11 +666,10 @@ fn forge(mut bytes: Vec<u8>, edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     let body_len = bytes.len() - 8;
     let mut body = bytes[..body_len].to_vec();
     edit(&mut body);
-    // FNV-1a, the same function the format uses.
-    let digest = body.iter().fold(0xcbf2_9ce4_8422_2325u64, |mut h, &b| {
-        h ^= b as u64;
-        h.wrapping_mul(0x100_0000_01b3)
-    });
+    // The real function the format uses, not a copy of it. Three hand-rolled copies of FNV in
+    // one test file is three chances to mistype a constant, which is the mistake #5 already made
+    // once in the library.
+    let digest = burst::trace::fnv64(&body);
     bytes = body;
     bytes.extend_from_slice(&digest.to_le_bytes());
     bytes
@@ -705,7 +754,15 @@ fn a_shape_that_cannot_exist_is_refused_rather_than_overflowing() {
     // Both dimensions are single-byte varints of 1; make them both 0xFFFFFFFF-ish by widening is
     // awkward, so instead rewrite them to large single-byte-encodable values is not possible —
     // use the varint continuation form by replacing the two 0x01 bytes with a big varint.
-    let at = good.windows(2).position(|w| w == [0x01, 0x01]).expect("the two dimensions");
+    // Target the dimensions precisely: kind 0 (tensor), rank 2, then the two 1s. Searching for
+    // the first [0x01, 0x01] found the entry count and the name length instead, which is why the
+    // old version of this test needed to accept Truncated as well — it was corrupting the wrong
+    // bytes and never reached the shape check at all.
+    let at = good
+        .windows(4)
+        .position(|w| w == [0x00, 0x02, 0x01, 0x01])
+        .expect("kind, rank and the two dimensions")
+        + 2;
     let mut body = good[..good.len() - 8].to_vec();
     // usize::MAX as a varint, twice: 10 bytes each.
     let big: Vec<u8> = {
@@ -723,14 +780,15 @@ fn a_shape_that_cannot_exist_is_refused_rather_than_overflowing() {
         v
     };
     body.splice(at..at + 2, big.iter().chain(big.iter()).copied());
-    let digest = body.iter().fold(0xcbf2_9ce4_8422_2325u64, |mut h, &b| {
-        h ^= b as u64;
-        h.wrapping_mul(0x100_0000_01b3)
-    });
+    let digest = burst::trace::fnv64(&body);
     body.extend_from_slice(&digest.to_le_bytes());
 
+    // ImpossibleShape specifically, not "either of two errors". Only this one can fire here, and
+    // accepting Truncated as well would let the test pass if the checked_mul guard were removed:
+    // the wrapped product of [u64::MAX, u64::MAX] is 1, so in release the reader would return Ok
+    // with a nonsense shape rather than any error at all.
     match Snapshot::from_bytes(&body) {
-        Err(Error::ImpossibleShape { .. }) | Err(Error::Truncated { .. }) => {}
+        Err(Error::ImpossibleShape { .. }) => {}
         other => panic!("a shape of [u64::MAX, u64::MAX] gave {other:?}"),
     }
 }
