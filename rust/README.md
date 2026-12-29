@@ -29,6 +29,7 @@ cargo run --release --example resident_train -- 512 256 4 20   # lesson 19: SGD 
 cargo run --release --example resident_adam -- 512 256   # lesson 20: AdamW on the CPU vs on the GPU (a few seconds)
 cargo run --release --example grok -- 23 0.5 1000 --trace runs   # appendix: the same run, traced (a few seconds)
 cargo run --release --example determinism     # determinism: the audit and what the mode costs (instant)
+cargo run --release --example hooks           # taps: what they cost, reading, steering (a few seconds)
 ```
 
 ## Lessons
@@ -1199,6 +1200,137 @@ CPU's AdamW's weights to within 1e-6 (the GPU fuses multiply-adds, the CPU round
 30 AdamW training steps on the GPU follow 30 on the CPU (every loss within 1e-4 relative, the
 loss more than halves, the final weights agree to 1e-4); and `write` waits for queued work
 that still reads the old numbers.
+
+## Surgical tweaking: taps and hooks
+A **tap** is a named point in a computation. The model calls it at each one and carries on with
+whatever comes back — by default its own input, unchanged. Attach a hook and you can **read** a
+tensor mid-pass without stopping the pass, or **change** it and let the model continue with your
+version: add a vector, scale it, zero a feature, replace it outright.
+
+That second one is what a **steering vector** is: a direction added to the residual stream at
+inference, with a coefficient. There is no training run in it, nothing is saved, and it is
+reversible by dropping a guard.
+
+```
+cargo run --release --example hooks      # what a tap costs, then reading, steering, and the trap
+cargo test --release --test hooks        # 12 tests, including the one that matters
+```
+
+```rust
+// Read, without perturbing:
+let (_watch, log) = hooks::record("block.*.out");
+
+// Steer, reversibly:
+let _dial = hooks::on("block.1.out", move |_, x| Some(x + &direction.scale(0.8)));
+```
+
+Names are dotted, and a pattern may end in `*`, which matches any suffix. That is the whole
+matching language: no regex, no dependency, nothing to learn. The taps a GPT fires are `embed`,
+`block.<i>.in`, `block.<i>.attn`, `block.<i>.mlp`, `block.<i>.out`, `final_norm` and `logits`.
+
+**Before using a wide pattern to *modify*:** `block.<i>.out` and `block.<i+1>.in` are the same
+tensor, fired back to back — which is how you can tell the taps are on the residual stream, and
+there is a test asserting the two are bit-identical. For reading that is free. For modifying it
+means a hook on `"*"` or `"block.*"` applies itself **twice at every block boundary**, so a dial
+swept on a wide pattern moves twice as far as its coefficient says. Name the single tap you mean.
+
+### The claim that matters: taps are free
+Taps are meant to **stay compiled in** rather than being a debug build, so the first question is
+whether they perturb the model. They do not, and that is not a timing argument:
+`tests/hooks.rs` runs ten training steps through the tapped model and checks the result against
+a digest **taken on `main` before the taps existed** — `2fd158f0d21ad30f`. A digest taken from
+the tapped build would only have said the tapped build agrees with itself.
+
+The fast path is one thread-local `bool` read and a `Var::clone`, which is a refcount bump — and
+**no allocation on the path the model takes**, which took a correction to become true. The first
+version formatted the tap names with `format!` inside the forward pass: about 17 ns and an
+allocation each, against a tap's 0.7 ns, so the label cost 25 times the thing it labelled and the
+"no allocation" claim was false of the only path that matters. The names are now built once in
+`Gpt::new` (`hooks::BlockTaps`) and the pass only borrows them.
+
+Measured (`cargo run --release --example hooks -- 20`, Apple M6):
+
+| 1,000,000 calls | ns each | spread |
+|---|---|---|
+| `hooks::tap`, nothing attached | 0.72 | 28.6% |
+| `Var::clone`, for comparison | 0.75 | 19.8% |
+
+The difference came out at −0.03 ns against a noise band of 0.21 ns, so what was measured is
+that **the thread-local read is below this measurement's resolution** — not that it is zero. The
+example works that out and says so itself.
+
+Using the hooks does cost something, and it is worth knowing which part:
+
+| per forward pass, 15 taps firing | run 1, ms | x plain | run 2, ms | x plain |
+|---|---|---|---|---|
+| nothing attached | 2.815 | 1.000 | 2.800 | 1.000 |
+| a watcher on every tap | 3.204 | 1.138 | 3.203 | 1.144 |
+| recording every tap (a real copy of each tensor) | 3.230 | 1.148 | 3.226 | 1.152 |
+
+**Two runs, because one would not have been evidence.** The baseline's own best-to-worst spread
+on this machine is 15–30% depending on what else is running, which is wider than the ~14%
+overhead being reported — so on a single run that overhead sits inside the noise. What makes it
+believable is that two independent runs agree to within a few thousandths. The example prints
+that comparison and says which of the two it measured, rather than leaving the reader to notice
+that the spread column is bigger than the result.
+
+### A dial, swept
+From the example: one direction (alternating +1/−1 across the width) added at `block.1.out`, with
+the guard dropped between each so the model returns to baseline.
+
+| coefficient | loss | moved by |
+|---|---|---|
+| 0 (no hook) | 39.731274 | — |
+| 0.25 | 39.261055 | −0.470219 |
+| 0.5 | 37.742043 | −1.989231 |
+| 1 | 32.997139 | −6.734135 |
+| 2 | 24.074701 | −15.656572 |
+| 4 | 16.833817 | −22.897457 |
+
+Coefficient 0 is the baseline **exactly**, which a test pins down: a dial sweep whose zero is not
+the baseline is measuring the hook's existence as well as its setting.
+
+### The trap, found by a test failing
+The first version of that sweep used a uniform direction — `[1.0; width]` — and measured almost
+nothing: 0, 0, 1.9e-6, 1.9e-6. The reason is `ln_f`. **A LayerNorm subtracts the mean, so a
+constant added to every channel is removed again before the logits.** At coefficient 4:
+
+| direction | moved the loss by |
+|---|---|
+| uniform (all +1) | 0.00000000 |
+| alternating +1/−1 | 22.89745712 |
+
+Exactly zero, not approximately. So anything steering the residual stream just before a
+LayerNorm has to **vary across channels** or it does nothing at all — which is worth knowing
+before deriving steering vectors on this stack, and is now its own test so it cannot quietly
+stop being true.
+
+The reading table from the example shows the same thing from the other side: `final_norm` comes
+out with an rms of exactly 1.0000, and each `block.<i>.out` is bit-identical to `block.<i+1>.in`,
+which is how you can tell the taps really are on the residual stream.
+
+### Hooks and determinism
+A hook is **part of the computation**, not a spectator: gradients flow through it, so a steering
+vector the forward pass sees is one the backward pass sees too (tested). Two runs with the same
+hooks give the same bits; two runs with different hooks are different runs, and should be — that
+is the point of a dial.
+
+Hooks are per thread, like `use_gpu` and `determinism::enter`, so one experiment cannot steer
+another's model. Every registration returns a guard and dropping it removes the hook, so a hook
+cannot be left attached by accident.
+
+Those two promises are enforced rather than described. The ids come from a thread-local counter,
+so two threads both hand out id 0 — meaning a guard moved to another thread and dropped there
+would detach *that* thread's hook and leave its own attached for ever, with nothing able to
+detach it. `Attached` is therefore deliberately **not `Send`**, with a `compile_fail` doctest
+holding it that way. What this module cannot do is notice a hook that reads the
+clock or an unseeded random number; seed anything random in a hook, as the rest of burst does.
+
+One footgun it does catch: a hook that runs a forward pass **re-enters its own tap**, which
+without a guard recurses until the stack runs out — and "compare this activation against the same
+model's baseline" is a natural thing to write. Sixteen hooks deep is a named panic that says what
+to do about it, rather than a crash with no explanation. One level of nesting (a hook that taps
+something else) is fine and is tested.
 
 ## Determinism: same state in, same bits out
 burst is meant to be an instrument, and an instrument you cannot re-read is not an instrument.
