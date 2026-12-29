@@ -55,6 +55,11 @@ pub fn pow_mod(mut base: u64, mut exp: u64, p: u64) -> u64 {
 /// **Fermat's little theorem**: for prime p and a not a multiple of p, a^(p-1) ≡ 1 (mod p).
 /// Split off one a: a · a^(p-2) ≡ 1, so a^(p-2) is the inverse.
 pub fn inv_mod(a: u64, p: u64) -> Option<u64> {
+    // `a % p == 0` used to divide by zero here, which at least stopped a nonsense modulus loudly.
+    // `is_multiple_of(0)` is defined as `self == 0`, so the guard quietly stopped being total:
+    // inv_mod(a, 0) now falls through to underflow `p - 1` instead. A modulus of 0 or 1 has no
+    // multiplicative inverses to find, so say so rather than letting it crash somewhere later.
+    debug_assert!(p > 1, "inv_mod needs a modulus greater than 1, got {p}");
     if a.is_multiple_of(p) {
         None
     } else {

@@ -2,6 +2,9 @@
 name = "burst"
 version = "0.1.0"
 edition = "2021"
+# u64::is_multiple_of (1.87) and Option::is_none_or (1.82) came in with the clippy cleanup, so the
+# floor is no longer "any recent toolchain". Stated rather than left to be discovered.
+rust-version = "1.87"
 license = "AGPL-3.0-or-later"
 description = "A small PyTorch-style library built from scratch, to learn how PyTorch works and where its edges are."
 

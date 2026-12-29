@@ -78,9 +78,14 @@ fn fast_erfc_is_within_its_stated_error() {
 
 #[test]
 // The reference values below are f64 literals copied from PyTorch and assigned to f32. clippy
-// calls that excessive precision and would have us truncate them — but the extra digits are the
-// fixture: they are what PyTorch said, and rounding them by hand would make this test compare
-// burst against my arithmetic instead of against PyTorch's.
+// calls that excessive precision and suggests the shortest decimal that round-trips to the same
+// f32 — `0.841_344_8_f32` for the first one.
+//
+// To be exact about why that is declined, because an earlier version of this comment was not:
+// clippy's rewrite does NOT change a single bit. I checked all four. It is kept verbatim for
+// PROVENANCE, not precision — `0.8413447460685429` is recognisably what PyTorch printed, and
+// `0.841_344_8` is recognisably something a tool decided. In a teaching repo a fixture should
+// look like a fixture, so the reader can see where the number came from.
 #[allow(clippy::excessive_precision)]
 fn gelu_is_the_exact_erf_form_not_the_tanh_one() {
     // x · Φ(x), from Python: PyTorch's F.gelu with approximate='none'.
@@ -122,9 +127,10 @@ fn gelu_is_the_exact_erf_form_not_the_tanh_one() {
 // ---------- LayerNorm ----------
 
 #[test]
-// Reference values again: f64 literals assigned to f32, where the extra digits are what makes
-// the "eps is really inside" and "the variance is the biased one" assertions below distinguishable
-// at all. Truncating them would collapse the very differences being measured.
+// Reference values again, kept verbatim for the same reason as the block above: provenance, not
+// precision. (The earlier wording claimed truncating them would collapse the differences the
+// assertions below measure. That was wrong — clippy's rewrite is bit-identical and the tests pass
+// either way. The digits are kept because they are visibly hand-worked, not tool-rounded.)
 #[allow(clippy::excessive_precision)]
 fn layer_norm_matches_hand_computed_values() {
     // x = [1, 2, 3, 4]: mean 2.5, biased variance (2.25 + 0.25 + 0.25 + 2.25) / 4 = 1.25.

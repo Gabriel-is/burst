@@ -223,6 +223,9 @@ fn multiplication_mod_7_fails_only_at_zero() {
     assert!(nonzero.is_group());
     // Its inverses match Fermat's little theorem.
     let inv = nonzero.inverses().unwrap();
+    // take(6) alone would pass vacuously on a short vector; the old `for a in 0..6` would at
+    // least have panicked. Assert the length so the loop still has something to prove.
+    assert_eq!(inv.len(), 6, "Z/7 without zero has six invertible elements");
     for (a, &got) in inv.iter().enumerate().take(6) {
         assert_eq!(got as u64 + 1, inv_mod(a as u64 + 1, 7).unwrap());
     }

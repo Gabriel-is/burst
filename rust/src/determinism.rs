@@ -216,9 +216,14 @@ mod tests {
     use super::*;
 
     #[test]
+    // The `to_vec()` is the point: this checks the digest depends on the *contents* and not on the
+    // container they arrived in, so an array and a Vec of the same numbers agree. Taking clippy's
+    // advice and dropping it made both arms `&[f32]` from the same array, which is a tautology
+    // that cannot fail — and this test is named for the thing it then stopped checking.
+    #[allow(clippy::unnecessary_to_owned)]
     fn the_same_bits_give_the_same_digest() {
         let xs = [1.0f32, -2.5, 0.0, 1e-30];
-        assert_eq!(Digest::of_f32(&xs), Digest::of_f32(xs.as_ref()));
+        assert_eq!(Digest::of_f32(&xs), Digest::of_f32(&xs.to_vec()));
     }
 
     #[test]
