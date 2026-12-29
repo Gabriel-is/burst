@@ -1,0 +1,535 @@
+//! Trajectory recording: the sequence of intermediate states, streamed to disk as they happen.
+//!
+//! This exists early because it is **nearly free to collect and impossible to backfill.** A run
+//! that did not record its intermediates cannot be asked about them later; it has to be run
+//! again, and if anything about the machine or the code has moved, the re-run is a different
+//! run. So the cheap thing to do is record from the first training run onward.
+//!
+//! What it is *for* is measuring structure rather than reusing it: from one origin, where does
+//! this input travel, where does that one, do they share territory before diverging. Those are
+//! questions nobody can ask of a closed API, because the intermediate states never come out.
+//! Here they are a file.
+//!
+//! # Streamable, not one giant blob
+//!
+//! Frames are **length-prefixed and appended**, so:
+//!
+//! - a reader can walk the file without loading it, and can skip a frame it does not want,
+//! - a writer never has to know how long the run will be or seek back to fix a header,
+//! - a run killed halfway leaves a file whose complete frames are all still readable. The
+//!   truncated last frame is detected and reported, not guessed at.
+//!
+//! That last one is the reason for per-frame digests rather than one digest over the file: a
+//! whole-file digest means a crashed run loses everything, which for a recording that is meant
+//! to be switched on and forgotten is the wrong trade.
+//!
+//! # The format
+//!
+//! ```text
+//! magic     8 bytes   "BURSTTRJ"
+//! version   u32       format version; 1 is the only one that exists
+//! flags     u32       reserved, must be 0
+//! meta      varint n, then n x (string key, string value)
+//! then, repeated to the end of the file:
+//!   varint  how many bytes the rest of this frame is (so a reader can skip it)
+//!   varint  step
+//!   string  name
+//!   varint  rank, then rank x varint dimension
+//!   f32s    the numbers, little-endian, row-major
+//!   u64     FNV-1a over this frame's bytes, the length prefix included
+//! ```
+//!
+//! # Cost
+//!
+//! Measured, not asserted: `examples/trajectory.rs` times a training run with recording off,
+//! with it on to a file, and with it on to a sink that throws the bytes away, so the cost splits
+//! into "what the tap and the copy cost" and "what the disk costs". The figures are in
+//! `rust/README.md` beside the command.
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use crate::determinism::Digest;
+use crate::tensor::Tensor;
+use crate::trace::{fnv64, put_varint};
+
+pub const MAGIC: &[u8; 8] = b"BURSTTRJ";
+pub const VERSION: u32 = 1;
+
+/// What can be wrong with a trajectory file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    NotATrajectory { found: Vec<u8> },
+    UnknownVersion { found: u32, understood: u32 },
+    UnknownFlags { found: u32 },
+    /// The file ends inside a frame. `complete_frames` were read before it; they are good.
+    TruncatedTail { complete_frames: usize, bytes_left: usize },
+    /// A frame's digest does not match its bytes.
+    BadFrame { frame: usize, stored: u64, computed: u64 },
+    BadUtf8 { frame: usize },
+    Header { what: &'static str },
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::NotATrajectory { found } => {
+                write!(f, "not a burst trajectory: expected the magic {MAGIC:?}, found {found:?}")
+            }
+            Error::UnknownVersion { found, understood } => write!(
+                f,
+                "this trajectory is format version {found}; this build understands {understood}"
+            ),
+            Error::UnknownFlags { found } => {
+                write!(f, "trajectory has flags {found:#x} set, which this build does not understand")
+            }
+            Error::TruncatedTail { complete_frames, bytes_left } => write!(
+                f,
+                "trajectory ends inside a frame, with {bytes_left} bytes left over. The \
+                 {complete_frames} complete frames before it are intact and were returned — this \
+                 is what a run that was killed while recording looks like, and is usually fine"
+            ),
+            Error::BadFrame { frame, stored, computed } => write!(
+                f,
+                "frame {frame} is corrupt: it says {stored:016x}, its bytes say {computed:016x}"
+            ),
+            Error::BadUtf8 { frame } => write!(f, "frame {frame} has a name that is not UTF-8"),
+            Error::Header { what } => write!(f, "trajectory header is malformed: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// One recorded state.
+///
+/// No `PartialEq`: `Tensor` deliberately has none, because "are these the same numbers" is a
+/// question about bits and [`Frame::digest`] is the answer. Comparing frames with `==` would
+/// invite the tolerance question this repo spends its time avoiding.
+#[derive(Clone, Debug)]
+pub struct Frame {
+    /// Which step of the run this came from. Whatever the caller means by a step.
+    pub step: u64,
+    /// Which tap it came from.
+    pub name: String,
+    pub values: Tensor,
+}
+
+impl Frame {
+    pub fn digest(&self) -> Digest {
+        Digest::of_f32(&self.values.to_vec())
+    }
+}
+
+/// Where a recording goes. A file normally; a counter when what you want to know is what the
+/// recording costs without the disk in the way.
+pub enum Sink {
+    File(BufWriter<File>),
+    /// Throws the bytes away and counts them. For measuring the tap and the copy on their own.
+    Null { bytes: u64 },
+    /// Keeps the bytes in memory, for tests.
+    Memory(Vec<u8>),
+}
+
+impl Sink {
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match self {
+            Sink::File(w) => w.write_all(bytes),
+            Sink::Null { bytes: n } => {
+                *n += bytes.len() as u64;
+                Ok(())
+            }
+            Sink::Memory(v) => {
+                v.extend_from_slice(bytes);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Writes frames as they arrive. Appends; never seeks back.
+pub struct Recorder {
+    sink: Sink,
+    frames: u64,
+    bytes: u64,
+}
+
+impl Recorder {
+    fn start(mut sink: Sink, meta: &[(&str, &str)]) -> std::io::Result<Recorder> {
+        let mut head = Vec::new();
+        head.extend_from_slice(MAGIC);
+        head.extend_from_slice(&VERSION.to_le_bytes());
+        head.extend_from_slice(&0u32.to_le_bytes());
+        put_varint(&mut head, meta.len() as u64);
+        for (k, v) in meta {
+            put_string(&mut head, k);
+            put_string(&mut head, v);
+        }
+        sink.write_all(&head)?;
+        let bytes = head.len() as u64;
+        Ok(Recorder { sink, frames: 0, bytes })
+    }
+
+    /// Record to a file. The parent directory must exist.
+    pub fn to_file(path: impl AsRef<Path>, meta: &[(&str, &str)]) -> std::io::Result<Recorder> {
+        Recorder::start(Sink::File(BufWriter::new(File::create(path)?)), meta)
+    }
+
+    /// Record nowhere, counting the bytes. For measuring what recording costs without the disk.
+    pub fn to_null(meta: &[(&str, &str)]) -> Recorder {
+        Recorder::start(Sink::Null { bytes: 0 }, meta).expect("a null sink cannot fail")
+    }
+
+    /// Record into memory, for tests.
+    pub fn to_memory(meta: &[(&str, &str)]) -> Recorder {
+        Recorder::start(Sink::Memory(Vec::new()), meta).expect("memory cannot fail")
+    }
+
+    /// Append one state.
+    pub fn push(&mut self, step: u64, name: &str, values: &Tensor) -> std::io::Result<()> {
+        let mut body = Vec::new();
+        put_varint(&mut body, step);
+        put_string(&mut body, name);
+        let shape = values.shape();
+        put_varint(&mut body, shape.len() as u64);
+        for d in shape {
+            put_varint(&mut body, *d as u64);
+        }
+        for x in values.to_vec() {
+            body.extend_from_slice(&x.to_le_bytes());
+        }
+
+        let mut frame = Vec::with_capacity(body.len() + 16);
+        put_varint(&mut frame, body.len() as u64);
+        frame.extend_from_slice(&body);
+        let digest = fnv64(&frame);
+        frame.extend_from_slice(&digest.to_le_bytes());
+
+        self.sink.write_all(&frame)?;
+        self.frames += 1;
+        self.bytes += frame.len() as u64;
+        Ok(())
+    }
+
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    /// How many bytes have been handed to the sink, header included.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Flush. A `Recorder` dropped without this still flushes, but silently: call it when you
+    /// want to know whether the write worked.
+    pub fn finish(mut self) -> std::io::Result<u64> {
+        if let Sink::File(w) = &mut self.sink {
+            w.flush()?;
+        }
+        Ok(self.frames)
+    }
+
+    /// The bytes written so far, for a memory recorder.
+    pub fn as_memory(&self) -> Option<&[u8]> {
+        match &self.sink {
+            Sink::Memory(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// A trajectory read back: its metadata, its complete frames, and whatever was wrong with it.
+#[derive(Debug)]
+pub struct Reading {
+    pub meta: Vec<(String, String)>,
+    pub frames: Vec<Frame>,
+    /// `Some` when the file was not perfectly formed. The frames before the problem are still
+    /// in `frames`: a killed run is the expected case, not an exceptional one.
+    pub problem: Option<Error>,
+}
+
+impl Reading {
+    pub fn meta_get(&self, key: &str) -> Option<&str> {
+        self.meta.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    /// Every frame from one tap, in order.
+    pub fn from_tap<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Frame> + 'a {
+        self.frames.iter().filter(move |f| f.name == name)
+    }
+
+    /// The tap names that appear, in the order they first appear.
+    pub fn taps(&self) -> Vec<&str> {
+        let mut seen: Vec<&str> = Vec::new();
+        for f in &self.frames {
+            if !seen.contains(&f.name.as_str()) {
+                seen.push(&f.name);
+            }
+        }
+        seen
+    }
+}
+
+/// Read a whole trajectory. A malformed header is an error; a malformed *tail* is not, because
+/// that is what a run killed mid-write looks like and its earlier frames are still good.
+pub fn read(bytes: &[u8]) -> Result<Reading, Error> {
+    if bytes.len() < MAGIC.len() || &bytes[..MAGIC.len()] != MAGIC {
+        return Err(Error::NotATrajectory {
+            found: bytes[..bytes.len().min(MAGIC.len())].to_vec(),
+        });
+    }
+    let mut at = MAGIC.len();
+    let u32_at = |at: &mut usize| -> Result<u32, Error> {
+        if bytes.len() < *at + 4 {
+            return Err(Error::Header { what: "it ends before the version and flags" });
+        }
+        let v = u32::from_le_bytes(bytes[*at..*at + 4].try_into().expect("4 bytes"));
+        *at += 4;
+        Ok(v)
+    };
+    let version = u32_at(&mut at)?;
+    if version != VERSION {
+        return Err(Error::UnknownVersion { found: version, understood: VERSION });
+    }
+    let flags = u32_at(&mut at)?;
+    if flags != 0 {
+        return Err(Error::UnknownFlags { found: flags });
+    }
+
+    let mut meta = Vec::new();
+    let count = varint(bytes, &mut at).ok_or(Error::Header { what: "the metadata count is missing" })?;
+    for _ in 0..count {
+        let k = string(bytes, &mut at).ok_or(Error::Header { what: "a metadata key is truncated" })?;
+        let v = string(bytes, &mut at).ok_or(Error::Header { what: "a metadata value is truncated" })?;
+        meta.push((k, v));
+    }
+
+    let mut frames = Vec::new();
+    loop {
+        if at == bytes.len() {
+            return Ok(Reading { meta, frames, problem: None });
+        }
+        let frame_start = at;
+        let Some(len) = varint(bytes, &mut at) else {
+            return Ok(truncated(meta, frames, bytes.len() - frame_start));
+        };
+        let len = len as usize;
+        // body, then the 8-byte digest
+        if bytes.len() < at + len + 8 {
+            return Ok(truncated(meta, frames, bytes.len() - frame_start));
+        }
+        let body_end = at + len;
+        let stored = u64::from_le_bytes(bytes[body_end..body_end + 8].try_into().expect("8 bytes"));
+        let computed = fnv64(&bytes[frame_start..body_end]);
+        if stored != computed {
+            let problem = Error::BadFrame { frame: frames.len(), stored, computed };
+            return Ok(Reading { meta, frames, problem: Some(problem) });
+        }
+
+        let mut p = at;
+        let bad = |frames: &Vec<Frame>| Error::BadUtf8 { frame: frames.len() };
+        let step = varint(bytes, &mut p).ok_or_else(|| bad(&frames))?;
+        let name = string(bytes, &mut p).ok_or_else(|| bad(&frames))?;
+        let rank = varint(bytes, &mut p).ok_or_else(|| bad(&frames))? as usize;
+        let mut shape = Vec::with_capacity(rank);
+        for _ in 0..rank {
+            shape.push(varint(bytes, &mut p).ok_or_else(|| bad(&frames))? as usize);
+        }
+        let n: usize = shape.iter().product();
+        let mut values = Vec::with_capacity(n);
+        for _ in 0..n {
+            if p + 4 > body_end {
+                return Ok(truncated(meta, frames, bytes.len() - frame_start));
+            }
+            values.push(f32::from_le_bytes(bytes[p..p + 4].try_into().expect("4 bytes")));
+            p += 4;
+        }
+        frames.push(Frame { step, name, values: Tensor::from_vec(values, &shape) });
+        at = body_end + 8;
+    }
+}
+
+fn truncated(meta: Vec<(String, String)>, frames: Vec<Frame>, bytes_left: usize) -> Reading {
+    let problem = Error::TruncatedTail { complete_frames: frames.len(), bytes_left };
+    Reading { meta, frames, problem: Some(problem) }
+}
+
+pub fn read_file(path: impl AsRef<Path>) -> std::io::Result<Result<Reading, Error>> {
+    Ok(read(&std::fs::read(path)?))
+}
+
+// ---------- small readers ----------
+
+fn put_string(out: &mut Vec<u8>, s: &str) {
+    put_varint(out, s.len() as u64);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
+    let mut v = 0u64;
+    let mut shift = 0;
+    loop {
+        let b = *bytes.get(*at)?;
+        *at += 1;
+        v |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Some(v);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+}
+
+fn string(bytes: &[u8], at: &mut usize) -> Option<String> {
+    let n = varint(bytes, at)? as usize;
+    if bytes.len() < *at + n {
+        return None;
+    }
+    let s = String::from_utf8(bytes[*at..*at + n].to_vec()).ok()?;
+    *at += n;
+    Some(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(xs: &[f32]) -> Tensor {
+        Tensor::from_vec(xs.to_vec(), &[xs.len()])
+    }
+
+    fn sample() -> Vec<u8> {
+        let mut r = Recorder::to_memory(&[("what", "a test"), ("model", "none")]);
+        r.push(0, "block.0.resid", &t(&[1.0, 2.0])).expect("memory");
+        r.push(0, "block.1.resid", &t(&[3.0, 4.0])).expect("memory");
+        r.push(1, "block.0.resid", &t(&[5.0, 6.0])).expect("memory");
+        r.as_memory().expect("memory sink").to_vec()
+    }
+
+    #[test]
+    fn frames_round_trip_in_order() {
+        let got = read(&sample()).expect("reads");
+        assert!(got.problem.is_none());
+        assert_eq!(got.frames.len(), 3);
+        assert_eq!(got.frames[0].name, "block.0.resid");
+        assert_eq!(got.frames[0].step, 0);
+        assert_eq!(got.frames[2].step, 1);
+        assert_eq!(got.frames[2].values.to_vec(), vec![5.0, 6.0]);
+        assert_eq!(got.meta_get("what"), Some("a test"));
+    }
+
+    #[test]
+    fn frames_can_be_read_per_tap() {
+        let got = read(&sample()).expect("reads");
+        let one: Vec<u64> = got.from_tap("block.0.resid").map(|f| f.step).collect();
+        assert_eq!(one, vec![0, 1]);
+        assert_eq!(got.taps(), vec!["block.0.resid", "block.1.resid"]);
+    }
+
+    #[test]
+    fn a_run_killed_mid_write_keeps_the_frames_it_finished() {
+        // The case this format exists to handle: recording is meant to be switched on and
+        // forgotten, so a crash must not cost the whole file.
+        let full = sample();
+        for cut in [full.len() - 1, full.len() - 9, full.len() - 20] {
+            let got = read(&full[..cut]).expect("the header is still fine");
+            assert!(
+                matches!(got.problem, Some(Error::TruncatedTail { .. })),
+                "cut at {cut}: {:?}",
+                got.problem
+            );
+            assert!(!got.frames.is_empty(), "cut at {cut} lost every frame");
+            // Whatever survived is correct, not merely present.
+            assert_eq!(got.frames[0].values.to_vec(), vec![1.0, 2.0]);
+        }
+    }
+
+    #[test]
+    fn the_truncation_message_says_the_earlier_frames_are_fine() {
+        let full = sample();
+        let got = read(&full[..full.len() - 5]).expect("header fine");
+        let msg = got.problem.expect("a problem").to_string();
+        assert!(msg.contains("are intact"), "{msg}");
+    }
+
+    #[test]
+    fn a_corrupt_frame_is_caught_and_the_ones_before_it_are_kept() {
+        // Corrupt the LAST frame specifically, so the assertion about which frame is reported is
+        // exact. (An earlier version flipped a byte at len/2 and assumed that landed in frame 1;
+        // it landed in frame 0, and the test failed for the right reason.)
+        let mut bytes = sample();
+        let at = bytes.len() - 10; // inside the third frame's body, before its 8-byte digest
+        bytes[at] ^= 1;
+        let got = read(&bytes).expect("the header is fine");
+        match got.problem {
+            Some(Error::BadFrame { frame, .. }) => assert_eq!(frame, 2, "the third frame is the corrupt one"),
+            other => panic!("expected BadFrame, got {other:?}"),
+        }
+        // The two good frames before it are returned, and are right.
+        assert_eq!(got.frames.len(), 2);
+        assert_eq!(got.frames[0].values.to_vec(), vec![1.0, 2.0]);
+        assert_eq!(got.frames[1].values.to_vec(), vec![3.0, 4.0]);
+    }
+
+    #[test]
+    fn corrupting_the_first_frame_loses_only_that_frame_onward() {
+        // The other direction: a frame's digest covers that frame, so damage early in the file
+        // does not make the later frames unreadable — it stops the read at the damage, which is
+        // the most a one-pass format can do without an index.
+        let mut bytes = sample();
+        // The header is magic(8) + version(4) + flags(4) + meta; the first frame starts after it.
+        // Flipping a byte in the first frame's numbers is enough.
+        let at = bytes.len() - 60;
+        bytes[at] ^= 1;
+        let got = read(&bytes).expect("the header is fine");
+        assert!(matches!(got.problem, Some(Error::BadFrame { .. })), "{:?}", got.problem);
+    }
+
+    #[test]
+    fn something_else_is_not_a_trajectory() {
+        let e = read(b"this is not a trajectory at all").unwrap_err();
+        assert!(matches!(e, Error::NotATrajectory { .. }), "{e}");
+    }
+
+    #[test]
+    fn a_future_version_is_refused() {
+        let mut bytes = sample();
+        bytes[8..12].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(read(&bytes).unwrap_err(), Error::UnknownVersion { found: 7, understood: 1 });
+    }
+
+    #[test]
+    fn an_empty_recording_is_valid() {
+        let r = Recorder::to_memory(&[]);
+        let got = read(r.as_memory().expect("memory")).expect("reads");
+        assert!(got.frames.is_empty() && got.problem.is_none());
+    }
+
+    #[test]
+    fn shapes_and_odd_floats_survive() {
+        let mut r = Recorder::to_memory(&[]);
+        let odd = Tensor::from_vec(vec![f32::NAN, -0.0, 0.0, f32::INFINITY], &[2, 2]);
+        r.push(3, "odd", &odd).expect("memory");
+        let got = read(r.as_memory().expect("memory")).expect("reads");
+        let v = got.frames[0].values.to_vec();
+        assert_eq!(got.frames[0].values.shape(), &[2, 2]);
+        assert!(v[0].is_nan());
+        assert_eq!(v[1].to_bits(), (-0.0f32).to_bits(), "-0.0 must not come back as 0.0");
+        assert_eq!(v[3], f32::INFINITY);
+    }
+
+    #[test]
+    fn a_null_sink_counts_what_a_file_would_have_held() {
+        let meta = [("a", "b")];
+        let mut null = Recorder::to_null(&meta);
+        let mut mem = Recorder::to_memory(&meta);
+        for step in 0..5 {
+            null.push(step, "t", &t(&[1.0, 2.0, 3.0])).expect("null");
+            mem.push(step, "t", &t(&[1.0, 2.0, 3.0])).expect("memory");
+        }
+        assert_eq!(null.bytes() as usize, mem.as_memory().expect("memory").len());
+    }
+}

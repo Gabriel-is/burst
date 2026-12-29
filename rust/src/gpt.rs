@@ -287,9 +287,10 @@ impl Block {
     /// step for no measurable gain. `tests/hooks.rs` checks the output is bit-identical to the
     /// pre-taps model.
     pub fn forward_tapped(&self, x: &Var, drop: &Dropout, taps: &crate::hooks::BlockTaps) -> Var {
-        // `taps.input` is fired by `Gpt::forward` before it calls this, not here, so that a block
-        // driven on its own still reports where its input was. Without it `BlockTaps::bare().input`
-        // would be a field nothing ever reads.
+        // `taps.input` is fired HERE rather than by the caller, so that a block driven on its own
+        // still reports where its input was — and so that it is fired exactly once, since a
+        // modifying hook on a tap fired twice would apply itself twice. (The comment here used to
+        // say the opposite of the line below it, which a review caught.)
         let x = &crate::hooks::tap(&taps.input, x);
         let a = self.att.forward_causal_dropout(&self.ln1.forward(x), drop);
         let a = crate::hooks::tap(&taps.attn, &a);
