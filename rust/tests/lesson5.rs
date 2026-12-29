@@ -203,10 +203,17 @@ fn pairwise_sum_stays_accurate_where_left_to_right_fails() {
     // these, and a figure in a teaching repo is the product: the only way to keep a documented
     // number true is to make a test fail when it stops being true.
     //
-    // This doubles as a canary for accidental re-association. Every one of these is bit-identical
-    // across rustc -O and -O0, and matches the same loop in C with -ffp-contract=off. If a
-    // compiler flag, a fast-math setting or a vectorised rewrite ever reorders this sum, these
-    // are the assertions that notice.
+    // This doubles as a canary for accidental re-association. Every value below came out
+    // bit-identical across `rustc -C opt-level=0` and `-C opt-level=3`, both cargo profiles, and
+    // the same loop in C built with `cc -O2 -ffp-contract=off`. If a compiler flag, a fast-math
+    // setting or a vectorised rewrite ever reorders this sum, these are the assertions that
+    // notice.
+    //
+    // The baseline matters when quoting a percentage, so: `truth` here is 0.1f64 * 2^24 =
+    // 1,677,721.6, the decimal intent. Against the exact f32 total (1,677,721.625, because 0.1 is
+    // not 0.1 in f32) the overshoot is 15.340292% rather than 15.340291%, and the pairwise error
+    // is 0.0000075% rather than 0.0000089%. Both baselines are defensible; mixing them silently
+    // is not.
     assert_eq!(left_to_right, 1_935_089.0, "the documented left-to-right total changed");
     assert_eq!(pairs, 1_677_721.8, "the documented pairwise total changed");
     assert!(
@@ -252,6 +259,25 @@ fn the_left_to_right_sum_has_not_reached_where_it_would_stall() {
          documented sum has ({}), so the stalling value is not that sum's answer",
         1u64 << 24
     );
+}
+
+#[test]
+fn the_other_numbers_the_docs_quote_are_pinned_too() {
+    // `src/tensor.rs` claims "every figure here is checked by a test", and the README quotes two
+    // more: that ten 0.1s come to 1.0000001192, and that the gap between neighbouring floats at
+    // 2^24 is 2. A claim about pinning figures has to pin all of them.
+    let mut ten = 0.0f32;
+    for _ in 0..10 {
+        ten += 0.1;
+    }
+    assert_eq!(ten, 1.000_000_1, "the documented value of ten 0.1s added up");
+    assert_ne!(ten, 1.0);
+
+    let big = 16_777_216.0f32; // 2^24
+    assert_eq!(f32::from_bits(big.to_bits() + 1) - big, 2.0, "the documented gap at 2^24");
+
+    // And the exact f32 total the comment gives as the other baseline.
+    assert_eq!((0.1f32 as f64) * (1u64 << 24) as f64, 1_677_721.625);
 }
 
 #[test]
