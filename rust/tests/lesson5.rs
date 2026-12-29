@@ -235,6 +235,13 @@ fn the_left_to_right_sum_has_not_reached_where_it_would_stall() {
     //
     let stall = 2_097_152.0f32; // 2^21
     assert_eq!(stall + 0.1, stall, "2^21 should be where adding 0.1 stops doing anything");
+    // The documented reason, not just the effect: the gap between neighbouring floats reaches
+    // 0.25 here, and 0.1 is less than half of that, so it rounds to nothing. This was the last
+    // figure in the comment that nothing checked.
+    assert_eq!(f32::from_bits(stall.to_bits() + 1) - stall, 0.25, "the documented gap at 2^21");
+    // And just below, where the gap is 0.125 and 0.1 is more than half of it, so it rounds up.
+    let below = 1_048_576.0f32; // 2^20
+    assert_eq!(f32::from_bits(below.to_bits() + 1) - below, 0.125, "the documented gap at 2^20");
     // One float below the stall, 0.1 still moves it: the stall is exactly at 2^21, not before.
     let just_under = f32::from_bits(stall.to_bits() - 1);
     assert_ne!(just_under + 0.1, just_under);
@@ -275,7 +282,9 @@ fn the_two_baselines_give_the_percentages_the_docs_quote() {
     assert!(exact > decimal, "the exact f32 total should be the larger baseline");
 
     let pct = |value: f64, base: f64| (value - base) / base * 100.0;
-    let close = |a: f64, b: f64| (a - b).abs() < 5e-7;
+    // 1e-6, not 5e-7: the two baselines differ by about 1.7e-6, so this still tells them apart,
+    // and the tightest of these four gaps was using 90% of a 5e-7 budget.
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
 
     assert!(close(pct(left_to_right, decimal), 15.340292), "{}", pct(left_to_right, decimal));
     assert!(close(pct(left_to_right, exact), 15.340291), "{}", pct(left_to_right, exact));

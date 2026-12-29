@@ -75,31 +75,29 @@ pub fn broadcast_shapes(a: &[usize], b: &[usize]) -> Vec<usize> {
 
 /// Add numbers by splitting the list in half, summing each half, then adding the two.
 ///
-/// Adding left to right in f32 goes wrong for long lists: once the running total is big, each
-/// small number lands between two representable values and gets rounded to one of them. 2^24 =
-/// 16,777,216 copies of 0.1 should total 1,677,721.6 — or 1,677,721.625 exactly, since 0.1 is
-/// not 0.1 in f32 either. Left to right gives **1,935,089**, which
-/// is **15.3% too high** — too high, not too low, because 0.1 is more than half of the gap
-/// between neighbouring floats up there, so it rounds up more often than down.
+/// **Why left to right fails.** Once the running total is big, each small number lands between
+/// two representable floats and is rounded to one of them. Adding 2^24 = 16,777,216 copies of
+/// 0.1 should total 1,677,721.6; left to right gives **1,935,089**, which is **15.3% too high**.
 ///
-/// It is worth being exact about where it ends up, because the obvious guess is wrong. The
-/// accumulator does eventually stall at 2,097,152 = 2^21, where the gap between floats reaches
-/// 0.25 and adding 0.1 rounds to nothing at all — but it takes **18,073,720** additions to get
-/// there, and this sum only has 16,777,216 of them. So the stalling value is a real number about
-/// a different computation, and quoting it for this one overstates the error by 10 points.
+/// Too *high*, which is the part worth understanding: between 2^20 and 2^21 the gap between
+/// neighbouring floats is 0.125, and 0.1 is more than half of that, so every addition rounds up
+/// to a full 0.125 rather than down to nothing. The sum drifts upward until the gap reaches 0.25
+/// at 2^21 — where 0.1 is now *less* than half a gap, every addition rounds to nothing, and the
+/// accumulator stops for good at 2,097,152.
 ///
-/// Every figure here is checked by a test, the 18,073,720 included — a comment correcting an
-/// untested number should not introduce another one. The percentages above are against the
-/// decimal baseline 1,677,721.6, where they are 15.340292% and 0.0000089%; against the exact f32
-/// total they are 15.340291% and 0.0000075%. (The exact total is the larger of the two, so the
-/// overshoot measured against it is the smaller one — which is the way round an earlier version
-/// of this comment had backwards, and the only two digits here that no test pinned. They are
-/// pinned now.)
+/// It does not get that far here. Reaching 2^21 takes 18,073,720 additions and this sum has
+/// 16,777,216, so 2,097,152 is the answer to a longer computation, not to this one. (Quoting it
+/// for this one is an easy mistake and overstates the error by ten points.)
 ///
-/// Pairs keep the partial sums similar in size, so the error grows like log(n) instead of n:
-/// the same 16.7 million numbers come to 1,677,721.8, which is 0.0000089% out. PyTorch's CPU sum
-/// does a version of this. It's also why the same sum can differ in the last digits between CPU
-/// and GPU: different grouping.
+/// **Why pairs work.** Halving keeps the partial sums similar in size, so the error grows like
+/// log(n) instead of n: the same 16.7 million numbers come to 1,677,721.8, which is 0.0000089%
+/// out. PyTorch's CPU sum does a version of this. It is also why the same sum can differ in its
+/// last digits between CPU and GPU — different grouping, different rounding.
+///
+/// Every figure above is pinned by `tests/lesson5.rs`, including the 18,073,720. The percentages
+/// are against the decimal baseline 1,677,721.6; the exact f32 total is 1,677,721.625, because
+/// 0.1 is not 0.1 in f32 either, and being the larger baseline it gives the slightly smaller
+/// overshoot (15.340291% against 15.340292%).
 pub fn pairwise_sum(xs: &[f32]) -> f32 {
     if xs.len() <= 8 {
         return xs.iter().sum();
