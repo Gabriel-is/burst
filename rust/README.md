@@ -1482,7 +1482,7 @@ viewer.
 
 ```
 cargo run --release --example inspect     # all five, on a real model
-cargo test --release inspect              # 20 tests
+cargo test --release inspect              # 23 tests
 ```
 
 | | |
