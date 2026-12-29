@@ -151,13 +151,17 @@ fn a_size_dependent_device_choice_is_still_allowed_outside_deterministic_mode() 
 fn the_audit_passes_every_check_it_has_to() {
     let report = audit::run(0);
     assert!(report.sound(), "\n{}", report.to_markdown());
-    // Every exact check actually ran, rather than quietly skipping and counting as a pass.
-    let exact_that_ran = report
-        .checks
-        .iter()
-        .filter(|c| c.must_be_exact && c.skipped.is_none())
-        .count();
-    assert!(exact_that_ran >= 4, "only {exact_that_ran} exact checks ran:\n{}", report.to_markdown());
+    // Every exact check that could run, did. Derived from how many exist rather than hardcoded,
+    // so adding another exact check cannot silently weaken this.
+    let exact_checks = report.checks.iter().filter(|c| c.must_be_exact).count();
+    let skipped = report.skipped_exact().len();
+    assert!(exact_checks >= 5, "only {exact_checks} exact checks exist");
+    assert_eq!(
+        report.exact_that_ran(),
+        exact_checks - skipped,
+        "an exact check neither ran nor reported why:\n{}",
+        report.to_markdown()
+    );
 }
 
 #[test]

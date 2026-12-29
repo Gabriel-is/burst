@@ -1235,6 +1235,7 @@ cargo test --release --test determinism          # the same promises, as tests
 | Work on another thread | **not covered; know about it** | The mode, the thread pin and the device choice are all thread-locals, in the same style as `use_gpu` and for the same reason — a deterministic run beside a fast one must keep its own settings. The consequence: enter the mode on one thread and then do the work on a `std::thread::spawn`ed one, and the mode is simply not on over there. Nothing warns. Enter it on the thread that does the work. |
 | Shape | **cannot be pinned; measured** | `pairwise_sum` groups a sum by halves, so 1,000 numbers are grouped differently from the same 1,000 padded to 1,024 — the zeros contribute nothing and change the answer. Pin your shapes if you need the bits. |
 | CPU vs GPU | **cannot be pinned; measured** | Different grouping, so different rounding. Pick one for a given experiment. |
+| `set_direct_transposes` | **measured, and it is fine** | It decides whether the Metal kernel reads a transposed view like `w.t()` as it is, or whether the CPU copies it into row-major first — two routes to the same arithmetic, and a sticky thread-local with no guard, so exactly the kind of switch that could change an accumulation order. It measured bit-identical. It is in the table because a table claiming to name *every* source has to name the ones that turned out not to matter too, or it is a list of the ones somebody thought of. |
 
 Turn it on for a thread, in the same style as `use_gpu`:
 
@@ -1260,6 +1261,7 @@ or failed.
 | CPU matmul at k=100 vs padded to k=128 | no, measured | yes | 0 (identical) | nothing, and it measured identical: the CPU kernel sums k in index order |
 | GPU matmul at k=100 vs padded to k=128 | no, measured | yes | 0 (identical) | nothing, and it measured identical: the Metal kernel accumulates its k-tiles in order too |
 | CPU kernel vs Metal kernel | no, measured | no | 1.907e-6 | nothing; different grouping. Do not compare a CPU run to a GPU run bit for bit |
+| Metal reading a transposed view vs a CPU-made copy | no, measured | yes | 0 (identical) | set_direct_transposes would change the bits, and it is a sticky global with no guard |
 
 Four of those are worth reading twice.
 

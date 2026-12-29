@@ -20,7 +20,7 @@
 //!   **Is not zero and cannot be.** Reported.
 //! - [`rng_repeats`] — the seeded stream. **Must be bit-identical.**
 
-use crate::determinism::{self, Digest};
+use crate::determinism;
 use crate::device;
 use crate::gpt::{Config, Gpt};
 use crate::rng::Rng;
@@ -160,13 +160,18 @@ impl Report {
 /// was not, which is the one thing this function must not do.
 pub fn compare(a: &[f32], b: &[f32]) -> (bool, f32) {
     assert_eq!(a.len(), b.len(), "comparing {} numbers with {}", a.len(), b.len());
-    let exact = Digest::of_f32(a) == Digest::of_f32(b);
+    // `exact` comes from the loop below rather than from comparing two digests. A digest is 64
+    // bits, so two different runs could in principle collide and be called identical — and
+    // "called identical when it was not" is the one answer this function must never give. The
+    // loop already visits every pair, so the digest would buy nothing but that risk.
+    let mut exact = true;
     let mut worst = 0.0f32;
     let mut unmeasurable = false;
     for (x, y) in a.iter().zip(b) {
         if x.to_bits() == y.to_bits() {
             continue;
         }
+        exact = false;
         let d = (x - y).abs();
         if d.is_nan() || d == 0.0 {
             // Different bits, no difference a subtraction can see.
@@ -274,14 +279,20 @@ pub fn threads_change_nothing() -> Check {
     // comfortably past the threshold.
     let (model, ids, targets) = big_reference(2);
 
-    let _pin = determinism::pin_threads_scoped(Some(1));
+    // Distinct names on purpose: two `let _pin` would both live to the end of the function and
+    // drop in reverse, which is correct but reads like a bug — and a later `let _` instead of
+    // `let _pin` would drop immediately and silently unpin, which is the mistake waiting to be
+    // made here.
+    let pinned_to_one = determinism::pin_threads_scoped(Some(1));
     crate::kernels::take_widest_split();
     let one = forward_backward(&model, &ids, &targets, 16, 32);
     let split_at_one = crate::kernels::take_widest_split();
+    drop(pinned_to_one);
 
-    let _pin = determinism::pin_threads_scoped(Some(16));
+    let pinned_to_many = determinism::pin_threads_scoped(Some(16));
     let many = forward_backward(&model, &ids, &targets, 16, 32);
     let split_at_many = crate::kernels::take_widest_split();
+    drop(pinned_to_many);
 
     if split_at_many <= 1 {
         return Check::skipped(
@@ -439,6 +450,42 @@ pub fn gpu_repeats_bitwise() -> Check {
     Check::exact(NAME, MATTERS, exact, worst)
 }
 
+/// Does `device::set_direct_transposes` change the bits?
+///
+/// It decides whether the Metal kernel reads a transposed view (like `w.t()`) as it is, or
+/// whether the CPU copies it into row-major order first. Those are two different routes to the
+/// same arithmetic, so it is exactly the kind of switch that could change the accumulation
+/// order — and the determinism table claims to name *every* such thing in burst, which means
+/// this one has to be measured rather than left out.
+///
+/// It is a sticky thread-local with no guard, so this check puts it back itself.
+pub fn transpose_route_divergence() -> Check {
+    const NAME: &str = "Metal reading a transposed view vs a CPU-made copy";
+    const MATTERS: &str = "set_direct_transposes would change the bits, and it is a sticky global with no guard";
+    if let Err(why) = device::gpu_available() {
+        return Check::skipped(NAME, MATTERS, false, why);
+    }
+    let mut rng = Rng::new(21);
+    let (m, k, n) = (64, 96, 64);
+    let a = Tensor::rand(&[m, k], -1.0, 1.0, &mut rng);
+    // Built transposed, so `.t()` gives the view the two routes disagree about.
+    let w = Tensor::rand(&[n, k], -1.0, 1.0, &mut rng);
+
+    let _on = device::use_gpu(0).expect("the GPU said it was available");
+    let run = || {
+        let (va, vw) = (crate::autograd::Var::constant(a.clone()), crate::autograd::Var::constant(w.clone()));
+        va.matmul(&vw.t()).value().to_vec()
+    };
+    device::set_direct_transposes(true);
+    let direct = run();
+    device::set_direct_transposes(false);
+    let copied = run();
+    device::set_direct_transposes(true); // the default; put it back
+
+    let (exact, worst) = compare(&direct, &copied);
+    Check::measured(NAME, MATTERS, exact, worst)
+}
+
 /// The seeded random stream. Must be bit-identical.
 pub fn rng_repeats() -> Check {
     let (mut a, mut b) = (Rng::new(99), Rng::new(99));
@@ -572,6 +619,7 @@ pub fn run(cost_reps: usize) -> Report {
         cpu_reduction_padding_divergence(),
         gpu_reduction_padding_divergence(),
         device_divergence(),
+        transpose_route_divergence(),
     ];
     let cost = (cost_reps > 0).then(|| measure_cost(cost_reps));
     Report { checks, cost }
@@ -678,9 +726,13 @@ mod tests {
     #[test]
     fn a_skipped_exact_check_is_reported_as_unknown_not_as_a_pass() {
         let report = run(0);
-        // On a machine with a GPU nothing is skipped; without one, two are. Either way the
-        // report must be able to say which, rather than counting them as passed.
-        assert_eq!(report.exact_that_ran() + report.skipped_exact().len(), 5);
+        // On a machine with a GPU nothing is skipped; without one, two are. Either way every
+        // exact check is accounted for as one or the other, rather than quietly counting as a
+        // pass. Derived rather than hardcoded, so adding a sixth exact check does not silently
+        // weaken this.
+        let exact_checks = report.checks.iter().filter(|c| c.must_be_exact).count();
+        assert!(exact_checks >= 5, "only {exact_checks} exact checks exist");
+        assert_eq!(report.exact_that_ran() + report.skipped_exact().len(), exact_checks);
     }
 
     #[test]
