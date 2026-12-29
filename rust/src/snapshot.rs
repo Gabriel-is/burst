@@ -8,7 +8,8 @@
 //!   them and the first step after is a bias-corrected step 1 again),
 //! - the **dropout stream** (how many numbers it has drawn depends on the shapes it was applied
 //!   to, so it cannot be worked out from a step count),
-//! - the **data order** (whichever RNG is choosing batches).
+//! - the **data order** — whichever [`Rng`](crate::rng::Rng) is choosing batches, which is
+//!   [`Snapshotable`] too.
 //!
 //! A snapshot here is all of it, so "put it back and carry on" means carry on *identically*.
 //!
@@ -481,7 +482,11 @@ impl Snapshot {
         for _ in 0..r.varint()? {
             let k = r.string()?;
             let v = r.string()?;
-            meta.insert(k, v);
+            // A duplicate entry name is a named error, so a duplicate metadata key should be
+            // too rather than being silently collapsed by insert().
+            if meta.insert(k.clone(), v).is_some() {
+                return Err(Error::DuplicateEntry { name: format!("metadata key {k:?}") });
+            }
         }
 
         let mut entries: Vec<(String, Value)> = Vec::new();
@@ -736,6 +741,25 @@ fn config_word(name: &str) -> &'static str {
     }
 }
 
+impl Snapshotable for crate::rng::Rng {
+    /// Where the stream has got to.
+    ///
+    /// The module doc lists "the data order" as one of the three things a parameters-only
+    /// checkpoint misses, and said "a snapshot here is all of it" — while providing no way to
+    /// save an [`Rng`](crate::rng::Rng). A review pointed out that anyone following the
+    /// documented pattern with a real batch sampler would have got a resume that was quietly
+    /// *not* bit-identical, which is the exact failure this module exists to prevent. So the
+    /// claim now has an implementation behind it.
+    fn snapshot_into(&self, into: &mut Snapshot, prefix: &str) {
+        into.put_u64(key(prefix, "rng.state"), self.state());
+    }
+
+    fn restore_from(&mut self, from: &Snapshot, prefix: &str) -> Result<(), Error> {
+        *self = crate::rng::Rng::from_state(from.u64(&key(prefix, "rng.state"))?);
+        Ok(())
+    }
+}
+
 impl Snapshotable for crate::optim::AdamW {
     /// `m`, `v`, the step count `t`, and the settings.
     ///
@@ -746,7 +770,12 @@ impl Snapshotable for crate::optim::AdamW {
     /// it looks like a bug in the model.
     fn snapshot_into(&self, into: &mut Snapshot, prefix: &str) {
         put_params_digest(into, prefix, self.params());
+        // A count each, rather than inferring v's and decay's from m's. They cannot diverge in a
+        // burst-written file, but a hand-edited or foreign one with a short v should get a
+        // WrongCount naming the problem instead of a MissingEntry for "opt.v.3".
         into.put_u64(key(prefix, "m.count"), self.m().len() as u64);
+        into.put_u64(key(prefix, "v.count"), self.v().len() as u64);
+        into.put_u64(key(prefix, "decay.count"), self.decay().len() as u64);
         for (i, t) in self.m().iter().enumerate() {
             into.put_tensor(key(prefix, &format!("m.{i}")), t);
         }
@@ -767,8 +796,11 @@ impl Snapshotable for crate::optim::AdamW {
     fn restore_from(&mut self, from: &Snapshot, prefix: &str) -> Result<(), Error> {
         check_params_digest(from, prefix, self.params())?;
         let count = from.u64(&key(prefix, "m.count"))? as usize;
-        if count != self.m().len() {
-            return Err(Error::WrongCount { what: "optimizer slots", wanted: self.m().len(), found: count });
+        for (what, name) in [("optimizer slots", "m.count"), ("optimizer v slots", "v.count"), ("weight decay flags", "decay.count")] {
+            let theirs = from.u64(&key(prefix, name))? as usize;
+            if theirs != self.m().len() {
+                return Err(Error::WrongCount { what, wanted: self.m().len(), found: theirs });
+            }
         }
         // Read everything before writing anything: an optimizer half-restored still runs.
         let shapes: Vec<Vec<usize>> = self.m().iter().map(|t| t.shape().to_vec()).collect();
@@ -883,14 +915,28 @@ impl<'a> Reader<'a> {
         Ok(f32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
     }
 
+    /// A varint, refusing any encoding but the shortest one.
+    ///
+    /// Two spellings of the same number would mean a file could be re-serialised into different
+    /// bytes than it arrived as, which quietly weakens the "same state, same bytes" property the
+    /// digest rests on. So `0x80 0x00` (a long spelling of 0) is an error, and so is a final byte
+    /// carrying bits that do not fit.
     fn varint(&mut self) -> Result<u64, Error> {
         let at = self.at;
         let mut v = 0u64;
         let mut shift = 0;
         loop {
             let b = self.u8()?;
+            if shift == 63 && b > 1 {
+                // Only one bit left to fill; anything more would be silently dropped.
+                return Err(Error::BadVarint { at });
+            }
             v |= ((b & 0x7f) as u64) << shift;
             if b & 0x80 == 0 {
+                // The shortest encoding never ends in a 0 byte unless the whole number is 0.
+                if b == 0 && shift > 0 {
+                    return Err(Error::BadVarint { at });
+                }
                 return Ok(v);
             }
             shift += 7;

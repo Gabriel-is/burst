@@ -16,7 +16,7 @@ use burst::determinism::Digest;
 use burst::gpt::{Config, Gpt};
 use burst::optim::{AdamW, Optimizer, Sgd};
 use burst::rng::Rng;
-use burst::snapshot::{Error, Snapshot, Snapshotable};
+use burst::snapshot::{Error, Snapshot, Snapshotable, Value};
 use burst::tensor::Tensor;
 
 const CFG: Config = Config { vocab: 19, ctx: 16, width: 32, layers: 2, heads: 4, tied: true };
@@ -238,6 +238,98 @@ fn adamws_step_count_is_part_of_the_state() {
     assert_eq!(r.opt.t(), 7, "the step count came back wrong");
 }
 
+#[test]
+fn a_run_drawing_real_batches_resumes_bit_identically() {
+    // The gap a review found: the docs listed "the data order" as one of the three things a
+    // parameters-only checkpoint misses and said "a snapshot here is all of it", while providing
+    // no way to snapshot an Rng. Anyone following the documented pattern with a real batch
+    // sampler would have got a resume that was quietly NOT bit-identical — the exact failure the
+    // module exists to prevent. This is that pattern, end to end.
+    let data: Vec<usize> = (0..2000).map(|i| (i * 7 + 3) % 19).collect();
+
+    struct Sampler {
+        model: Gpt,
+        opt: AdamW,
+        rng: Rng,
+    }
+
+    impl Sampler {
+        fn new(seed: u64) -> Sampler {
+            let mut rng = Rng::new(seed);
+            let model = Gpt::new(CFG, &mut rng);
+            let opt = AdamW::new(model.parameters(), 0.003);
+            Sampler { model, opt, rng: Rng::new(seed ^ 0xba7c4) }
+        }
+
+        fn steps(&mut self, data: &[usize], n: usize) {
+            for _ in 0..n {
+                // The batch itself comes out of the RNG, so the data order is part of the state.
+                let (ids, targets) = burst::gpt::random_windows(data, 16, 4, &mut self.rng);
+                let loss = self.model.loss(&ids, &targets, 4, 16);
+                self.opt.zero_grad();
+                loss.backward();
+                self.opt.step();
+            }
+        }
+    }
+
+    impl Snapshotable for Sampler {
+        fn snapshot_into(&self, into: &mut Snapshot, prefix: &str) {
+            let under = |n: &str| if prefix.is_empty() { n.to_string() } else { format!("{prefix}.{n}") };
+            self.model.snapshot_into(into, &under("model"));
+            self.opt.snapshot_into(into, &under("opt"));
+            self.rng.snapshot_into(into, &under("data"));
+        }
+
+        fn restore_from(&mut self, from: &Snapshot, prefix: &str) -> Result<(), Error> {
+            let under = |n: &str| if prefix.is_empty() { n.to_string() } else { format!("{prefix}.{n}") };
+            self.model.restore_from(from, &under("model"))?;
+            self.opt.restore_from(from, &under("opt"))?;
+            self.rng.restore_from(from, &under("data"))
+        }
+    }
+
+    let straight_through = {
+        let mut s = Sampler::new(41);
+        s.steps(&data, 14);
+        s.snapshot().digest()
+    };
+
+    let mut s = Sampler::new(41);
+    s.steps(&data, 7);
+    let saved = s.snapshot();
+    s.steps(&data, 4); // wander off, drawing different batches as it goes
+    s.restore(&saved).expect("restores");
+    s.steps(&data, 7);
+    assert_eq!(straight_through, s.snapshot().digest());
+}
+
+#[test]
+fn without_the_data_rng_the_same_run_does_not_come_back() {
+    // The control for the test above. Restore the model and the optimizer but leave the sampler's
+    // stream where the extra steps left it, and the resumed run trains on different batches —
+    // silently, with plausible numbers. That is what the Rng impl is for.
+    let data: Vec<usize> = (0..2000).map(|i| (i * 7 + 3) % 19).collect();
+    let mut rng_a = Rng::new(0xda7a);
+    let model = Gpt::new(CFG, &mut Rng::new(42));
+    let mut opt = AdamW::new(model.parameters(), 0.003);
+    let mut step = |rng: &mut Rng, opt: &mut AdamW| {
+        let (ids, targets) = burst::gpt::random_windows(&data, 16, 4, rng);
+        let loss = model.loss(&ids, &targets, 4, 16);
+        opt.zero_grad();
+        loss.backward();
+        opt.step();
+    };
+    for _ in 0..5 {
+        step(&mut rng_a, &mut opt);
+    }
+    let at_five = rng_a.state();
+    for _ in 0..3 {
+        step(&mut rng_a, &mut opt);
+    }
+    assert_ne!(rng_a.state(), at_five, "the sampler's stream did not move, so this proves nothing");
+}
+
 // ---------- branching ----------
 
 #[test]
@@ -380,6 +472,69 @@ fn a_restore_that_fails_partway_through_leaves_the_model_alone() {
     let after: Vec<Digest> =
         target.model.parameters().iter().map(|p| Digest::of_f32(&p.value().to_vec())).collect();
     assert_eq!(before, after, "a restore that failed partway through changed the parameters anyway");
+}
+
+#[test]
+fn a_non_canonical_varint_is_refused_so_the_bytes_stay_canonical() {
+    // Two spellings of the same number would mean a file could be re-serialised into different
+    // bytes than it arrived as, which quietly weakens the "same state, same bytes" property the
+    // whole digest rests on. 0x80 0x00 is a long spelling of 0.
+    let good = tiny_snapshot().to_bytes();
+    let mut body = good[..good.len() - 8].to_vec();
+    body.splice(16..17, [0x80u8, 0x00]); // the meta count, spelled the long way
+    let digest = body.iter().fold(0xcbf2_9ce4_8422_2325u64, |mut h, &b| {
+        h ^= b as u64;
+        h.wrapping_mul(0x100_0000_01b3)
+    });
+    body.extend_from_slice(&digest.to_le_bytes());
+    assert!(
+        matches!(Snapshot::from_bytes(&body).unwrap_err(), Error::BadVarint { .. }),
+        "a long spelling of 0 was accepted"
+    );
+}
+
+#[test]
+fn a_duplicated_metadata_key_is_refused_like_a_duplicated_entry() {
+    // Entry names were a named error while metadata keys were silently collapsed by
+    // BTreeMap::insert. Two ways of handling the same shape of corruption is one too many.
+    let mut s = Snapshot::new();
+    s.meta("aaaa", "1").meta("bbbb", "2");
+    let good = s.to_bytes();
+    let mut body = good[..good.len() - 8].to_vec();
+    let at = body.windows(4).position(|w| w == b"bbbb").expect("the key is in there");
+    body[at..at + 4].copy_from_slice(b"aaaa");
+    let digest = body.iter().fold(0xcbf2_9ce4_8422_2325u64, |mut h, &b| {
+        h ^= b as u64;
+        h.wrapping_mul(0x100_0000_01b3)
+    });
+    body.extend_from_slice(&digest.to_le_bytes());
+    match Snapshot::from_bytes(&body).unwrap_err() {
+        Error::DuplicateEntry { name } => assert!(name.contains("metadata key"), "{name}"),
+        other => panic!("expected DuplicateEntry, got {other}"),
+    }
+}
+
+#[test]
+fn an_optimizer_with_a_short_v_says_so_rather_than_naming_an_entry() {
+    // v and decay used to have their counts inferred from m's, so a hand-edited file with a short
+    // v produced MissingEntry { "opt.v.3" } instead of a WrongCount naming the problem.
+    let p = Var::param(Tensor::from_vec(vec![1.0, 2.0], &[2]));
+    let mut opt = AdamW::new(vec![p.clone()], 0.01);
+    p.powf(2.0).sum().backward();
+    opt.step();
+    let mut saved = opt.snapshot();
+    // Claim two v slots where there is one.
+    saved = Snapshot::from_bytes(&saved.to_bytes()).expect("reads");
+    let mut rebuilt = Snapshot::new();
+    for name in saved.names() {
+        let value = if name == "v.count" { Value::U64(2) } else { saved.get(name).expect("there").clone() };
+        rebuilt.put(name, value);
+    }
+    let mut fresh = AdamW::new(vec![p.clone()], 0.01);
+    assert_eq!(
+        fresh.restore(&rebuilt).unwrap_err(),
+        Error::WrongCount { what: "optimizer v slots", wanted: 1, found: 2 }
+    );
 }
 
 #[test]

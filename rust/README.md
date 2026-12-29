@@ -1218,13 +1218,16 @@ different, because three other things moved:
   so it cannot be worked out from a step count. Restore without it and the next masks are
   different ones, so training walks a different path — with no error and entirely plausible
   numbers.
-- **the data order**, wherever the batches are being chosen from.
+- **the data order**, wherever the batches are being chosen from — `Rng` is `Snapshotable` too,
+  and there is a test that a run drawing real batches with `gpt::random_windows` resumes
+  bit-identically. That one was a documentation claim with nothing behind it until a review asked
+  where the implementation was.
 
 A snapshot here is all of it.
 
 ```
 cargo run --release --example snapshot          # resume, branch, and read it back
-cargo test --release --test snapshot            # 31 tests, including the negative control
+cargo test --release --test snapshot            # 36 tests, including the negative control
 ```
 
 ### 1. Resume
