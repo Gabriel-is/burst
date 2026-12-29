@@ -238,6 +238,15 @@ pub(crate) fn bmm(a: &Tensor, b: &Tensor, batch: usize, m: usize, k: usize, n: u
         // worst kind, because the run looks fine. Outside deterministic mode we keep the old
         // behaviour (the point of lessons 13-20 is that the CPU path always works); inside it,
         // stop.
+        //
+        // **This is currently unreachable, and is a guard rather than a fix.** `Gpu::bmm_t`
+        // returns `Vec<f32>` and not a `Result`, so the only error `with_gpu` can produce is a
+        // failed `Gpu::new()` — and that is already ruled out, because `MIN_WORK` can only be
+        // set by `use_gpu`, which calls `gpu_available()` first and initialises the very same
+        // thread-local GPU. So there is no test for this branch: there is no way to reach it
+        // without fault injection. It is here because the day a Metal call *does* learn to
+        // fail — a command buffer error, a device lost — the fallback is written and waiting,
+        // and this is the difference between finding out and not.
         let reason = why_not.as_deref().unwrap_or("no reason given");
         crate::determinism::refuse(&format!(
             "a Metal call failed ({reason}) and the CPU kernel would answer instead"

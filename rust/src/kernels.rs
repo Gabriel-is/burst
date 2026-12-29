@@ -32,6 +32,10 @@ thread_local! {
 
 /// The widest split used since the last call, then reset to 0. `1` means every kernel ran on one
 /// thread; `0` means no kernel ran at all.
+///
+/// A measurement channel for [`crate::determinism::audit`], not something to build on: reading
+/// it resets it, so two readers on one thread would take each other's answers.
+#[doc(hidden)]
 pub fn take_widest_split() -> usize {
     WIDEST_SPLIT.with(|c| c.replace(0))
 }

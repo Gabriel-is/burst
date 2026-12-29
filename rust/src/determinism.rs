@@ -36,6 +36,12 @@
 //! **per thread** for the same reason: a deterministic run beside a fast one must not have its
 //! settings changed out from under it.
 //!
+//! The sharp edge in that, worth knowing before you hit it: **the mode does not follow your work
+//! onto another thread.** Enter it here and then hand the computation to a `std::thread::spawn`ed
+//! thread and the mode is simply not on over there — no refusals, no pin, and nothing to say so.
+//! Enter it on the thread that does the work. (burst's own kernels are fine: their worker threads
+//! only run the inner loop and never consult any of this.)
+//!
 //! # The cost
 //!
 //! Deterministic mode as defined here costs **nothing in arithmetic**: it does not add a slower
@@ -230,6 +236,17 @@ mod tests {
     #[test]
     fn order_matters() {
         assert_ne!(Digest::of_f32(&[1.0, 2.0]), Digest::of_f32(&[2.0, 1.0]));
+    }
+
+    #[test]
+    fn chaining_is_order_sensitive_too() {
+        // A model's digest is its parameters' digests chained in order, so if chain were
+        // commutative then swapping two parameters would read as the same model.
+        let (a, b) = (Digest::of_f32(&[1.0]), Digest::of_f32(&[2.0]));
+        assert_ne!(a.chain(b), b.chain(a));
+        // And chaining is not the same as digesting the concatenation, which is the other way
+        // two different states could collide.
+        assert_ne!(a.chain(b), Digest::of_f32(&[1.0, 2.0]));
     }
 
     #[test]

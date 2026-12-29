@@ -175,7 +175,9 @@ pub fn compare(a: &[f32], b: &[f32]) -> (bool, f32) {
             worst = worst.max(d);
         }
     }
-    if unmeasurable && worst == 0.0 {
+    if unmeasurable {
+        // Even when some other pair differed by a measurable amount, reporting only that amount
+        // hides that a pair was incomparable. The largest difference is then not a number.
         return (exact, f32::NAN);
     }
     (exact, worst)
@@ -525,6 +527,9 @@ impl Cost {
 /// Time the reference computation in ordinary mode, in deterministic mode, and in ordinary mode
 /// again, keeping every ordinary-mode time so the noise can be measured rather than guessed.
 pub fn measure_cost(reps: usize) -> Cost {
+    // Best-of-zero is positive infinity, and every ratio off it is NaN. `run` guards this, but
+    // this is public, so it guards itself.
+    let reps = reps.max(1);
     let (model, ids, targets) = reference(7, 8, 16);
     let once = || {
         let start = std::time::Instant::now();
