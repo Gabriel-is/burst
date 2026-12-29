@@ -130,10 +130,12 @@ things the others catch:
 3. **Fuzzing**: 300 random shapes, broadcasts and transposed views, each checked by nudging.
    Shape bugs hide in the cases nobody writes by hand.
 4. **Numerics**: where 32-bit floats themselves go wrong. Past 16,777,216, adding 1 does
-   nothing, and ten 0.1s don't make exactly 1. Adding 16.7 million 0.1s left to right comes out
-   **25% too high**. Adding in pairs (what `Tensor::sum` now does, like PyTorch's CPU sum) is
-   within 0.0001%. The grouping is also why the same sum differs in its last digits between CPU
-   and GPU.
+   nothing (the gap between neighbouring floats is 2 by then), and ten 0.1s come to
+   1.0000001192, not 1. Adding 2^24 = 16,777,216 copies of 0.1 left to right gives **1,935,089**
+   against a true 1,677,721.6 — **15.3% too high**, because 0.1 is more than half the gap between
+   floats up there and so rounds up more often than down. Adding in pairs (what `Tensor::sum`
+   does, like PyTorch's CPU sum) gives 1,677,721.8, which is **0.0000089%** out. The grouping is
+   also why the same sum differs in its last digits between CPU and GPU.
 
 The comparison against real PyTorch (same inputs, compare every number) is still to do, once
 PyTorch is installed.

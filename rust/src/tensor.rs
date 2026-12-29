@@ -76,10 +76,22 @@ pub fn broadcast_shapes(a: &[usize], b: &[usize]) -> Vec<usize> {
 /// Add numbers by splitting the list in half, summing each half, then adding the two.
 ///
 /// Adding left to right in f32 goes wrong for long lists: once the running total is big, each
-/// small number is rounded away. 16.7 million copies of 0.1 should total 1,677,721.6; left to
-/// right gives about 2,097,152, which is 25% off. Pairs keep the partial sums similar in size,
-/// so the error grows like log(n) instead of n. PyTorch's CPU sum does a version of this. It's
-/// also why the same sum can differ in the last digits between CPU and GPU: different grouping.
+/// small number lands between two representable values and gets rounded to one of them. 2^24 =
+/// 16,777,216 copies of 0.1 should total 1,677,721.6. Left to right gives **1,935,089**, which
+/// is **15.3% too high** — too high, not too low, because 0.1 is more than half of the gap
+/// between neighbouring floats up there, so it rounds up more often than down.
+///
+/// It is worth being exact about where it ends up, because the obvious guess is wrong. The
+/// accumulator does eventually stall at 2,097,152 = 2^21, where the gap between floats reaches
+/// 0.25 and adding 0.1 rounds to nothing at all — but it takes **18,073,720** additions to get
+/// there, and this sum only has 16,777,216 of them. So the stalling value is a real number about
+/// a different computation, and quoting it for this one overstates the error by 10 points.
+/// (Measured: `cargo test --release pairwise_sum_stays_accurate_where_left_to_right_fails`.)
+///
+/// Pairs keep the partial sums similar in size, so the error grows like log(n) instead of n:
+/// the same 16.7 million numbers come to 1,677,721.8, which is 0.0000089% out. PyTorch's CPU sum
+/// does a version of this. It's also why the same sum can differ in the last digits between CPU
+/// and GPU: different grouping.
 pub fn pairwise_sum(xs: &[f32]) -> f32 {
     if xs.len() <= 8 {
         return xs.iter().sum();

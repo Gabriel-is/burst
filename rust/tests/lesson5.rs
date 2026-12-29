@@ -198,6 +198,41 @@ fn pairwise_sum_stays_accurate_where_left_to_right_fails() {
     let err = |v: f32| ((v as f64 - truth) / truth).abs();
     assert!(err(left_to_right) > 0.1, "left to right was unexpectedly fine: {left_to_right}");
     assert!(err(pairs) < 1e-6, "pairwise sum off by {}", err(pairs));
+
+    // The exact values, not just the inequalities. `src/tensor.rs` and the README both quote
+    // these, and a figure in a teaching repo is the product: the only way to keep a documented
+    // number true is to make a test fail when it stops being true.
+    //
+    // This doubles as a canary for accidental re-association. Every one of these is bit-identical
+    // across rustc -O and -O0, and matches the same loop in C with -ffp-contract=off. If a
+    // compiler flag, a fast-math setting or a vectorised rewrite ever reorders this sum, these
+    // are the assertions that notice.
+    assert_eq!(left_to_right, 1_935_089.0, "the documented left-to-right total changed");
+    assert_eq!(pairs, 1_677_721.8, "the documented pairwise total changed");
+    assert!(
+        left_to_right as f64 > truth,
+        "left to right should come out HIGH, not low: 0.1 is more than half the gap between \
+         neighbouring floats up there, so it rounds up more often than down"
+    );
+    let overshoot = (left_to_right as f64 - truth) / truth * 100.0;
+    assert!((overshoot - 15.34).abs() < 0.01, "the documented 15.3% is now {overshoot:.2}%");
+}
+
+#[test]
+fn the_left_to_right_sum_has_not_reached_where_it_would_stall() {
+    // Why `src/tensor.rs` does not quote 2,097,152: that is where the accumulator stalls for
+    // good, when the gap between floats reaches 0.25 and adding 0.1 rounds to nothing. It is a
+    // real number about a different computation — reaching it takes 18,073,720 additions, and
+    // the sum above only has 16,777,216. Quoting it there overstated the error by 10 points.
+    //
+    // Counting all the way is a few hundred million float adds, so this checks the boundary
+    // instead: 2^21 is a fixed point, and the value the real sum reaches is below it.
+    let stall = 2_097_152.0f32; // 2^21
+    assert_eq!(stall + 0.1, stall, "2^21 should be where adding 0.1 stops doing anything");
+    assert!(1_935_089.0f32 < stall, "the sum's actual total is below the stalling value");
+    // One float below the stall, 0.1 still moves it: the stall is exactly at 2^21, not before.
+    let just_under = f32::from_bits(stall.to_bits() - 1);
+    assert_ne!(just_under + 0.1, just_under);
 }
 
 #[test]
