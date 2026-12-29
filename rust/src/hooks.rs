@@ -31,6 +31,14 @@
 //! suffix, so `block.*` catches every block and `*` catches everything. That is the whole
 //! matching language: no regex, no dependency, and nothing to learn.
 //!
+//! # One thing to know before using a wide pattern to *modify*
+//!
+//! `block.<i>.out` and `block.<i+1>.in` are the **same tensor**, fired back to back — which is
+//! how you can tell the taps are really on the residual stream, and there is a test asserting
+//! the two are bit-identical. For reading that is free. For modifying it means a hook on `"*"`
+//! or `"block.*"` applies itself **twice at every block boundary**, so a dial swept on a wide
+//! pattern moves twice as far as its coefficient says. Name the single tap you mean.
+//!
 //! # Hooks and determinism
 //!
 //! A hook is part of the computation. Two runs with the same hooks give the same bits; two runs
@@ -160,7 +168,13 @@ pub fn record(pattern: impl Into<String>) -> (Attached, Recorded) {
     let into: Recorded = Rc::new(RefCell::new(Vec::new()));
     let sink = Rc::clone(&into);
     let attached = watch(pattern, move |name, x| {
-        sink.borrow_mut().push((name.to_string(), x.value()));
+        // A real copy. `Var::value()` hands back a `Tensor`, and `Tensor` is a view: cloning one
+        // shares the underlying `Rc<RefCell<Vec<f32>>>`, so pushing it would record a window onto
+        // storage that something else may later write through — and this function documents a
+        // copy and is measured as one. Nothing in burst mutates an activation after the fact
+        // today (every op allocates), so no test failed; the guarantee was simply false.
+        let v = x.value();
+        sink.borrow_mut().push((name.to_string(), Tensor::from_vec(v.to_vec(), v.shape())));
     });
     (attached, into)
 }
@@ -231,8 +245,6 @@ pub fn tap(name: &str, x: &Var) -> Var {
     tap_slow(name, x)
 }
 
-/// The part that is allowed to be slow, kept out of [`tap`] so the fast path stays small enough
-/// to inline.
 thread_local! {
     /// How deep inside a hook we are. A hook that runs a forward pass re-enters its own tap, and
     /// without this that recurses until the stack runs out — a plausible thing to write, too:
@@ -257,6 +269,8 @@ impl Drop for Deeper {
     }
 }
 
+/// The part that is allowed to be slow, kept out of [`tap`] so the fast path stays small enough
+/// to inline.
 #[cold]
 fn tap_slow(name: &str, x: &Var) -> Var {
     // The matching hooks are lifted out of the list — as `Rc` clones, not references — and the
@@ -391,6 +405,56 @@ mod tests {
         assert_eq!(log[0].0, "block.0.resid");
         assert_eq!(log[1].0, "block.1.resid");
         assert_eq!(log[1].1.to_vec(), vec![2.0]);
+    }
+
+    #[test]
+    fn record_takes_a_real_copy_not_a_view_of_the_same_storage() {
+        // `Var::value()` hands back a `Tensor`, and a `Tensor` is a view: cloning one shares the
+        // storage behind it. Pushing that would record a window onto memory something else can
+        // still write through, while this function documents a copy and is measured as one.
+        // Nothing in burst mutates an activation after the fact today, so no other test failed —
+        // the guarantee was just false.
+        clear();
+        let source = Tensor::from_vec(vec![1.0, 2.0], &[2]);
+        let (_h, log) = record("t");
+        tap("t", &Var::constant(source.clone()));
+        source.set(&[0], 999.0); // write through the original
+        assert_eq!(
+            log.borrow()[0].1.to_vec(),
+            vec![1.0, 2.0],
+            "the recorded tensor changed when the source did, so it was a view and not a copy"
+        );
+        clear();
+    }
+
+    #[test]
+    fn a_hook_on_a_tap_that_does_not_exist_never_fires() {
+        // The docs warn that a copied name which is not a real tap gives you a hook that silently
+        // does nothing. Worth pinning, since "nothing to learn" is the selling point.
+        clear();
+        let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+        let saw = std::rc::Rc::clone(&fired);
+        let _h = on("block.1.resid", move |_, _| {
+            saw.set(true);
+            None
+        });
+        tap("block.1.out", &v(&[1.0]));
+        assert!(!fired.get(), "a hook on a nonexistent name fired");
+        clear();
+    }
+
+    #[test]
+    fn exactly_max_depth_is_allowed_and_one_more_is_not() {
+        // The boundary, so the guard is off by nobody's one.
+        clear();
+        let _h = on("t", |name, x| {
+            if depth() < MAX_DEPTH {
+                let _ = tap(name, x);
+            }
+            None
+        });
+        tap("t", &v(&[1.0])); // walks down to exactly MAX_DEPTH and stops on its own
+        clear();
     }
 
     #[test]

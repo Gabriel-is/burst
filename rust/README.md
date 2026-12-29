@@ -1228,6 +1228,12 @@ Names are dotted, and a pattern may end in `*`, which matches any suffix. That i
 matching language: no regex, no dependency, nothing to learn. The taps a GPT fires are `embed`,
 `block.<i>.in`, `block.<i>.attn`, `block.<i>.mlp`, `block.<i>.out`, `final_norm` and `logits`.
 
+**Before using a wide pattern to *modify*:** `block.<i>.out` and `block.<i+1>.in` are the same
+tensor, fired back to back — which is how you can tell the taps are on the residual stream, and
+there is a test asserting the two are bit-identical. For reading that is free. For modifying it
+means a hook on `"*"` or `"block.*"` applies itself **twice at every block boundary**, so a dial
+swept on a wide pattern moves twice as far as its coefficient says. Name the single tap you mean.
+
 ### The claim that matters: taps are free
 Taps are meant to **stay compiled in** rather than being a debug build, so the first question is
 whether they perturb the model. They do not, and that is not a timing argument:
@@ -1259,7 +1265,7 @@ Using the hooks does cost something, and it is worth knowing which part:
 |---|---|---|---|---|
 | nothing attached | 2.815 | 1.000 | 2.800 | 1.000 |
 | a watcher on every tap | 3.204 | 1.138 | 3.203 | 1.144 |
-| recording every tap (copies each tensor) | 3.230 | 1.148 | 3.226 | 1.152 |
+| recording every tap (a real copy of each tensor) | 3.230 | 1.148 | 3.226 | 1.152 |
 
 **Two runs, because one would not have been evidence.** The baseline's own best-to-worst spread
 on this machine is 15–30% depending on what else is running, which is wider than the ~14%

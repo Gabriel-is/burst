@@ -287,6 +287,10 @@ impl Block {
     /// step for no measurable gain. `tests/hooks.rs` checks the output is bit-identical to the
     /// pre-taps model.
     pub fn forward_tapped(&self, x: &Var, drop: &Dropout, taps: &crate::hooks::BlockTaps) -> Var {
+        // `taps.input` is fired by `Gpt::forward` before it calls this, not here, so that a block
+        // driven on its own still reports where its input was. Without it `BlockTaps::bare().input`
+        // would be a field nothing ever reads.
+        let x = &crate::hooks::tap(&taps.input, x);
         let a = self.att.forward_causal_dropout(&self.ln1.forward(x), drop);
         let a = crate::hooks::tap(&taps.attn, &a);
         let x = x + &drop.apply(&a);
@@ -360,8 +364,13 @@ impl Gpt {
         // `transformer.drop`. With dropout off, every apply hands back its input unchanged.
         let mut x = self.drop.apply(&(&self.tok.forward(ids, batch, len) + &self.pos.narrow(0, 0, len)));
         x = crate::hooks::tap("embed", &x);
+        // zip would silently truncate if these ever had different lengths, and a forward pass
+        // that quietly skipped blocks is worse than one that stops.
+        assert_eq!(self.blocks.len(), self.taps.len(), "a block has no tap names");
         for (b, taps) in self.blocks.iter().zip(&self.taps) {
-            x = crate::hooks::tap(&taps.input, &x);
+            // `forward_tapped` fires `taps.input` itself, so it is not fired here as well:
+            // block.<i>.in would otherwise appear twice, and a modifying hook on it would apply
+            // itself twice.
             x = b.forward_tapped(&x, &self.drop, taps);
         }
         let h = crate::hooks::tap("final_norm", &self.ln_f.forward(&x)).reshape(&[batch * len, w]);

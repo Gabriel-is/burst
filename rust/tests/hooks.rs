@@ -69,6 +69,11 @@ fn a_training_run_through_a_tapped_model_matches_a_known_digest() {
     // Measured on `main` BEFORE the taps were added, with the same seed and the same ten steps,
     // then pasted here. That is the only way this assertion means what it claims: a digest taken
     // from the tapped build would merely say the tapped build agrees with itself.
+    //
+    // It is pinned to **arm64 macOS**, which is what CI runs. This is f32 CPU arithmetic over ten
+    // optimizer steps, so a target with different rounding or FMA contraction would produce a
+    // different digest — correctly. If you have just added a runner and this is what broke,
+    // that is why: re-measure it on `main` for the new target rather than loosening the test.
     assert_eq!(
         format!("{after}"),
         "2fd158f0d21ad30f",
