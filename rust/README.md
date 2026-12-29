@@ -1235,7 +1235,13 @@ whether they perturb the model. They do not, and that is not a timing argument:
 a digest **taken on `main` before the taps existed** — `2fd158f0d21ad30f`. A digest taken from
 the tapped build would only have said the tapped build agrees with itself.
 
-The fast path is one thread-local `bool` read and a `Var::clone`, which is a refcount bump.
+The fast path is one thread-local `bool` read and a `Var::clone`, which is a refcount bump — and
+**no allocation on the path the model takes**, which took a correction to become true. The first
+version formatted the tap names with `format!` inside the forward pass: about 17 ns and an
+allocation each, against a tap's 0.7 ns, so the label cost 25 times the thing it labelled and the
+"no allocation" claim was false of the only path that matters. The names are now built once in
+`Gpt::new` (`hooks::BlockTaps`) and the pass only borrows them.
+
 Measured (`cargo run --release --example hooks -- 20`, Apple M6):
 
 | 1,000,000 calls | ns each | spread |
@@ -1298,7 +1304,13 @@ is the point of a dial.
 
 Hooks are per thread, like `use_gpu` and `determinism::enter`, so one experiment cannot steer
 another's model. Every registration returns a guard and dropping it removes the hook, so a hook
-cannot be left attached by accident. What this module cannot do is notice a hook that reads the
+cannot be left attached by accident.
+
+Those two promises are enforced rather than described. The ids come from a thread-local counter,
+so two threads both hand out id 0 — meaning a guard moved to another thread and dropped there
+would detach *that* thread's hook and leave its own attached for ever, with nothing able to
+detach it. `Attached` is therefore deliberately **not `Send`**, with a `compile_fail` doctest
+holding it that way. What this module cannot do is notice a hook that reads the
 clock or an unseeded random number; seed anything random in a hook, as the rest of burst does.
 
 ## Determinism: same state in, same bits out

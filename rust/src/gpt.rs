@@ -273,25 +273,27 @@ impl Block {
     /// on attention's output just before it is added back (`resid_dropout`), and on the MLP's
     /// output just before it is added back. The residual path itself is never dropped.
     pub fn forward_dropout(&self, x: &Var, drop: &Dropout) -> Var {
-        self.forward_tapped(x, drop, "")
+        self.forward_tapped(x, drop, &crate::hooks::BlockTaps::bare())
     }
 
-    /// The same, with [`crate::hooks`] taps at `<prefix>.attn`, `<prefix>.mlp` and
-    /// `<prefix>.out`. An empty prefix still taps, under `attn`, `mlp` and `out`.
+    /// The same, with [`crate::hooks`] taps at `attn`, `mlp` and `out` under the given names.
+    ///
+    /// The names come in already built ([`crate::hooks::BlockTaps`]) rather than being formatted
+    /// here: `format!` costs about 17 ns and an allocation against a tap's 0.7, so building them
+    /// per pass would be 25 times the cost of the thing it labels.
     ///
     /// With no hooks attached every tap is one thread-local `bool` read and a refcount bump, so
     /// this is the only body: having an untapped copy beside it would be two things to keep in
     /// step for no measurable gain. `tests/hooks.rs` checks the output is bit-identical to the
     /// pre-taps model.
-    pub fn forward_tapped(&self, x: &Var, drop: &Dropout, prefix: &str) -> Var {
-        let name = |part: &str| if prefix.is_empty() { part.to_string() } else { format!("{prefix}.{part}") };
+    pub fn forward_tapped(&self, x: &Var, drop: &Dropout, taps: &crate::hooks::BlockTaps) -> Var {
         let a = self.att.forward_causal_dropout(&self.ln1.forward(x), drop);
-        let a = crate::hooks::tap(&name("attn"), &a);
+        let a = crate::hooks::tap(&taps.attn, &a);
         let x = x + &drop.apply(&a);
         let h = self.fc.forward(&self.ln2.forward(&x)).gelu();
         let m = self.proj.forward(&h);
-        let m = crate::hooks::tap(&name("mlp"), &m);
-        crate::hooks::tap(&name("out"), &(&x + &drop.apply(&m)))
+        let m = crate::hooks::tap(&taps.mlp, &m);
+        crate::hooks::tap(&taps.out, &(&x + &drop.apply(&m)))
     }
 
     pub fn parameters(&self) -> Vec<Var> {
@@ -323,6 +325,9 @@ pub struct Gpt {
     pub head: Option<Linear>,
     /// Lesson 15: dropout (p = 0, off, unless set with [`Gpt::set_dropout`]).
     pub drop: Dropout,
+    /// One per block, built here so the forward pass never formats a string
+    /// ([`crate::hooks::BlockTaps`]).
+    taps: Vec<crate::hooks::BlockTaps>,
 }
 
 impl Gpt {
@@ -331,7 +336,8 @@ impl Gpt {
         let pos = Embedding::new(cfg.ctx, cfg.width, rng).weight;
         let blocks = (0..cfg.layers).map(|_| Block::new(cfg.width, cfg.heads, rng)).collect();
         let head = (!cfg.tied).then(|| Linear::new(cfg.width, cfg.vocab, rng));
-        Gpt { cfg, tok, pos, blocks, ln_f: LayerNorm::new(cfg.width), head, drop: Dropout::off() }
+        let taps = (0..cfg.layers).map(crate::hooks::BlockTaps::numbered).collect();
+        Gpt { cfg, tok, pos, blocks, ln_f: LayerNorm::new(cfg.width), head, drop: Dropout::off(), taps }
     }
 
     /// Lesson 15: turn on dropout with probability p, its masks drawn from a stream seeded
@@ -354,9 +360,9 @@ impl Gpt {
         // `transformer.drop`. With dropout off, every apply hands back its input unchanged.
         let mut x = self.drop.apply(&(&self.tok.forward(ids, batch, len) + &self.pos.narrow(0, 0, len)));
         x = crate::hooks::tap("embed", &x);
-        for (i, b) in self.blocks.iter().enumerate() {
-            x = crate::hooks::tap(&format!("block.{i}.in"), &x);
-            x = b.forward_tapped(&x, &self.drop, &format!("block.{i}"));
+        for (b, taps) in self.blocks.iter().zip(&self.taps) {
+            x = crate::hooks::tap(&taps.input, &x);
+            x = b.forward_tapped(&x, &self.drop, taps);
         }
         let h = crate::hooks::tap("final_norm", &self.ln_f.forward(&x)).reshape(&[batch * len, w]);
         let logits = match &self.head {

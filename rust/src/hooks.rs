@@ -19,13 +19,15 @@
 //! # Cheap enough to leave in
 //!
 //! The requirement was that taps stay compiled in rather than being a debug build. So the fast
-//! path is: **one thread-local read of a `bool`, and return the input.** No allocation, no name
-//! comparison, no `Vec` walk, no autograd node. `examples/hooks.rs` measures what that costs
+//! path is: **one thread-local read of a `bool`, and return the input.** No allocation in `tap`
+//! itself, no name comparison, no `Vec` walk, no autograd node — and the names the model passes
+//! are built once when the model is, not formatted on every pass. `examples/hooks.rs` measures what that costs
 //! against a build with the taps removed; the figure is in `rust/README.md` beside the command.
 //!
 //! # Names
 //!
-//! Taps are named with dots, like `block.0.resid`. A pattern can end in `*`, which matches any
+//! Taps are named with dots. A GPT fires `embed`, `block.<i>.in`, `block.<i>.attn`,
+//! `block.<i>.mlp`, `block.<i>.out`, `final_norm` and `logits`. A pattern can end in `*`, which matches any
 //! suffix, so `block.*` catches every block and `*` catches everything. That is the whole
 //! matching language: no regex, no dependency, and nothing to learn.
 //!
@@ -74,8 +76,22 @@ pub fn matches(pattern: &str, name: &str) -> bool {
 
 /// A registered hook. Dropping it removes the hook, so a hook cannot outlive the scope that
 /// meant to use it.
+///
+/// Deliberately **not `Send`**. The ids come from a thread-local counter, so thread A and thread
+/// B both hand out id 0; a guard moved to another thread and dropped there would detach *that*
+/// thread's hook and leave its own attached for ever, with nothing to detach it. That silently
+/// breaks both of the things this module promises by name — that hooks are per thread, and that
+/// a hook cannot be left attached by accident — so the type system refuses the move:
+///
+/// ```compile_fail
+/// let h = burst::hooks::on("anywhere", |_, _| None);
+/// std::thread::spawn(move || drop(h)); // Attached is not Send, so this does not compile
+/// ```
 pub struct Attached {
     id: u64,
+    /// A raw pointer is not `Send`, and holding one makes `Attached` not `Send` either. Zero
+    /// bytes at runtime.
+    _not_send: std::marker::PhantomData<*const ()>,
 }
 
 impl Drop for Attached {
@@ -98,7 +114,7 @@ fn attach(pattern: impl Into<String>, change: Change) -> Attached {
     });
     HOOKS.with(|h| h.borrow_mut().push(Entry { id, pattern: pattern.into(), change }));
     ANY.with(|a| a.set(true));
-    Attached { id }
+    Attached { id, _not_send: std::marker::PhantomData }
 }
 
 /// Change what the model sees at every tap matching `pattern`. Return `None` to leave it alone.
@@ -107,7 +123,9 @@ fn attach(pattern: impl Into<String>, change: Change) -> Attached {
 /// # use burst::{hooks, autograd::Var};
 /// # let steering = Var::constant(burst::tensor::Tensor::zeros(&[4]));
 /// // A steering vector: one direction, one coefficient, reversible by dropping `_dial`.
-/// let _dial = hooks::on("block.1.resid", move |_name, x| Some(x + &steering.scale(0.8)));
+/// // `block.1.out` is a real tap name; see the list in the crate README. Copying a name that
+/// // does not exist gives you a hook that silently never fires, which is why these are real.
+/// let _dial = hooks::on("block.1.out", move |_name, x| Some(x + &steering.scale(0.8)));
 /// ```
 pub fn on(pattern: impl Into<String>, f: impl Fn(&str, &Var) -> Option<Var> + 'static) -> Attached {
     attach(pattern, std::rc::Rc::new(f))
@@ -153,6 +171,37 @@ pub fn any() -> bool {
 pub fn clear() {
     HOOKS.with(|h| h.borrow_mut().clear());
     ANY.with(|a| a.set(false));
+}
+
+/// The tap names for one block, built once rather than formatted on every forward pass.
+///
+/// `format!` costs about 17 ns and an allocation; a tap costs about 0.7. Building the names per
+/// pass would have made the tap 25 times its own cost, and would have made this module's claim
+/// of "no allocation" untrue of the only path that matters — the one the model takes.
+#[derive(Clone, Debug)]
+pub struct BlockTaps {
+    pub input: String,
+    pub attn: String,
+    pub mlp: String,
+    pub out: String,
+}
+
+impl BlockTaps {
+    /// The names for block `i`: `block.<i>.in`, `.attn`, `.mlp`, `.out`.
+    pub fn numbered(i: usize) -> BlockTaps {
+        BlockTaps {
+            input: format!("block.{i}.in"),
+            attn: format!("block.{i}.attn"),
+            mlp: format!("block.{i}.mlp"),
+            out: format!("block.{i}.out"),
+        }
+    }
+
+    /// Unnumbered names, for a block being driven on its own. Two blocks driven this way would
+    /// both report `attn`, so use [`BlockTaps::numbered`] for anything with more than one.
+    pub fn bare() -> BlockTaps {
+        BlockTaps { input: "in".into(), attn: "attn".into(), mlp: "mlp".into(), out: "out".into() }
+    }
 }
 
 /// A named point in a computation.
@@ -303,6 +352,57 @@ mod tests {
         clear();
         let _h = on("t", |_, _| Some(v(&[1.0, 2.0, 3.0])));
         tap("t", &v(&[0.0]));
+    }
+
+    #[test]
+    fn a_hook_that_drops_another_hook_stops_it_firing() {
+        // The non-obvious half of the Rc refactor. The hooks for a tap are lifted out of the list
+        // before any of them is called, so a hook dropped by an earlier hook is still held alive
+        // by its Rc — but it must not fire, because its guard is gone. That is what the
+        // `still_attached` check in tap_slow is for, and it had no test.
+        clear();
+        // Hooks fire in attachment order, so the one doing the dropping has to be attached first
+        // — otherwise its victim has already run by the time it drops it. (The first version of
+        // this test had them the other way round and measured 200.0 instead of 2.0, which is the
+        // victim firing before the dropper, not the skip failing.)
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Attached>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let to_drop = std::rc::Rc::clone(&slot);
+        let _dropper = on("t", move |_, x| {
+            drop(to_drop.borrow_mut().take()); // detach the later hook from inside this one
+            Some(x.scale(2.0))
+        });
+
+        let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+        let saw = std::rc::Rc::clone(&fired);
+        *slot.borrow_mut() = Some(on("t", move |_, x| {
+            saw.set(true);
+            Some(x.scale(100.0))
+        }));
+
+        let out = tap("t", &v(&[1.0]));
+        assert_eq!(out.value().to_vec(), vec![2.0], "the dropped hook fired anyway");
+        assert!(!fired.get(), "the dropped hook ran");
+    }
+
+    #[test]
+    fn a_hook_can_clear_every_hook_from_inside_itself() {
+        clear();
+        let _h = on("t", |_, x| {
+            clear(); // including this one
+            Some(x.scale(5.0))
+        });
+        assert_eq!(tap("t", &v(&[2.0])).value().to_vec(), vec![10.0]);
+        assert!(!any(), "clear() from inside a hook left the fast path slow");
+    }
+
+    #[test]
+    fn block_tap_names_are_built_once_and_are_the_documented_ones() {
+        let t = BlockTaps::numbered(3);
+        assert_eq!((t.input.as_str(), t.attn.as_str()), ("block.3.in", "block.3.attn"));
+        assert_eq!((t.mlp.as_str(), t.out.as_str()), ("block.3.mlp", "block.3.out"));
+        let bare = BlockTaps::bare();
+        assert_eq!((bare.input.as_str(), bare.out.as_str()), ("in", "out"));
     }
 
     #[test]
