@@ -13,7 +13,7 @@ reading: a deterministic mode that guarantees the same bits out for the same sta
 that save a full run and restore it bit-identically — including branching one saved state into
 several continuations — named taps for reading and modifying activations mid-forward-pass, and
 trajectory recording that streams intermediate states to disk. Each has a runnable example in
-[`rust/examples/`](rust/).
+[`rust/examples/`](rust/examples/).
 
 The Rust library is in [`rust/`](rust/README.md), and that is the main body of work. The Python
 files at the top level are the earlier experiments this project grew out of: a tiny GPT, a grokking
