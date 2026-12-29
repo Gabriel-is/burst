@@ -66,7 +66,14 @@ impl Check {
     }
 
     fn skipped(name: &'static str, matters: &'static str, must_be_exact: bool, why: String) -> Check {
-        Check { name, matters, must_be_exact, bitwise_equal: None, divergence: None, skipped: Some(why) }
+        Check {
+            name,
+            matters,
+            must_be_exact,
+            bitwise_equal: None,
+            divergence: None,
+            skipped: Some(why),
+        }
     }
 
     /// Did this check pass? A measured check passes as long as it ran; only the exact ones
@@ -109,7 +116,10 @@ impl Report {
 
     /// How many checks that had to be bit-identical actually ran.
     pub fn exact_that_ran(&self) -> usize {
-        self.checks.iter().filter(|c| c.must_be_exact && c.skipped.is_none()).count()
+        self.checks
+            .iter()
+            .filter(|c| c.must_be_exact && c.skipped.is_none())
+            .count()
     }
 
     pub fn get(&self, name: &str) -> Option<&Check> {
@@ -122,7 +132,8 @@ impl Report {
     }
 
     pub fn to_markdown(&self) -> String {
-        let mut s = String::from("| check | must be exact | bitwise equal | largest difference | what a failure means |\n");
+        let mut s =
+            String::from("| check | must be exact | bitwise equal | largest difference | what a failure means |\n");
         s.push_str("|---|---|---|---|---|\n");
         for c in &self.checks {
             let equal = match (&c.skipped, c.bitwise_equal) {
@@ -192,7 +203,14 @@ pub fn compare(a: &[f32], b: &[f32]) -> (bool, f32) {
 /// computation for the whole audit: a real forward and backward, not a toy matmul.
 fn reference(seed: u64, batch: usize, len: usize) -> (Gpt, Vec<usize>, Vec<usize>) {
     let mut rng = Rng::new(seed);
-    let cfg = Config { vocab: 17, ctx: 16, width: 32, layers: 2, heads: 4, tied: true };
+    let cfg = Config {
+        vocab: 17,
+        ctx: 16,
+        width: 32,
+        layers: 2,
+        heads: 4,
+        tied: true,
+    };
     let model = Gpt::new(cfg, &mut rng);
     let n = batch * len;
     let ids: Vec<usize> = (0..n).map(|_| (rng.next_u64() % 17) as usize).collect();
@@ -204,7 +222,14 @@ fn reference(seed: u64, batch: usize, len: usize) -> (Gpt, Vec<usize>, Vec<usize
 /// really do split work between threads. 16 x 32 tokens at width 128.
 fn big_reference(seed: u64) -> (Gpt, Vec<usize>, Vec<usize>) {
     let mut rng = Rng::new(seed);
-    let cfg = Config { vocab: 17, ctx: 32, width: 128, layers: 2, heads: 4, tied: true };
+    let cfg = Config {
+        vocab: 17,
+        ctx: 32,
+        width: 128,
+        layers: 2,
+        heads: 4,
+        tied: true,
+    };
     let model = Gpt::new(cfg, &mut rng);
     let n = 16 * 32;
     let ids: Vec<usize> = (0..n).map(|_| (rng.next_u64() % 17) as usize).collect();
@@ -360,9 +385,14 @@ pub fn zero_padding_divergence() -> Check {
     )
 }
 
+/// `(a, b)` for a matmul, ready to hand to a kernel.
+type Operands = (Vec<f32>, Vec<f32>);
+/// `(m, k, n, k_pad)`.
+type PaddedShape = (usize, usize, usize, usize);
+
 /// A matmul and the same matmul with its reduction dimension padded with zeros, as two
 /// tensors ready to hand to a kernel.
-fn padded_reduction_pair() -> ((Vec<f32>, Vec<f32>), (Vec<f32>, Vec<f32>), (usize, usize, usize, usize)) {
+fn padded_reduction_pair() -> (Operands, Operands, PaddedShape) {
     let mut rng = Rng::new(12);
     let (m, k, n, k_pad) = (64, 100, 64, 128);
     let a = Tensor::rand(&[m, k], -1.0, 1.0, &mut rng).to_vec();
@@ -473,7 +503,10 @@ pub fn transpose_route_divergence() -> Check {
 
     let _on = device::use_gpu(0).expect("the GPU said it was available");
     let run = || {
-        let (va, vw) = (crate::autograd::Var::constant(a.clone()), crate::autograd::Var::constant(w.clone()));
+        let (va, vw) = (
+            crate::autograd::Var::constant(a.clone()),
+            crate::autograd::Var::constant(w.clone()),
+        );
         va.matmul(&vw.t()).value().to_vec()
     };
     device::set_direct_transposes(true);
@@ -691,7 +724,10 @@ mod tests {
         // for that pair would say a run matched when it did not.
         let (exact, worst) = compare(&[0.0], &[-0.0]);
         assert!(!exact);
-        assert!(worst.is_nan(), "a difference a subtraction cannot see must not read as 0.0");
+        assert!(
+            worst.is_nan(),
+            "a difference a subtraction cannot see must not read as 0.0"
+        );
 
         let (exact, worst) = compare(&[f32::NAN], &[1.0]);
         assert!(!exact);
@@ -707,20 +743,43 @@ mod tests {
     fn a_negative_measured_cost_is_never_called_a_cost() {
         // The bug this replaced: a ratio under 1.0 was declared "outside the noise" and printed
         // as "costing -2.1%, and that wants explaining".
-        let faster = Cost { off: 1.0, on: 0.9, off_again: 1.0, off_spread: 0.001 };
+        let faster = Cost {
+            off: 1.0,
+            on: 0.9,
+            off_again: 1.0,
+            off_spread: 0.001,
+        };
         assert!(!faster.measured_a_cost());
         assert!(faster.verdict().contains("no slower"), "{}", faster.verdict());
-        assert!(!faster.verdict().contains('-'), "a negative percentage: {}", faster.verdict());
+        assert!(
+            !faster.verdict().contains('-'),
+            "a negative percentage: {}",
+            faster.verdict()
+        );
 
         // A real cost, well outside a small noise band, is still reported as one.
-        let slower = Cost { off: 1.0, on: 1.5, off_again: 1.0, off_spread: 0.01 };
+        let slower = Cost {
+            off: 1.0,
+            on: 1.5,
+            off_again: 1.0,
+            off_spread: 0.01,
+        };
         assert!(slower.measured_a_cost());
         assert!(slower.verdict().contains("real cost"), "{}", slower.verdict());
 
         // Inside the measured noise band: not a cost.
-        let noisy = Cost { off: 1.0, on: 1.05, off_again: 1.0, off_spread: 0.20 };
+        let noisy = Cost {
+            off: 1.0,
+            on: 1.05,
+            off_again: 1.0,
+            off_spread: 0.20,
+        };
         assert!(!noisy.measured_a_cost());
-        assert!(noisy.verdict().contains("no cost, to the precision"), "{}", noisy.verdict());
+        assert!(
+            noisy.verdict().contains("no cost, to the precision"),
+            "{}",
+            noisy.verdict()
+        );
     }
 
     #[test]

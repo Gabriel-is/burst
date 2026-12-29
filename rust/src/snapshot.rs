@@ -114,32 +114,78 @@ pub const VERSION: u32 = 1;
 /// Everything that can be wrong with a snapshot, each naming what was wrong.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    NotASnapshot { found: Vec<u8> },
-    UnknownVersion { found: u32, understood: u32 },
-    UnknownFlags { found: u32 },
-    Truncated { wanted: usize, left: usize },
-    BadDigest { stored: u64, computed: u64 },
-    BadUtf8 { at: usize },
-    UnknownKind { kind: u8, name: String },
-    MissingEntry { name: String },
-    DuplicateEntry { name: String },
-    WrongShape { name: String, wanted: Vec<usize>, found: Vec<usize> },
-    WrongKind { name: String, wanted: &'static str, found: &'static str },
+    NotASnapshot {
+        found: Vec<u8>,
+    },
+    UnknownVersion {
+        found: u32,
+        understood: u32,
+    },
+    UnknownFlags {
+        found: u32,
+    },
+    Truncated {
+        wanted: usize,
+        left: usize,
+    },
+    BadDigest {
+        stored: u64,
+        computed: u64,
+    },
+    BadUtf8 {
+        at: usize,
+    },
+    UnknownKind {
+        kind: u8,
+        name: String,
+    },
+    MissingEntry {
+        name: String,
+    },
+    DuplicateEntry {
+        name: String,
+    },
+    WrongShape {
+        name: String,
+        wanted: Vec<usize>,
+        found: Vec<usize>,
+    },
+    WrongKind {
+        name: String,
+        wanted: &'static str,
+        found: &'static str,
+    },
     /// The subject has a different number of parts than the snapshot does.
-    WrongCount { what: &'static str, wanted: usize, found: usize },
+    WrongCount {
+        what: &'static str,
+        wanted: usize,
+        found: usize,
+    },
     /// An optimizer is being restored onto weights that are not the ones it was saved beside.
-    ParamsMoved { stored: u64, found: u64 },
+    ParamsMoved {
+        stored: u64,
+        found: u64,
+    },
     /// A shape whose dimensions multiply to more than can exist.
-    ImpossibleShape { name: String, shape: Vec<usize> },
+    ImpossibleShape {
+        name: String,
+        shape: Vec<usize>,
+    },
     /// An optimizer step count that is negative, or too large to be one.
-    ImpossibleStepCount { found: i64 },
+    ImpossibleStepCount {
+        found: i64,
+    },
     /// A dropout rate that is not a probability. The raw bits, not an `f32`, so that `Error` can
     /// stay `Eq` and so that which NaN it was survives the report.
-    ImpossibleDropoutRate { found_bits: u32 },
+    ImpossibleDropoutRate {
+        found_bits: u32,
+    },
     /// A varint with more continuation bytes than a u64 can hold. Its own variant rather than
     /// `Truncated`: a number that does not fit and a file that ends early are different failures,
     /// and reporting one as the other with invented byte counts helps nobody.
-    BadVarint { at: usize },
+    BadVarint {
+        at: usize,
+    },
 }
 
 impl fmt::Display for Error {
@@ -154,7 +200,10 @@ impl fmt::Display for Error {
                  {understood}. Refusing to guess at the difference"
             ),
             Error::UnknownFlags { found } => {
-                write!(f, "snapshot has flags {found:#x} set, which this build does not understand")
+                write!(
+                    f,
+                    "snapshot has flags {found:#x} set, which this build does not understand"
+                )
             }
             Error::Truncated { wanted, left } => {
                 write!(f, "snapshot ends early: wanted {wanted} more bytes, {left} left")
@@ -166,7 +215,10 @@ impl fmt::Display for Error {
             ),
             Error::BadUtf8 { at } => write!(f, "snapshot has a string at byte {at} that is not UTF-8"),
             Error::UnknownKind { kind, name } => {
-                write!(f, "snapshot entry {name:?} has kind {kind}, which this build does not understand")
+                write!(
+                    f,
+                    "snapshot entry {name:?} has kind {kind}, which this build does not understand"
+                )
             }
             Error::MissingEntry { name } => write!(f, "snapshot has no entry called {name:?}"),
             Error::DuplicateEntry { name } => write!(f, "snapshot has two entries called {name:?}"),
@@ -272,7 +324,11 @@ pub struct Snapshot {
 
 impl Default for Snapshot {
     fn default() -> Snapshot {
-        Snapshot { version: VERSION, meta: BTreeMap::new(), entries: Vec::new() }
+        Snapshot {
+            version: VERSION,
+            meta: BTreeMap::new(),
+            entries: Vec::new(),
+        }
     }
 }
 
@@ -336,31 +392,49 @@ impl Snapshot {
     pub fn tensor(&self, name: &str, shape: &[usize]) -> Result<Tensor, Error> {
         match self.get(name)? {
             Value::Tensor(data, s) if s == shape => Ok(Tensor::from_vec(data.clone(), s)),
-            Value::Tensor(_, s) => {
-                Err(Error::WrongShape { name: name.into(), wanted: shape.to_vec(), found: s.clone() })
-            }
-            other => Err(Error::WrongKind { name: name.into(), wanted: "a tensor", found: other.kind_name() }),
+            Value::Tensor(_, s) => Err(Error::WrongShape {
+                name: name.into(),
+                wanted: shape.to_vec(),
+                found: s.clone(),
+            }),
+            other => Err(Error::WrongKind {
+                name: name.into(),
+                wanted: "a tensor",
+                found: other.kind_name(),
+            }),
         }
     }
 
     pub fn u64(&self, name: &str) -> Result<u64, Error> {
         match self.get(name)? {
             Value::U64(v) => Ok(*v),
-            other => Err(Error::WrongKind { name: name.into(), wanted: "a u64", found: other.kind_name() }),
+            other => Err(Error::WrongKind {
+                name: name.into(),
+                wanted: "a u64",
+                found: other.kind_name(),
+            }),
         }
     }
 
     pub fn i64(&self, name: &str) -> Result<i64, Error> {
         match self.get(name)? {
             Value::I64(v) => Ok(*v),
-            other => Err(Error::WrongKind { name: name.into(), wanted: "an i64", found: other.kind_name() }),
+            other => Err(Error::WrongKind {
+                name: name.into(),
+                wanted: "an i64",
+                found: other.kind_name(),
+            }),
         }
     }
 
     pub fn f32(&self, name: &str) -> Result<f32, Error> {
         match self.get(name)? {
             Value::F32(v) => Ok(*v),
-            other => Err(Error::WrongKind { name: name.into(), wanted: "an f32", found: other.kind_name() }),
+            other => Err(Error::WrongKind {
+                name: name.into(),
+                wanted: "an f32",
+                found: other.kind_name(),
+            }),
         }
     }
 
@@ -414,9 +488,7 @@ impl Snapshot {
         s.push_str("entries:\n");
         for (name, v) in &self.entries {
             match v {
-                Value::Tensor(d, shape) => {
-                    s.push_str(&format!("  {name}: tensor {shape:?}, {} numbers\n", d.len()))
-                }
+                Value::Tensor(d, shape) => s.push_str(&format!("  {name}: tensor {shape:?}, {} numbers\n", d.len())),
                 Value::U64(x) => s.push_str(&format!("  {name}: u64 {x}\n")),
                 Value::I64(x) => s.push_str(&format!("  {name}: i64 {x}\n")),
                 Value::F32(x) => s.push_str(&format!("  {name}: f32 {x}\n")),
@@ -480,13 +552,18 @@ impl Snapshot {
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Snapshot, Error> {
         if bytes.len() < MAGIC.len() || &bytes[..MAGIC.len()] != MAGIC {
-            return Err(Error::NotASnapshot { found: bytes[..bytes.len().min(MAGIC.len())].to_vec() });
+            return Err(Error::NotASnapshot {
+                found: bytes[..bytes.len().min(MAGIC.len())].to_vec(),
+            });
         }
         // The digest covers everything before the last 8 bytes, and it is checked before any of
         // the rest is believed: a corrupt length prefix could otherwise send the reader anywhere
         // on the way to discovering the file is corrupt.
         if bytes.len() < MAGIC.len() + 8 + 8 {
-            return Err(Error::Truncated { wanted: MAGIC.len() + 16, left: bytes.len() });
+            return Err(Error::Truncated {
+                wanted: MAGIC.len() + 16,
+                left: bytes.len(),
+            });
         }
         let split = bytes.len() - 8;
         let stored = u64::from_le_bytes(bytes[split..].try_into().expect("8 bytes"));
@@ -495,10 +572,16 @@ impl Snapshot {
             return Err(Error::BadDigest { stored, computed });
         }
 
-        let mut r = Reader { bytes: &bytes[..split], at: MAGIC.len() };
+        let mut r = Reader {
+            bytes: &bytes[..split],
+            at: MAGIC.len(),
+        };
         let version = r.u32()?;
         if version != VERSION {
-            return Err(Error::UnknownVersion { found: version, understood: VERSION });
+            return Err(Error::UnknownVersion {
+                found: version,
+                understood: VERSION,
+            });
         }
         let flags = r.u32()?;
         if flags != 0 {
@@ -512,7 +595,9 @@ impl Snapshot {
             // A duplicate entry name is a named error, so a duplicate metadata key should be
             // too rather than being silently collapsed by insert().
             if meta.insert(k.clone(), v).is_some() {
-                return Err(Error::DuplicateEntry { name: format!("metadata key {k:?}") });
+                return Err(Error::DuplicateEntry {
+                    name: format!("metadata key {k:?}"),
+                });
             }
         }
 
@@ -541,7 +626,10 @@ impl Snapshot {
                     let n = shape
                         .iter()
                         .try_fold(1usize, |acc, d| acc.checked_mul(*d))
-                        .ok_or_else(|| Error::ImpossibleShape { name: name.clone(), shape: shape.clone() })?;
+                        .ok_or_else(|| Error::ImpossibleShape {
+                            name: name.clone(),
+                            shape: shape.clone(),
+                        })?;
                     // Do not trust the count enough to pre-allocate for it either: a corrupt (but
                     // correctly digested) file should not be able to ask for all the memory.
                     let mut data = Vec::new();
@@ -671,7 +759,11 @@ fn put_params_digest(into: &mut Snapshot, prefix: &str, params: &[Var]) {
 fn check_params_digest(from: &Snapshot, prefix: &str, params: &[Var]) -> Result<(), Error> {
     let count = from.u64(&key(prefix, "params.count"))? as usize;
     if count != params.len() {
-        return Err(Error::WrongCount { what: "parameters", wanted: params.len(), found: count });
+        return Err(Error::WrongCount {
+            what: "parameters",
+            wanted: params.len(),
+            found: count,
+        });
     }
     let stored = from.u64(&key(prefix, "params.digest"))?;
     let mine = digest_of(params).0;
@@ -685,7 +777,8 @@ fn check_params_digest(from: &Snapshot, prefix: &str, params: &[Var]) -> Result<
 pub fn digest_of(params: &[Var]) -> Digest {
     params.iter().fold(Digest::of_bytes(b"burst params"), |d, p| {
         let shape: Vec<u8> = p.shape().iter().flat_map(|n| (*n as u64).to_le_bytes()).collect();
-        d.chain(Digest::of_bytes(&shape)).chain(Digest::of_f32(&p.value().to_vec()))
+        d.chain(Digest::of_bytes(&shape))
+            .chain(Digest::of_f32(&p.value().to_vec()))
     })
 }
 
@@ -703,7 +796,11 @@ pub fn put_params(into: &mut Snapshot, prefix: &str, params: &[Var]) {
 pub fn get_params(from: &Snapshot, prefix: &str, params: &[Var]) -> Result<(), Error> {
     let count = from.u64(&key(prefix, "count"))? as usize;
     if count != params.len() {
-        return Err(Error::WrongCount { what: "parameters", wanted: params.len(), found: count });
+        return Err(Error::WrongCount {
+            what: "parameters",
+            wanted: params.len(),
+            found: count,
+        });
     }
     let mut values = Vec::with_capacity(params.len());
     for (i, p) in params.iter().enumerate() {
@@ -739,7 +836,11 @@ impl Snapshotable for crate::gpt::Gpt {
         for (name, mine) in config_fields(&self.cfg) {
             let theirs = from.u64(&key(prefix, &format!("cfg.{name}")))? as usize;
             if theirs != mine {
-                return Err(Error::WrongCount { what: config_word(name), wanted: mine, found: theirs });
+                return Err(Error::WrongCount {
+                    what: config_word(name),
+                    wanted: mine,
+                    found: theirs,
+                });
             }
         }
         // Read the dropout entries BEFORE get_params writes anything. All three of them, and
@@ -757,7 +858,9 @@ impl Snapshotable for crate::gpt::Gpt {
         // `t` and the shapes already got this treatment; `p` is the same shape of problem.
         let p = from.f32(&key(prefix, "dropout.p"))?;
         if !(0.0..=1.0).contains(&p) {
-            return Err(Error::ImpossibleDropoutRate { found_bits: p.to_bits() });
+            return Err(Error::ImpossibleDropoutRate {
+                found_bits: p.to_bits(),
+            });
         }
         let rng_state = from.u64(&key(prefix, "dropout.rng"))?;
         let training = from.u64(&key(prefix, "dropout.training"))? != 0;
@@ -849,10 +952,18 @@ impl Snapshotable for crate::optim::AdamW {
     fn restore_from(&mut self, from: &Snapshot, prefix: &str) -> Result<(), Error> {
         check_params_digest(from, prefix, self.params())?;
         let count = from.u64(&key(prefix, "m.count"))? as usize;
-        for (what, name) in [("optimizer slots", "m.count"), ("optimizer v slots", "v.count"), ("weight decay flags", "decay.count")] {
+        for (what, name) in [
+            ("optimizer slots", "m.count"),
+            ("optimizer v slots", "v.count"),
+            ("weight decay flags", "decay.count"),
+        ] {
             let theirs = from.u64(&key(prefix, name))? as usize;
             if theirs != self.m().len() {
-                return Err(Error::WrongCount { what, wanted: self.m().len(), found: theirs });
+                return Err(Error::WrongCount {
+                    what,
+                    wanted: self.m().len(),
+                    found: theirs,
+                });
             }
         }
         // Read everything before writing anything: an optimizer half-restored still runs.
@@ -916,7 +1027,11 @@ impl Snapshotable for crate::optim::Sgd {
         let count = from.u64(&key(prefix, "velocity.count"))? as usize;
         let params = self.params().len();
         if count != params {
-            return Err(Error::WrongCount { what: "momentum slots", wanted: params, found: count });
+            return Err(Error::WrongCount {
+                what: "momentum slots",
+                wanted: params,
+                found: count,
+            });
         }
         let shapes: Vec<Vec<usize>> = self.params().iter().map(|p| p.shape()).collect();
         let mut vel = Vec::with_capacity(count);
@@ -1063,7 +1178,10 @@ mod tests {
 
     #[test]
     fn an_empty_file_is_not_a_snapshot() {
-        assert!(matches!(Snapshot::from_bytes(b"").unwrap_err(), Error::NotASnapshot { .. }));
+        assert!(matches!(
+            Snapshot::from_bytes(b"").unwrap_err(),
+            Error::NotASnapshot { .. }
+        ));
     }
 
     #[test]
@@ -1075,7 +1193,13 @@ mod tests {
         let d = fnv64(&b[..split]);
         b[split..].copy_from_slice(&d.to_le_bytes());
         let e = Snapshot::from_bytes(&b).unwrap_err();
-        assert_eq!(e, Error::UnknownVersion { found: 999, understood: 1 });
+        assert_eq!(
+            e,
+            Error::UnknownVersion {
+                found: 999,
+                understood: 1
+            }
+        );
         assert!(e.to_string().contains("Refusing to guess"), "{e}");
     }
 
@@ -1097,7 +1221,10 @@ mod tests {
     fn a_truncated_file_is_refused() {
         let good = sample().to_bytes();
         for cut in [1, 8, 12, 20, good.len() - 1] {
-            assert!(Snapshot::from_bytes(&good[..cut]).is_err(), "a {cut}-byte file was accepted");
+            assert!(
+                Snapshot::from_bytes(&good[..cut]).is_err(),
+                "a {cut}-byte file was accepted"
+            );
         }
     }
 
@@ -1105,7 +1232,14 @@ mod tests {
     fn asking_for_the_wrong_shape_says_so() {
         let s = sample();
         let e = s.tensor("w", &[4, 3]).unwrap_err();
-        assert_eq!(e, Error::WrongShape { name: "w".into(), wanted: vec![4, 3], found: vec![3, 4] });
+        assert_eq!(
+            e,
+            Error::WrongShape {
+                name: "w".into(),
+                wanted: vec![4, 3],
+                found: vec![3, 4]
+            }
+        );
         assert!(e.to_string().contains("a different model"), "{e}");
     }
 
@@ -1118,7 +1252,10 @@ mod tests {
 
     #[test]
     fn asking_for_something_that_is_not_there_says_so() {
-        assert_eq!(sample().tensor("nope", &[1]).unwrap_err(), Error::MissingEntry { name: "nope".into() });
+        assert_eq!(
+            sample().tensor("nope", &[1]).unwrap_err(),
+            Error::MissingEntry { name: "nope".into() }
+        );
     }
 
     #[test]
@@ -1175,6 +1312,9 @@ mod tests {
         // reshaped parameter is as wrong as one restored onto different values.
         let flat = Var::param(Tensor::from_vec(vec![1.0, 2.0, 3.0, 4.0], &[4]));
         let square = Var::param(Tensor::from_vec(vec![1.0, 2.0, 3.0, 4.0], &[2, 2]));
-        assert_ne!(digest_of(std::slice::from_ref(&flat)), digest_of(std::slice::from_ref(&square)));
+        assert_ne!(
+            digest_of(std::slice::from_ref(&flat)),
+            digest_of(std::slice::from_ref(&square))
+        );
     }
 }

@@ -16,6 +16,9 @@ use burst::rng::Rng;
 use burst::tensor::pairwise_sum;
 use burst::{Tensor, Value, Var};
 
+/// Per layer, the scalar engine's weights and biases.
+type ScalarLayers = Vec<(Vec<Value>, Vec<Value>)>;
+
 fn close(a: f32, b: f32, tol: f32) -> bool {
     (a - b).abs() <= tol * (1.0 + b.abs())
 }
@@ -37,7 +40,12 @@ fn cross_entropy_of_a_blank_guess() {
     let loss = logits.cross_entropy(&[0]);
     assert!(close(loss.value().item(), 3f32.ln(), 1e-6));
     loss.backward();
-    assert_all_close(&logits.grad().unwrap().to_vec(), &[-2.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], 1e-6, "dlogits");
+    assert_all_close(
+        &logits.grad().unwrap().to_vec(),
+        &[-2.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+        1e-6,
+        "dlogits",
+    );
 }
 
 #[test]
@@ -80,10 +88,19 @@ fn broadcast_scale_gradient_by_hand() {
 // ---------- 2. two engines agree ----------
 
 /// The same network and loss, written one number at a time with lesson 3's Values.
-fn scalar_mlp_loss(weights: &[(Vec<f64>, Vec<f64>, usize, usize)], x: &[Vec<f64>], y: &[usize]) -> (Value, Vec<(Vec<Value>, Vec<Value>)>) {
+fn scalar_mlp_loss(
+    weights: &[(Vec<f64>, Vec<f64>, usize, usize)],
+    x: &[Vec<f64>],
+    y: &[usize],
+) -> (Value, ScalarLayers) {
     let params: Vec<(Vec<Value>, Vec<Value>)> = weights
         .iter()
-        .map(|(w, b, _, _)| (w.iter().map(|&v| Value::new(v)).collect(), b.iter().map(|&v| Value::new(v)).collect()))
+        .map(|(w, b, _, _)| {
+            (
+                w.iter().map(|&v| Value::new(v)).collect(),
+                b.iter().map(|&v| Value::new(v)).collect(),
+            )
+        })
         .collect();
     let mut total = Value::new(0.0);
     for (row, &target) in x.iter().zip(y) {
@@ -126,7 +143,11 @@ fn tensor_engine_matches_scalar_engine() {
             (w, b, s[1], s[0])
         })
         .collect();
-    let xs: Vec<Vec<f64>> = x.to_vec().chunks(3).map(|r| r.iter().map(|&v| v as f64).collect()).collect();
+    let xs: Vec<Vec<f64>> = x
+        .to_vec()
+        .chunks(3)
+        .map(|r| r.iter().map(|&v| v as f64).collect())
+        .collect();
     let (sloss, sparams) = scalar_mlp_loss(&weights, &xs, &y);
     sloss.backward();
 
@@ -149,7 +170,10 @@ fn random_shape(rng: &mut Rng) -> Vec<usize> {
 /// A shape that broadcasts to `full`: drop some leading dims, set some sizes to 1.
 fn broadcastable_to(full: &[usize], rng: &mut Rng) -> Vec<usize> {
     let drop = (rng.next_u64() % full.len() as u64) as usize;
-    full[drop..].iter().map(|&n| if rng.next_u64() % 3 == 0 { 1 } else { n }).collect()
+    full[drop..]
+        .iter()
+        .map(|&n| if rng.next_u64().is_multiple_of(3) { 1 } else { n })
+        .collect()
 }
 
 #[test]
@@ -161,19 +185,27 @@ fn fuzz_broadcasting_and_views() {
         let op = rng.next_u64() % 4;
         // Half the time the first input arrives transposed: stored with its last two dims
         // swapped and viewed back with transpose, so the ops see a non-contiguous tensor.
-        let transposed = full.len() >= 2 && rng.next_u64() % 2 == 0;
+        let transposed = full.len() >= 2 && rng.next_u64().is_multiple_of(2);
         let n = full.len();
         let mut a_stored = full.clone();
         if transposed {
             a_stored.swap(n - 2, n - 1);
         }
         let a = Tensor::rand(&a_stored, -1.0, 1.0, &mut rng);
-        let b = if op == 3 { Tensor::rand(&b_shape, 0.5, 2.0, &mut rng) } else { Tensor::rand(&b_shape, -1.0, 1.0, &mut rng) };
+        let b = if op == 3 {
+            Tensor::rand(&b_shape, 0.5, 2.0, &mut rng)
+        } else {
+            Tensor::rand(&b_shape, -1.0, 1.0, &mut rng)
+        };
         // Random fixed weights, so each output element matters differently.
         let weights = Var::constant(Tensor::rand(&full, -1.0, 1.0, &mut rng));
 
         let f = move |v: &[Var]| {
-            let a = if transposed { v[0].transpose(n - 2, n - 1) } else { v[0].clone() };
+            let a = if transposed {
+                v[0].transpose(n - 2, n - 1)
+            } else {
+                v[0].clone()
+            };
             let y = match op {
                 0 => &a + &v[1],
                 1 => &a - &v[1],
@@ -183,7 +215,10 @@ fn fuzz_broadcasting_and_views() {
             (&y * &weights).sum()
         };
         let err = gradcheck(f, &[a, b]);
-        assert!(err < 5e-4, "case {case}: op {op}, shapes {full:?} and {b_shape:?}, transposed {transposed}: error {err}");
+        assert!(
+            err < 5e-4,
+            "case {case}: op {op}, shapes {full:?} and {b_shape:?}, transposed {transposed}: error {err}"
+        );
     }
 }
 
@@ -196,7 +231,10 @@ fn pairwise_sum_stays_accurate_where_left_to_right_fails() {
     let left_to_right: f32 = xs.iter().fold(0.0, |acc, x| acc + x);
     let pairs = pairwise_sum(&xs);
     let err = |v: f32| ((v as f64 - truth) / truth).abs();
-    assert!(err(left_to_right) > 0.1, "left to right was unexpectedly fine: {left_to_right}");
+    assert!(
+        err(left_to_right) > 0.1,
+        "left to right was unexpectedly fine: {left_to_right}"
+    );
     assert!(err(pairs) < 1e-6, "pairwise sum off by {}", err(pairs));
 
     // The exact values, not just the inequalities. `src/tensor.rs` and the README both quote
@@ -223,7 +261,10 @@ fn pairwise_sum_stays_accurate_where_left_to_right_fails() {
          neighbouring floats up there, so it rounds up more often than down"
     );
     let overshoot = (left_to_right as f64 - truth) / truth * 100.0;
-    assert!((overshoot - 15.34).abs() < 0.01, "the documented 15.3% is now {overshoot:.2}%");
+    assert!(
+        (overshoot - 15.34).abs() < 0.01,
+        "the documented 15.3% is now {overshoot:.2}%"
+    );
 }
 
 #[test]
@@ -234,14 +275,26 @@ fn the_left_to_right_sum_has_not_reached_where_it_would_stall() {
     // the sum above only has 16,777,216. Quoting it there overstated the error by 10 points.
     //
     let stall = 2_097_152.0f32; // 2^21
-    assert_eq!(stall + 0.1, stall, "2^21 should be where adding 0.1 stops doing anything");
+    assert_eq!(
+        stall + 0.1,
+        stall,
+        "2^21 should be where adding 0.1 stops doing anything"
+    );
     // The documented reason, not just the effect: the gap between neighbouring floats reaches
     // 0.25 here, and 0.1 is less than half of that, so it rounds to nothing. This was the last
     // figure in the comment that nothing checked.
-    assert_eq!(f32::from_bits(stall.to_bits() + 1) - stall, 0.25, "the documented gap at 2^21");
+    assert_eq!(
+        f32::from_bits(stall.to_bits() + 1) - stall,
+        0.25,
+        "the documented gap at 2^21"
+    );
     // And just below, where the gap is 0.125 and 0.1 is more than half of it, so it rounds up.
     let below = 1_048_576.0f32; // 2^20
-    assert_eq!(f32::from_bits(below.to_bits() + 1) - below, 0.125, "the documented gap at 2^20");
+    assert_eq!(
+        f32::from_bits(below.to_bits() + 1) - below,
+        0.125,
+        "the documented gap at 2^20"
+    );
     // One float below the stall, 0.1 still moves it: the stall is exactly at 2^21, not before.
     let just_under = f32::from_bits(stall.to_bits() - 1);
     assert_ne!(just_under + 0.1, just_under);
@@ -260,7 +313,10 @@ fn the_left_to_right_sum_has_not_reached_where_it_would_stall() {
         additions += 1;
     }
     assert_eq!(acc, stall, "the accumulator should come to rest exactly at 2^21");
-    assert_eq!(additions, 18_073_720, "the documented number of additions to reach the stall");
+    assert_eq!(
+        additions, 18_073_720,
+        "the documented number of additions to reach the stall"
+    );
     assert!(
         additions > (1 << 24),
         "the whole point: reaching the stall takes more additions ({additions}) than the \
@@ -286,8 +342,16 @@ fn the_two_baselines_give_the_percentages_the_docs_quote() {
     // and the tightest of these four gaps was using 90% of a 5e-7 budget.
     let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
 
-    assert!(close(pct(left_to_right, decimal), 15.340292), "{}", pct(left_to_right, decimal));
-    assert!(close(pct(left_to_right, exact), 15.340291), "{}", pct(left_to_right, exact));
+    assert!(
+        close(pct(left_to_right, decimal), 15.340292),
+        "{}",
+        pct(left_to_right, decimal)
+    );
+    assert!(
+        close(pct(left_to_right, exact), 15.340291),
+        "{}",
+        pct(left_to_right, exact)
+    );
     assert!(close(pct(pairwise, decimal), 0.0000089), "{}", pct(pairwise, decimal));
     assert!(close(pct(pairwise, exact), 0.0000075), "{}", pct(pairwise, exact));
     // And the direction, which is the bit that was written down wrong:
@@ -310,7 +374,11 @@ fn the_other_numbers_the_docs_quote_are_pinned_too() {
     assert_ne!(ten, 1.0);
 
     let big = 16_777_216.0f32; // 2^24
-    assert_eq!(f32::from_bits(big.to_bits() + 1) - big, 2.0, "the documented gap at 2^24");
+    assert_eq!(
+        f32::from_bits(big.to_bits() + 1) - big,
+        2.0,
+        "the documented gap at 2^24"
+    );
 
     // And the exact f32 total the comment gives as the other baseline.
     assert_eq!((0.1f32 as f64) * (1u64 << 24) as f64, 1_677_721.625);

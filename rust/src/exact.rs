@@ -27,7 +27,7 @@ pub fn is_prime(n: u64) -> bool {
     }
     let mut d = 2;
     while d * d <= n {
-        if n % d == 0 {
+        if n.is_multiple_of(d) {
             return false;
         }
         d += 1;
@@ -55,7 +55,26 @@ pub fn pow_mod(mut base: u64, mut exp: u64, p: u64) -> u64 {
 /// **Fermat's little theorem**: for prime p and a not a multiple of p, a^(p-1) ≡ 1 (mod p).
 /// Split off one a: a · a^(p-2) ≡ 1, so a^(p-2) is the inverse.
 pub fn inv_mod(a: u64, p: u64) -> Option<u64> {
-    if a % p == 0 {
+    // `a % p == 0` used to divide by zero here, which stopped a nonsense modulus at the first
+    // line. `is_multiple_of(0)` is defined as `self == 0`, so the guard stopped being total.
+    // This is the one place the clippy cleanup is NOT semantics-preserving, so spell out all of
+    // it rather than just the common path (an earlier version of this comment covered only
+    // `a != 0`, and review was right to call that incomplete):
+    //
+    //   inv_mod(a, 0), a != 0 — `false`, so it falls through and underflows at `p - 2`. Not
+    //       silent in release: it still panics, one frame later inside pow_mod's `1 % p`.
+    //   inv_mod(0, 0)         — `0.is_multiple_of(0)` is TRUE, so this now returns None where
+    //       the old `0 % 0` panicked. A behaviour change on a pub fn, in release, verified by
+    //       running it. Returning None is defensible (0 has no inverse mod anything), but it is
+    //       a change, not a no-op.
+    //   inv_mod(a, 1)         — returned None before and still does in release; the debug_assert
+    //       below now aborts debug builds on it. 1 was a defined, non-panicking input.
+    //
+    // A modulus of 0 has no residues and 1 has only 0, so neither has an inverse to find, and no
+    // in-tree caller can reach either: ModTensor::from_vec asserts is_prime(p), which is false
+    // for 0 and 1. The assertion is a guard on an unreachable input, not a fix for a live bug.
+    debug_assert!(p > 1, "inv_mod needs a modulus greater than 1, got {p}");
+    if a.is_multiple_of(p) {
         None
     } else {
         Some(pow_mod(a, p - 2, p))
@@ -79,8 +98,17 @@ impl ModTensor {
     pub fn from_vec(data: Vec<u64>, shape: &[usize], p: u64) -> ModTensor {
         assert!(is_prime(p), "{p} is not prime");
         assert!(p < 1 << 32, "p must be below 2^32 so products fit in 64 bits");
-        assert_eq!(data.len(), shape.iter().product::<usize>(), "{} numbers can't fill shape {shape:?}", data.len());
-        ModTensor { shape: shape.to_vec(), data: data.into_iter().map(|v| v % p).collect(), p }
+        assert_eq!(
+            data.len(),
+            shape.iter().product::<usize>(),
+            "{} numbers can't fill shape {shape:?}",
+            data.len()
+        );
+        ModTensor {
+            shape: shape.to_vec(),
+            data: data.into_iter().map(|v| v % p).collect(),
+            p,
+        }
     }
 
     /// From signed whole numbers: -1 becomes p - 1, the way -1 o'clock is p - 1 o'clock.
@@ -123,7 +151,11 @@ impl ModTensor {
         assert_eq!(self.p, other.p, "different moduli");
         assert_eq!(self.shape, other.shape, "shapes differ (no broadcasting here)");
         let data = self.data.iter().zip(&other.data).map(|(&a, &b)| f(a, b)).collect();
-        ModTensor { shape: self.shape.clone(), data, p: self.p }
+        ModTensor {
+            shape: self.shape.clone(),
+            data,
+            p: self.p,
+        }
     }
 
     /// Element-wise a + b mod p.
@@ -146,8 +178,16 @@ impl ModTensor {
 
     /// Every element's inverse mod p. None if any element is 0.
     pub fn inv(&self) -> Option<ModTensor> {
-        let data = self.data.iter().map(|&a| inv_mod(a, self.p)).collect::<Option<Vec<_>>>()?;
-        Some(ModTensor { shape: self.shape.clone(), data, p: self.p })
+        let data = self
+            .data
+            .iter()
+            .map(|&a| inv_mod(a, self.p))
+            .collect::<Option<Vec<_>>>()?;
+        Some(ModTensor {
+            shape: self.shape.clone(),
+            data,
+            p: self.p,
+        })
     }
 
     /// Matrix multiply mod p, [m, k] × [k, n] = [m, n]. Each entry's sum is kept in a u128
@@ -156,15 +196,25 @@ impl ModTensor {
         assert_eq!(self.p, other.p, "different moduli");
         assert!(self.shape.len() == 2 && other.shape.len() == 2, "matmul is 2-D only");
         let (m, k, n) = (self.shape[0], self.shape[1], other.shape[1]);
-        assert_eq!(k, other.shape[0], "matmul: {:?} x {:?}, inner sizes differ", self.shape, other.shape);
+        assert_eq!(
+            k, other.shape[0],
+            "matmul: {:?} x {:?}, inner sizes differ",
+            self.shape, other.shape
+        );
         let mut data = vec![0u64; m * n];
         for i in 0..m {
             for j in 0..n {
-                let acc: u128 = (0..k).map(|q| (self.data[i * k + q] * other.data[q * n + j]) as u128).sum();
+                let acc: u128 = (0..k)
+                    .map(|q| (self.data[i * k + q] * other.data[q * n + j]) as u128)
+                    .sum();
                 data[i * n + j] = (acc % self.p as u128) as u64;
             }
         }
-        ModTensor { shape: vec![m, n], data, p: self.p }
+        ModTensor {
+            shape: vec![m, n],
+            data,
+            p: self.p,
+        }
     }
 
     /// Solve A x = b mod p for x, by Gaussian elimination: use each row to clear one unknown
@@ -221,7 +271,13 @@ pub struct Table {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Counterexample {
     /// (a ⊛ b) ⊛ c ≠ a ⊛ (b ⊛ c).
-    NotAssociative { a: usize, b: usize, c: usize, left: usize, right: usize },
+    NotAssociative {
+        a: usize,
+        b: usize,
+        c: usize,
+        left: usize,
+        right: usize,
+    },
     /// a ⊛ b ≠ b ⊛ a.
     NotCommutative { a: usize, b: usize, ab: usize, ba: usize },
     /// No element e works as an identity. For each candidate e, one x with e ⊛ x ≠ x or x ⊛ e ≠ x.
@@ -238,10 +294,21 @@ impl fmt::Display for Counterexample {
             }
             Counterexample::NotCommutative { a, b, ab, ba } => write!(f, "{a}⊛{b} = {ab} but {b}⊛{a} = {ba}"),
             Counterexample::NoIdentity { breaks } => {
-                let shown: Vec<String> = breaks.iter().take(3).map(|(e, x)| format!("e={e} fails at x={x}")).collect();
-                write!(f, "no identity ({}{})", shown.join(", "), if breaks.len() > 3 { ", ..." } else { "" })
+                let shown: Vec<String> = breaks
+                    .iter()
+                    .take(3)
+                    .map(|(e, x)| format!("e={e} fails at x={x}"))
+                    .collect();
+                write!(
+                    f,
+                    "no identity ({}{})",
+                    shown.join(", "),
+                    if breaks.len() > 3 { ", ..." } else { "" }
+                )
             }
-            Counterexample::NoInverse { a, e } => write!(f, "{a} has no inverse (nothing ⊛ {a} gives the identity {e})"),
+            Counterexample::NoInverse { a, e } => {
+                write!(f, "{a} has no inverse (nothing ⊛ {a} gives the identity {e})")
+            }
         }
     }
 }
@@ -317,7 +384,11 @@ impl Table {
     pub fn inverses(&self) -> Result<Vec<usize>, Counterexample> {
         let e = self.identity()?;
         (0..self.n)
-            .map(|a| (0..self.n).find(|&b| self.op(a, b) == e && self.op(b, a) == e).ok_or(Counterexample::NoInverse { a, e }))
+            .map(|a| {
+                (0..self.n)
+                    .find(|&b| self.op(a, b) == e && self.op(b, a) == e)
+                    .ok_or(Counterexample::NoInverse { a, e })
+            })
             .collect()
     }
 

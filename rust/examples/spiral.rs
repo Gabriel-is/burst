@@ -26,7 +26,11 @@ fn main() {
         opt.step(); // step: move the parameters
         if step % 50 == 0 {
             let acc = accuracy(&logits.value(), &y);
-            println!("step {step:>3}  loss {:.4}  accuracy {:>5.1}%", loss.value().item(), acc * 100.0);
+            println!(
+                "step {step:>3}  loss {:.4}  accuracy {:>5.1}%",
+                loss.value().item(),
+                acc * 100.0
+            );
         }
     }
     println!("{:.2?} for 501 steps", start.elapsed());

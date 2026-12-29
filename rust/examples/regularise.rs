@@ -14,7 +14,11 @@ use burst::regularise::{gpt2_init, Checkpoint};
 use burst::rng::Rng;
 use std::time::Instant;
 
-const TEXT: &str = concat!(include_str!("../text/burst_readme_lesson13.md"), "\n\n", include_str!("../LICENSE"));
+const TEXT: &str = concat!(
+    include_str!("../text/burst_readme_lesson13.md"),
+    "\n\n",
+    include_str!("../LICENSE")
+);
 
 #[derive(Clone, Copy)]
 struct Setting {
@@ -27,12 +31,36 @@ struct Setting {
     tied: bool,
 }
 
-const fn s(letter: char, name: &'static str, dropout: f32, weight_decay: f32, matrices_only: bool, gpt2: bool, tied: bool) -> Setting {
-    Setting { letter, name, dropout, weight_decay, matrices_only, gpt2, tied }
+const fn s(
+    letter: char,
+    name: &'static str,
+    dropout: f32,
+    weight_decay: f32,
+    matrices_only: bool,
+    gpt2: bool,
+    tied: bool,
+) -> Setting {
+    Setting {
+        letter,
+        name,
+        dropout,
+        weight_decay,
+        matrices_only,
+        gpt2,
+        tied,
+    }
 }
 
 const GRID: [Setting; 10] = [
-    s('A', "lesson 14 as it was (decay 0.01 on everything)", 0.0, 0.01, false, false, false),
+    s(
+        'A',
+        "lesson 14 as it was (decay 0.01 on everything)",
+        0.0,
+        0.01,
+        false,
+        false,
+        false,
+    ),
     s('B', "dropout 0.1", 0.1, 0.01, false, false, false),
     s('C', "dropout 0.2", 0.2, 0.01, false, false, false),
     s('D', "dropout 0.3", 0.3, 0.01, false, false, false),
@@ -41,7 +69,15 @@ const GRID: [Setting; 10] = [
     s('G', "decay 1.0, matrices only", 0.0, 1.0, true, false, false),
     s('H', "GPT-2 init", 0.0, 0.01, false, true, false),
     s('I', "GPT-2 init, tied head", 0.0, 0.01, false, true, true),
-    s('J', "GPT-2 init, dropout 0.2, decay 0.1 matrices", 0.2, 0.1, true, true, false),
+    s(
+        'J',
+        "GPT-2 init, dropout 0.2, decay 0.1 matrices",
+        0.2,
+        0.1,
+        true,
+        true,
+        false,
+    ),
 ];
 
 struct Outcome {
@@ -58,7 +94,14 @@ fn run(st: Setting, steps: usize, gpu: bool, width: usize, layers: usize) -> Out
     let chars = Chars::new(TEXT);
     let ids = chars.encode(TEXT);
     let (train, held) = split_blocks(&ids, 1000, 10);
-    let cfg = Config { vocab: chars.chars.len(), ctx, width, layers, heads, tied: st.tied };
+    let cfg = Config {
+        vocab: chars.chars.len(),
+        ctx,
+        width,
+        layers,
+        heads,
+        tied: st.tied,
+    };
     let mut model = Gpt::new(cfg, &mut Rng::new(0));
     if st.gpt2 {
         gpt2_init(&model, &mut Rng::new(0));
@@ -78,7 +121,9 @@ fn run(st: Setting, steps: usize, gpu: bool, width: usize, layers: usize) -> Out
     let mut rng = Rng::new(1);
     let held_starts = tiling_starts(held.len(), ctx);
     let mut srng = Rng::new(2);
-    let train_starts: Vec<usize> = (0..held_starts.len()).map(|_| (srng.next_u64() % (train.len() - ctx) as u64) as usize).collect();
+    let train_starts: Vec<usize> = (0..held_starts.len())
+        .map(|_| (srng.next_u64() % (train.len() - ctx) as u64) as usize)
+        .collect();
     let start = Instant::now();
     let (mut curve, mut best, mut since_best, mut patience_stop) = (Vec::new(), (f64::INFINITY, 0), 0, None);
     let mut keep = Checkpoint::save(&model.parameters());
@@ -110,7 +155,14 @@ fn run(st: Setting, steps: usize, gpu: bool, width: usize, layers: usize) -> Out
     // Early stopping: put the best checkpoint back and check it really scores what it did.
     keep.restore(&model.parameters());
     let restored = bits_per_token(&model, &held, &held_starts, ctx, batch);
-    Outcome { setting: st, curve, best, restored, patience_stop, seconds: start.elapsed().as_secs_f64() }
+    Outcome {
+        setting: st,
+        curve,
+        best,
+        restored,
+        patience_stop,
+        seconds: start.elapsed().as_secs_f64(),
+    }
 }
 
 fn main() {
@@ -120,7 +172,10 @@ fn main() {
     let jobs: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3).max(1);
     let width: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(128);
     let layers: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(4);
-    let only = args.get(5).cloned().unwrap_or_else(|| GRID.iter().map(|s| s.letter).collect());
+    let only = args
+        .get(5)
+        .cloned()
+        .unwrap_or_else(|| GRID.iter().map(|s| s.letter).collect());
     let grid: Vec<Setting> = GRID.iter().copied().filter(|s| only.contains(s.letter)).collect();
     println!(
         "{} settings, {steps} steps each, width {width}, {layers} layers, {} matmuls, {jobs} at a time",
@@ -131,7 +186,10 @@ fn main() {
     let start = Instant::now();
     let mut outcomes = Vec::new();
     for group in grid.chunks(jobs) {
-        let handles: Vec<_> = group.iter().map(|&st| std::thread::spawn(move || run(st, steps, gpu, width, layers))).collect();
+        let handles: Vec<_> = group
+            .iter()
+            .map(|&st| std::thread::spawn(move || run(st, steps, gpu, width, layers)))
+            .collect();
         for h in handles {
             let o = h.join().expect("a training thread panicked");
             println!(
@@ -164,7 +222,13 @@ fn main() {
             last.2 - last.1,
             o.patience_stop.map_or("never".into(), |s| format!("step {s}"))
         );
-        assert!((o.restored - o.best.0).abs() < 1e-9, "{}: restored checkpoint scores {} not {}", o.setting.letter, o.restored, o.best.0);
+        assert!(
+            (o.restored - o.best.0).abs() < 1e-9,
+            "{}: restored checkpoint scores {} not {}",
+            o.setting.letter,
+            o.restored,
+            o.best.0
+        );
     }
     println!("\n(every restored checkpoint re-scored exactly its best held-out number)");
 

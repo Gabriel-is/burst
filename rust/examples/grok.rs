@@ -6,9 +6,9 @@
 use burst::data::accuracy;
 use burst::grok::{fourier_energy, top_share, world, Tiny};
 use burst::optim::{AdamW, Optimizer};
+use burst::profile;
 use burst::rng::Rng;
 use burst::trace::{self, Value};
-use burst::profile;
 use std::time::Instant;
 
 fn main() {
@@ -27,7 +27,12 @@ fn main() {
     opt.weight_decay = wd;
     opt.betas = (0.9, 0.98);
     let kind = if lawful { "lawful (2a+3b mod P)" } else { "random" };
-    println!("=== {kind} world, P {p}: {} facts shown, {} hidden, chance {:.1}% ===", w.train.1.len(), w.test.1.len(), 100.0 / p as f64);
+    println!(
+        "=== {kind} world, P {p}: {} facts shown, {} hidden, chance {:.1}% ===",
+        w.train.1.len(),
+        w.test.1.len(),
+        100.0 / p as f64
+    );
 
     // Tracing (off unless asked): a run span with what it takes to repeat it, and the profiler on.
     let run = trace.as_mut().map(|t| {
@@ -64,7 +69,13 @@ fn main() {
             }
             let energy = fourier_energy(&model.emb.weight.value(), &w.perm, p);
             if let (Some(t), Some(run)) = (trace.as_mut(), &run) {
-                let numbers = [("loss", loss.value().item() as f64), ("shown", tr as f64), ("hidden", te as f64), ("top5_energy", top_share(&energy, 5)), ("seconds", start.elapsed().as_secs_f64())];
+                let numbers = [
+                    ("loss", loss.value().item() as f64),
+                    ("shown", tr as f64),
+                    ("hidden", te as f64),
+                    ("top5_energy", top_share(&energy, 5)),
+                    ("seconds", start.elapsed().as_secs_f64()),
+                ];
                 t.metric("train.eval", run, step as u64, &numbers);
             }
             println!(
@@ -85,7 +96,14 @@ fn main() {
             t.claim(Some(run), "generalised: over 95% of the hidden facts right", g.into());
         }
         let secs = start.elapsed().as_secs_f64();
-        t.span_end(run, &[("memorised", memorised.into()), ("grokked", grokked.into()), ("seconds", secs.into())]);
+        t.span_end(
+            run,
+            &[
+                ("memorised", memorised.into()),
+                ("grokked", grokked.into()),
+                ("seconds", secs.into()),
+            ],
+        );
     }
 
     let energy = fourier_energy(&model.emb.weight.value(), &w.perm, p);

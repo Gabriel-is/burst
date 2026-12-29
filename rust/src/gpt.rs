@@ -74,7 +74,8 @@ pub fn erfc(x: f64) -> f64 {
             + t * (0.374_091_96
                 + t * (0.096_784_18
                     + t * (-0.186_288_06
-                        + t * (0.278_868_07 + t * (-1.135_203_98 + t * (1.488_515_87 + t * (-0.822_152_23 + t * 0.170_872_77))))))));
+                        + t * (0.278_868_07
+                            + t * (-1.135_203_98 + t * (1.488_515_87 + t * (-0.822_152_23 + t * 0.170_872_77))))))));
     let r = t * poly.exp();
     if x >= 0.0 {
         r
@@ -162,7 +163,11 @@ impl Var {
                 }
             }
             let to32 = |v: Vec<f64>| v.into_iter().map(|x| x as f32).collect::<Vec<_>>();
-            vec![Tensor::from_vec(dx, &shape), Tensor::from_vec(to32(dw), &[w]), Tensor::from_vec(to32(db), &[w])]
+            vec![
+                Tensor::from_vec(dx, &shape),
+                Tensor::from_vec(to32(dw), &[w]),
+                Tensor::from_vec(to32(db), &[w]),
+            ]
         })
     }
 
@@ -204,7 +209,10 @@ impl Var {
         let x = self.value();
         let shape = x.shape().to_vec();
         let n = shape.len();
-        assert!(n >= 2 && shape[n - 1] == shape[n - 2], "causal_mask wants [..., t, t], got {shape:?}");
+        assert!(
+            n >= 2 && shape[n - 1] == shape[n - 2],
+            "causal_mask wants [..., t, t], got {shape:?}"
+        );
         let t = shape[n - 1];
         let mut v = x.to_vec();
         for (r, row) in v.chunks_mut(t).enumerate() {
@@ -231,7 +239,11 @@ pub struct LayerNorm {
 
 impl LayerNorm {
     pub fn new(width: usize) -> LayerNorm {
-        LayerNorm { weight: Var::param(Tensor::ones(&[width])), bias: Var::param(Tensor::zeros(&[width])), eps: 1e-5 }
+        LayerNorm {
+            weight: Var::param(Tensor::ones(&[width])),
+            bias: Var::param(Tensor::zeros(&[width])),
+            eps: 1e-5,
+        }
     }
 
     pub fn forward(&self, x: &Var) -> Var {
@@ -258,8 +270,18 @@ impl Block {
         assert_eq!(width % heads, 0, "width {width} doesn't split into {heads} heads");
         // gpt.py builds attention from two plain nn.Linear layers, so it gets nn.Linear's start
         // (uniform in ±1/√in, biases too), not nn.MultiheadAttention's (lesson 6).
-        let att = Attention { in_proj: Linear::new(width, 3 * width, rng), out_proj: Linear::new(width, width, rng), heads };
-        Block { ln1: LayerNorm::new(width), att, ln2: LayerNorm::new(width), fc: Linear::new(width, 4 * width, rng), proj: Linear::new(4 * width, width, rng) }
+        let att = Attention {
+            in_proj: Linear::new(width, 3 * width, rng),
+            out_proj: Linear::new(width, width, rng),
+            heads,
+        };
+        Block {
+            ln1: LayerNorm::new(width),
+            att,
+            ln2: LayerNorm::new(width),
+            fc: Linear::new(width, 4 * width, rng),
+            proj: Linear::new(4 * width, width, rng),
+        }
     }
 
     /// x is [batch, tokens, width]; so is the result.
@@ -273,7 +295,7 @@ impl Block {
     /// on attention's output just before it is added back (`resid_dropout`), and on the MLP's
     /// output just before it is added back. The residual path itself is never dropped.
     pub fn forward_dropout(&self, x: &Var, drop: &Dropout) -> Var {
-        self.forward_tapped(x, drop, &crate::hooks::BlockTaps::bare())
+        self.forward_tapped(x, drop, crate::hooks::BlockTaps::bare())
     }
 
     /// The same, with [`crate::hooks`] taps at `attn`, `mlp` and `out` under the given names.
@@ -302,7 +324,14 @@ impl Block {
     }
 
     pub fn parameters(&self) -> Vec<Var> {
-        [self.ln1.parameters(), self.att.parameters(), self.ln2.parameters(), self.fc.parameters(), self.proj.parameters()].concat()
+        [
+            self.ln1.parameters(),
+            self.att.parameters(),
+            self.ln2.parameters(),
+            self.fc.parameters(),
+            self.proj.parameters(),
+        ]
+        .concat()
     }
 }
 
@@ -342,7 +371,16 @@ impl Gpt {
         let blocks = (0..cfg.layers).map(|_| Block::new(cfg.width, cfg.heads, rng)).collect();
         let head = (!cfg.tied).then(|| Linear::new(cfg.width, cfg.vocab, rng));
         let taps = (0..cfg.layers).map(crate::hooks::BlockTaps::numbered).collect();
-        Gpt { cfg, tok, pos, blocks, ln_f: LayerNorm::new(cfg.width), head, drop: Dropout::off(), taps }
+        Gpt {
+            cfg,
+            tok,
+            pos,
+            blocks,
+            ln_f: LayerNorm::new(cfg.width),
+            head,
+            drop: Dropout::off(),
+            taps,
+        }
     }
 
     /// Lesson 15: turn on dropout with probability p, its masks drawn from a stream seeded
@@ -359,11 +397,17 @@ impl Gpt {
     /// ids: a [batch, len] grid of tokens, row by row (len ≤ ctx). Returns logits
     /// [batch * len, vocab]: at every position, a score for each possible next token.
     pub fn forward(&self, ids: &[usize], batch: usize, len: usize) -> Var {
-        assert!(len <= self.cfg.ctx, "{len} tokens, but the model only has {} positions", self.cfg.ctx);
+        assert!(
+            len <= self.cfg.ctx,
+            "{len} tokens, but the model only has {} positions",
+            self.cfg.ctx
+        );
         let w = self.cfg.width;
         // Dropout (lesson 15) also goes on the token + position vectors, as nanoGPT's
         // `transformer.drop`. With dropout off, every apply hands back its input unchanged.
-        let mut x = self.drop.apply(&(&self.tok.forward(ids, batch, len) + &self.pos.narrow(0, 0, len)));
+        let mut x = self
+            .drop
+            .apply(&(&self.tok.forward(ids, batch, len) + &self.pos.narrow(0, 0, len)));
         x = crate::hooks::tap("embed", &x);
         // zip would silently truncate if these ever had different lengths, and a forward pass
         // that quietly skipped blocks is worse than one that stops.
@@ -421,7 +465,13 @@ impl Chars {
     }
 
     pub fn encode(&self, text: &str) -> Vec<usize> {
-        text.chars().map(|c| self.chars.binary_search(&c).expect("a character the tokenizer hasn't seen")).collect()
+        text.chars()
+            .map(|c| {
+                self.chars
+                    .binary_search(&c)
+                    .expect("a character the tokenizer hasn't seen")
+            })
+            .collect()
     }
 
     pub fn decode(&self, ids: &[usize]) -> String {
@@ -533,7 +583,10 @@ pub fn sample(model: &Gpt, prompt: &[usize], n: usize, temperature: f32, rng: &m
             (0..v).fold(0, |b, j| if last[j] > last[b] { j } else { b })
         } else {
             let max = last.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
-            let weights: Vec<f64> = last.iter().map(|&l| ((l as f64 - max) / temperature as f64).exp()).collect();
+            let weights: Vec<f64> = last
+                .iter()
+                .map(|&l| ((l as f64 - max) / temperature as f64).exp())
+                .collect();
             let mut u = rng.uniform() * weights.iter().sum::<f64>();
             let mut pick = v - 1;
             for (j, &wt) in weights.iter().enumerate() {

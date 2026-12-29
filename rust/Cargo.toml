@@ -2,6 +2,12 @@
 name = "burst"
 version = "0.1.0"
 edition = "2021"
+# The floor is 1.87 because of u64::is_multiple_of, which the clippy cleanup introduced (lint
+# manual_is_multiple_of, src/exact.rs). It was 1.82 before that, via Option::is_none_or, which was
+# already here in src/trace.rs and did NOT arrive with the cleanup — an earlier version of this
+# comment said it did. So a PR billed as mechanical moved the published minimum toolchain five
+# releases, which is worth saying plainly rather than leaving to be discovered.
+rust-version = "1.87"
 license = "AGPL-3.0-or-later"
 description = "A small PyTorch-style library built from scratch, to learn how PyTorch works and where its edges are."
 

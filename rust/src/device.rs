@@ -120,7 +120,10 @@ fn threshold_complaint(min_work: usize) -> String {
 pub fn use_gpu(min_work: usize) -> Result<OnGpu, String> {
     gpu_available()?;
     if shape_dependent(min_work) {
-        crate::determinism::refuse(&format!("use_gpu({min_work}) is being called: {}", threshold_complaint(min_work)));
+        crate::determinism::refuse(&format!(
+            "use_gpu({min_work}) is being called: {}",
+            threshold_complaint(min_work)
+        ));
     }
     let before = MIN_WORK.with(|c| c.replace(Some(min_work)));
     Ok(OnGpu { before })

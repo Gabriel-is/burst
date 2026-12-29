@@ -19,7 +19,14 @@ use burst::rng::Rng;
 use burst::snapshot::{Error, Snapshot, Snapshotable, Value};
 use burst::tensor::Tensor;
 
-const CFG: Config = Config { vocab: 19, ctx: 16, width: 32, layers: 2, heads: 4, tied: true };
+const CFG: Config = Config {
+    vocab: 19,
+    ctx: 16,
+    width: 32,
+    layers: 2,
+    heads: 4,
+    tied: true,
+};
 
 /// A model, an optimizer and a fixed batch: the smallest thing that is a real training run.
 struct Run {
@@ -40,7 +47,12 @@ impl Run {
         let n = 4 * 16;
         let ids = (0..n).map(|_| (rng.next_u64() % 19) as usize).collect();
         let targets = (0..n).map(|_| (rng.next_u64() % 19) as usize).collect();
-        Run { model, opt, ids, targets }
+        Run {
+            model,
+            opt,
+            ids,
+            targets,
+        }
     }
 
     fn step(&mut self) -> f32 {
@@ -65,14 +77,27 @@ impl Run {
 /// meant to be used: `Gpt` and `AdamW` do not know about each other, and neither needs to.
 impl Snapshotable for Run {
     fn snapshot_into(&self, into: &mut Snapshot, prefix: &str) {
-        let under = |n: &str| if prefix.is_empty() { n.to_string() } else { format!("{prefix}.{n}") };
-        into.meta("what", "a burst test run").meta("step", self.opt.t().to_string());
+        let under = |n: &str| {
+            if prefix.is_empty() {
+                n.to_string()
+            } else {
+                format!("{prefix}.{n}")
+            }
+        };
+        into.meta("what", "a burst test run")
+            .meta("step", self.opt.t().to_string());
         self.model.snapshot_into(into, &under("model"));
         self.opt.snapshot_into(into, &under("opt"));
     }
 
     fn restore_from(&mut self, from: &Snapshot, prefix: &str) -> Result<(), Error> {
-        let under = |n: &str| if prefix.is_empty() { n.to_string() } else { format!("{prefix}.{n}") };
+        let under = |n: &str| {
+            if prefix.is_empty() {
+                n.to_string()
+            } else {
+                format!("{prefix}.{n}")
+            }
+        };
         // The model before the optimizer: the optimizer checks that the weights it is being put
         // back beside are the ones it was saved beside.
         self.model.restore_from(from, &under("model"))?;
@@ -123,7 +148,9 @@ fn it_survives_a_round_trip_through_a_file() {
 
     let mut fresh = Run::new(12, 0.0);
     fresh.steps(3); // somewhere else entirely
-    let loaded = Snapshot::load(&path).expect("reads the file").expect("is a valid snapshot");
+    let loaded = Snapshot::load(&path)
+        .expect("reads the file")
+        .expect("is a valid snapshot");
     fresh.restore(&loaded).expect("restores");
     fresh.steps(8);
 
@@ -258,7 +285,11 @@ fn a_run_drawing_real_batches_resumes_bit_identically() {
             let mut rng = Rng::new(seed);
             let model = Gpt::new(CFG, &mut rng);
             let opt = AdamW::new(model.parameters(), 0.003);
-            Sampler { model, opt, rng: Rng::new(seed ^ 0xba7c4) }
+            Sampler {
+                model,
+                opt,
+                rng: Rng::new(seed ^ 0xba7c4),
+            }
         }
 
         fn steps(&mut self, data: &[usize], n: usize) {
@@ -275,14 +306,26 @@ fn a_run_drawing_real_batches_resumes_bit_identically() {
 
     impl Snapshotable for Sampler {
         fn snapshot_into(&self, into: &mut Snapshot, prefix: &str) {
-            let under = |n: &str| if prefix.is_empty() { n.to_string() } else { format!("{prefix}.{n}") };
+            let under = |n: &str| {
+                if prefix.is_empty() {
+                    n.to_string()
+                } else {
+                    format!("{prefix}.{n}")
+                }
+            };
             self.model.snapshot_into(into, &under("model"));
             self.opt.snapshot_into(into, &under("opt"));
             self.rng.snapshot_into(into, &under("data"));
         }
 
         fn restore_from(&mut self, from: &Snapshot, prefix: &str) -> Result<(), Error> {
-            let under = |n: &str| if prefix.is_empty() { n.to_string() } else { format!("{prefix}.{n}") };
+            let under = |n: &str| {
+                if prefix.is_empty() {
+                    n.to_string()
+                } else {
+                    format!("{prefix}.{n}")
+                }
+            };
             self.model.restore_from(from, &under("model"))?;
             self.opt.restore_from(from, &under("opt"))?;
             self.rng.restore_from(from, &under("data"))
@@ -335,7 +378,11 @@ fn the_sampler_is_what_makes_the_resume_exact() {
             let mut rng = Rng::new(seed);
             let model = Gpt::new(CFG, &mut rng);
             let opt = AdamW::new(model.parameters(), 0.003);
-            Partial { model, opt, rng: Rng::new(seed ^ 0xba7c4) }
+            Partial {
+                model,
+                opt,
+                rng: Rng::new(seed ^ 0xba7c4),
+            }
         }
 
         fn steps(&mut self, data: &[usize], n: usize) {
@@ -494,7 +541,14 @@ fn a_snapshot_of_a_different_sized_model_is_refused_by_name() {
     let mut rng = Rng::new(19);
     let mut other = Gpt::new(Config { width: 64, ..CFG }, &mut rng);
     let err = other.restore_from(&saved, "model").unwrap_err();
-    assert_eq!(err, Error::WrongCount { what: "width", wanted: 64, found: 32 });
+    assert_eq!(
+        err,
+        Error::WrongCount {
+            what: "width",
+            wanted: 64,
+            found: 32
+        }
+    );
     assert!(err.to_string().contains("a different model"), "{err}");
 }
 
@@ -506,7 +560,10 @@ fn a_snapshot_of_a_different_vocab_is_refused_before_any_shape_check() {
     let mut rng = Rng::new(20);
     let mut other = Gpt::new(Config { vocab: 40, ..CFG }, &mut rng);
     let err = other.restore_from(&saved, "model").unwrap_err();
-    assert!(err.to_string().contains("tokens in the vocabulary"), "want the config name, got: {err}");
+    assert!(
+        err.to_string().contains("tokens in the vocabulary"),
+        "want the config name, got: {err}"
+    );
 }
 
 #[test]
@@ -518,9 +575,17 @@ fn a_failed_restore_leaves_the_model_alone() {
 
     let mut rng = Rng::new(21);
     let mut other = Gpt::new(Config { width: 64, ..CFG }, &mut rng);
-    let before: Vec<Digest> = other.parameters().iter().map(|p| Digest::of_f32(&p.value().to_vec())).collect();
+    let before: Vec<Digest> = other
+        .parameters()
+        .iter()
+        .map(|p| Digest::of_f32(&p.value().to_vec()))
+        .collect();
     assert!(other.restore_from(&saved, "model").is_err());
-    let after: Vec<Digest> = other.parameters().iter().map(|p| Digest::of_f32(&p.value().to_vec())).collect();
+    let after: Vec<Digest> = other
+        .parameters()
+        .iter()
+        .map(|p| Digest::of_f32(&p.value().to_vec()))
+        .collect();
     assert_eq!(before, after, "a refused restore changed the model anyway");
 }
 
@@ -545,13 +610,29 @@ fn a_restore_that_fails_partway_through_leaves_the_model_alone() {
     }
 
     let mut target = Run::new(34, 0.1); // different weights
-    let before: Vec<Digest> =
-        target.model.parameters().iter().map(|p| Digest::of_f32(&p.value().to_vec())).collect();
+    let before: Vec<Digest> = target
+        .model
+        .parameters()
+        .iter()
+        .map(|p| Digest::of_f32(&p.value().to_vec()))
+        .collect();
     let err = target.model.restore_from(&maimed, "model").unwrap_err();
-    assert_eq!(err, Error::MissingEntry { name: "model.dropout.p".into() });
-    let after: Vec<Digest> =
-        target.model.parameters().iter().map(|p| Digest::of_f32(&p.value().to_vec())).collect();
-    assert_eq!(before, after, "a restore that failed partway through changed the parameters anyway");
+    assert_eq!(
+        err,
+        Error::MissingEntry {
+            name: "model.dropout.p".into()
+        }
+    );
+    let after: Vec<Digest> = target
+        .model
+        .parameters()
+        .iter()
+        .map(|p| Digest::of_f32(&p.value().to_vec()))
+        .collect();
+    assert_eq!(
+        before, after,
+        "a restore that failed partway through changed the parameters anyway"
+    );
 }
 
 #[test]
@@ -601,13 +682,21 @@ fn an_optimizer_with_a_short_v_says_so_rather_than_naming_an_entry() {
     saved = Snapshot::from_bytes(&saved.to_bytes()).expect("reads");
     let mut rebuilt = Snapshot::new();
     for name in saved.names() {
-        let value = if name == "v.count" { Value::U64(2) } else { saved.get(name).expect("there").clone() };
+        let value = if name == "v.count" {
+            Value::U64(2)
+        } else {
+            saved.get(name).expect("there").clone()
+        };
         rebuilt.put(name, value);
     }
     let mut fresh = AdamW::new(vec![p.clone()], 0.01);
     assert_eq!(
         fresh.restore(&rebuilt).unwrap_err(),
-        Error::WrongCount { what: "optimizer v slots", wanted: 1, found: 2 }
+        Error::WrongCount {
+            what: "optimizer v slots",
+            wanted: 1,
+            found: 2
+        }
     );
 }
 
@@ -654,7 +743,10 @@ fn an_impossible_dropout_rate_is_refused() {
             forged.put(name, value);
         }
         let mut target = Run::new(71, 0.1);
-        target.model.restore_from(&forged, "model").expect("a rate of 0 or 1 is a probability");
+        target
+            .model
+            .restore_from(&forged, "model")
+            .expect("a rate of 0 or 1 is a probability");
         assert_eq!(target.model.drop.p, ok);
     }
 }
@@ -674,7 +766,11 @@ fn an_impossible_step_count_is_refused_rather_than_truncated() {
     for bad in [1i64 << 32, -1, i64::MIN] {
         let mut forged = Snapshot::new();
         for name in saved.names() {
-            let value = if name == "t" { Value::I64(bad) } else { saved.get(name).expect("there").clone() };
+            let value = if name == "t" {
+                Value::I64(bad)
+            } else {
+                saved.get(name).expect("there").clone()
+            };
             forged.put(name, value);
         }
         let mut fresh = AdamW::new(vec![p.clone()], 0.01);
@@ -707,7 +803,10 @@ fn saving_over_an_existing_snapshot_does_not_destroy_it_until_the_new_one_is_who
     let after = std::fs::read(&path).expect("reads");
 
     assert_ne!(before, after, "the second save did not take effect");
-    assert_eq!(Snapshot::from_bytes(&after).expect("valid").digest(), second.snapshot().digest());
+    assert_eq!(
+        Snapshot::from_bytes(&after).expect("valid").digest(),
+        second.snapshot().digest()
+    );
     let leftovers: Vec<_> = std::fs::read_dir(&dir)
         .expect("lists")
         .filter_map(|e| e.ok())
@@ -732,7 +831,10 @@ fn a_varint_that_cannot_fit_gets_its_own_error_not_truncateds() {
     body.splice(16..17, std::iter::repeat_n(0x80u8, 11));
     let digest = burst::trace::fnv64(&body);
     body.extend_from_slice(&digest.to_le_bytes());
-    assert!(matches!(Snapshot::from_bytes(&body).unwrap_err(), Error::BadVarint { .. }));
+    assert!(matches!(
+        Snapshot::from_bytes(&body).unwrap_err(),
+        Error::BadVarint { .. }
+    ));
 }
 
 #[test]
@@ -768,11 +870,22 @@ fn a_composite_restore_is_not_all_or_nothing_and_the_docs_say_so() {
     }
 
     let mut target = Run::new(82, 0.0); // different weights
-    let before: Vec<Digest> =
-        target.model.parameters().iter().map(|p| Digest::of_f32(&p.value().to_vec())).collect();
-    assert!(target.restore(&maimed).is_err(), "a snapshot with no optimizer entries should fail");
-    let after: Vec<Digest> =
-        target.model.parameters().iter().map(|p| Digest::of_f32(&p.value().to_vec())).collect();
+    let before: Vec<Digest> = target
+        .model
+        .parameters()
+        .iter()
+        .map(|p| Digest::of_f32(&p.value().to_vec()))
+        .collect();
+    assert!(
+        target.restore(&maimed).is_err(),
+        "a snapshot with no optimizer entries should fail"
+    );
+    let after: Vec<Digest> = target
+        .model
+        .parameters()
+        .iter()
+        .map(|p| Digest::of_f32(&p.value().to_vec()))
+        .collect();
 
     assert_ne!(
         before, after,
@@ -852,8 +965,13 @@ fn tiny_snapshot() -> Snapshot {
 fn unknown_flags_are_refused() {
     // Flags exist so a future format can say "you cannot read this". The check has to work now,
     // or the escape hatch is not there when it is needed.
-    let bytes = forge(tiny_snapshot().to_bytes(), |b| b[12..16].copy_from_slice(&1u32.to_le_bytes()));
-    assert_eq!(Snapshot::from_bytes(&bytes).unwrap_err(), Error::UnknownFlags { found: 1 });
+    let bytes = forge(tiny_snapshot().to_bytes(), |b| {
+        b[12..16].copy_from_slice(&1u32.to_le_bytes())
+    });
+    assert_eq!(
+        Snapshot::from_bytes(&bytes).unwrap_err(),
+        Error::UnknownFlags { found: 1 }
+    );
 }
 
 #[test]
@@ -906,7 +1024,10 @@ fn a_name_that_is_not_utf8_is_refused() {
         let at = b.windows(4).position(|w| w == b"only").expect("the name is in there");
         b[at] = 0xff; // never valid UTF-8
     });
-    assert!(matches!(Snapshot::from_bytes(&bytes).unwrap_err(), Error::BadUtf8 { .. }));
+    assert!(matches!(
+        Snapshot::from_bytes(&bytes).unwrap_err(),
+        Error::BadUtf8 { .. }
+    ));
 }
 
 #[test]
@@ -1021,7 +1142,12 @@ fn a_snapshot_says_what_is_in_it_without_being_told_what_it_is() {
     let mut r = Run::new(23, 0.1);
     r.steps(4);
     let text = r.snapshot().describe();
-    for want in ["format version 1", "model.cfg.width: u64 32", "opt.t: i64 4", "model.dropout.rng"] {
+    for want in [
+        "format version 1",
+        "model.cfg.width: u64 32",
+        "opt.t: i64 4",
+        "model.dropout.rng",
+    ] {
         assert!(text.contains(want), "describe() is missing {want:?}:\n{text}");
     }
 }
@@ -1045,5 +1171,8 @@ fn a_snapshot_of_a_real_model_is_the_size_its_parameters_are() {
     // does NOT store the parameters again — it stores a digest of them — so this is 3, not 4.
     let floor = r.model.parameter_count() * 3 * 4;
     assert!(bytes >= floor, "{bytes} bytes for {floor} bytes of numbers");
-    assert!(bytes < floor + floor / 10 + 4096, "{bytes} bytes is more than 10% overhead on {floor}");
+    assert!(
+        bytes < floor + floor / 10 + 4096,
+        "{bytes} bytes is more than 10% overhead on {floor}"
+    );
 }

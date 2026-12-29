@@ -155,9 +155,8 @@ impl Drop for Deterministic {
 /// you want a specific one — the guard restores whatever was set before it, not what it set.
 pub fn enter() -> Deterministic {
     let before = ON.with(|c| c.replace(true));
-    let before_threads = THREADS.with(|c| {
-        c.replace(Some(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)))
-    });
+    let before_threads =
+        THREADS.with(|c| c.replace(Some(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))));
     Deterministic { before, before_threads }
 }
 
@@ -166,7 +165,9 @@ pub fn enter() -> Deterministic {
 /// away a caller's pin, which is how a nested measurement silently stops measuring what it
 /// meant to.
 pub fn pin_threads_scoped(n: Option<usize>) -> PinnedThreads {
-    PinnedThreads { before: THREADS.with(|c| c.replace(n.map(|n| n.max(1)))) }
+    PinnedThreads {
+        before: THREADS.with(|c| c.replace(n.map(|n| n.max(1)))),
+    }
 }
 
 /// The guard from [`pin_threads_scoped`].
@@ -216,8 +217,27 @@ mod tests {
 
     #[test]
     fn the_same_bits_give_the_same_digest() {
+        // The two slices hold the same four numbers at different addresses. If `of_f32` ever
+        // mixed the address into the hash, this is what notices — verified by making it do so,
+        // which turns this test red.
+        //
+        // That is the whole of what this test checks, and the limit is worth stating, because an
+        // earlier version of this comment claimed more. A `&[f32]` is a pointer and a length and
+        // nothing else, so a capacity or a backing length is not reachable from here and cannot
+        // be checked; and both slices are length 4, so a length-derived seed would pass unnoticed
+        // (also verified, by feeding the length in and watching this stay green).
+        //
+        // It took three goes to get a version that can fail at all. `of_f32(&xs)` against
+        // `of_f32(&xs.to_vec())` erases the container at the `&[f32]` boundary, so the array and
+        // the Vec arrive as equal slices and the comparison is a tautology; obeying clippy and
+        // writing `xs.as_ref()` made that literally the same slice; and the comment I then wrote
+        // claiming it "checks the digest depends on the contents and not on the container"
+        // asserted something the signature cannot express.
         let xs = [1.0f32, -2.5, 0.0, 1e-30];
-        assert_eq!(Digest::of_f32(&xs), Digest::of_f32(&xs.to_vec()));
+        let padded = [9.0f32, 9.0, 1.0, -2.5, 0.0, 1e-30, 9.0];
+        assert_eq!(Digest::of_f32(&xs), Digest::of_f32(&padded[2..6]));
+        // And the window really is a different slice, not the same one by accident.
+        assert_ne!(xs.as_ptr(), padded[2..6].as_ptr());
     }
 
     #[test]
@@ -290,7 +310,10 @@ mod tests {
         assert_eq!(pinned_threads(), None);
         {
             let _d = enter();
-            assert!(pinned_threads().is_some(), "enter() is documented as pinning the thread count");
+            assert!(
+                pinned_threads().is_some(),
+                "enter() is documented as pinning the thread count"
+            );
         }
         assert_eq!(pinned_threads(), None, "and it must put back what it found");
     }

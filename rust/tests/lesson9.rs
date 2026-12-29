@@ -4,7 +4,11 @@ use burst::evolve::{evolve, xor_task, Evolution, Population};
 use burst::rng::Rng;
 use burst::Tensor;
 
-const XOR_CFG: Evolution = Evolution { tournament: 4, elites: 4, sigma: 0.1 };
+const XOR_CFG: Evolution = Evolution {
+    tournament: 4,
+    elites: 4,
+    sigma: 0.1,
+};
 /// "Solved" = mean squared error at most 0.001 (outputs within about 0.03 of their targets on average).
 const XOR_TARGET: f32 = -0.001;
 
@@ -34,7 +38,11 @@ fn batched_forward_is_exact_even_when_threads_split_the_work() {
     let (x, _) = xor_task();
     let batched = pop.forward(&x);
     for p in [0, 1, 1000, 2047, 4095] {
-        assert_eq!(bits(&batched.narrow(0, p, 1).reshape(&[4, 1])), bits(&pop.member(p).forward(&x)), "member {p}");
+        assert_eq!(
+            bits(&batched.narrow(0, p, 1).reshape(&[4, 1])),
+            bits(&pop.member(p).forward(&x)),
+            "member {p}"
+        );
     }
     assert_eq!(bits(&pop.forward_fused(&x)), bits(&batched));
 }
@@ -50,7 +58,11 @@ fn xor_run(seed: u64) -> burst::evolve::Run {
 fn evolution_solves_xor() {
     let run = xor_run(7);
     let best = *run.best.last().unwrap();
-    assert!(best >= XOR_TARGET, "best fitness {best} after {} generations", run.best.len() - 1);
+    assert!(
+        best >= XOR_TARGET,
+        "best fitness {best} after {} generations",
+        run.best.len() - 1
+    );
     // Elitism: the best score never gets worse from one generation to the next.
     assert!(run.best.windows(2).all(|w| w[1] >= w[0]));
     // The winner really does XOR: every output within 0.1 of its target.
@@ -65,7 +77,10 @@ fn evolution_solves_xor() {
 #[test]
 fn same_seed_same_run() {
     let (a, b) = (xor_run(11), xor_run(11));
-    assert_eq!(a.best.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.best.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    assert_eq!(
+        a.best.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        b.best.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
     assert_eq!(bits(&a.population.w1), bits(&b.population.w1));
     assert_eq!(bits(&a.population.b2), bits(&b.population.b2));
     // And a different seed takes a different path.

@@ -19,7 +19,14 @@ use burst::hooks;
 use burst::rng::Rng;
 use burst::tensor::Tensor;
 
-const CFG: Config = Config { vocab: 23, ctx: 32, width: 64, layers: 3, heads: 4, tied: true };
+const CFG: Config = Config {
+    vocab: 23,
+    ctx: 32,
+    width: 64,
+    layers: 3,
+    heads: 4,
+    tied: true,
+};
 
 fn model_and_batch(seed: u64) -> (Gpt, Vec<usize>, Vec<usize>, usize, usize) {
     let mut rng = Rng::new(seed);
@@ -50,7 +57,12 @@ fn main() {
     let (model, ids, targets, batch, len) = model_and_batch(1);
     hooks::clear();
 
-    println!("A {}-layer {}-wide GPT, {} parameters, on {batch} x {len} tokens.\n", CFG.layers, CFG.width, model.parameter_count());
+    println!(
+        "A {}-layer {}-wide GPT, {} parameters, on {batch} x {len} tokens.\n",
+        CFG.layers,
+        CFG.width,
+        model.parameter_count()
+    );
 
     // ---------- 1. what a tap costs ----------
     println!("1. What a tap costs when nothing is attached");
@@ -71,8 +83,16 @@ fn main() {
 
     println!("   | {CALLS} calls | ns each | spread |");
     println!("   |---|---|---|");
-    println!("   | hooks::tap, nothing attached | {:.2} | {:.1}% |", tapped / CALLS as f64 * 1e9, tap_spread * 100.0);
-    println!("   | Var::clone, for comparison   | {:.2} | {:.1}% |", cloned / CALLS as f64 * 1e9, clone_spread * 100.0);
+    println!(
+        "   | hooks::tap, nothing attached | {:.2} | {:.1}% |",
+        tapped / CALLS as f64 * 1e9,
+        tap_spread * 100.0
+    );
+    println!(
+        "   | Var::clone, for comparison   | {:.2} | {:.1}% |",
+        cloned / CALLS as f64 * 1e9,
+        clone_spread * 100.0
+    );
     println!();
     let overhead = (tapped - cloned) / CALLS as f64 * 1e9;
     let band = tap_spread.max(clone_spread).max(0.01) * tapped / CALLS as f64 * 1e9;
@@ -113,16 +133,34 @@ fn main() {
     println!("   Per forward pass ({} taps fire):\n", 3 + 4 * CFG.layers);
     println!("   | | ms | x plain | spread |");
     println!("   |---|---|---|---|");
-    println!("   | nothing attached | {:.3} | 1.000 | {:.1}% |", plain * 1000.0, plain_spread * 100.0);
-    println!("   | a watcher on every tap | {:.3} | {:.3} | {:.1}% |", watched.0 * 1000.0, watched.0 / plain, watched.1 * 100.0);
-    println!("   | recording every tap | {:.3} | {:.3} | {:.1}% |", recorded.0 * 1000.0, recorded.0 / plain, recorded.1 * 100.0);
+    println!(
+        "   | nothing attached | {:.3} | 1.000 | {:.1}% |",
+        plain * 1000.0,
+        plain_spread * 100.0
+    );
+    println!(
+        "   | a watcher on every tap | {:.3} | {:.3} | {:.1}% |",
+        watched.0 * 1000.0,
+        watched.0 / plain,
+        watched.1 * 100.0
+    );
+    println!(
+        "   | recording every tap | {:.3} | {:.3} | {:.1}% |",
+        recorded.0 * 1000.0,
+        recorded.0 / plain,
+        recorded.1 * 100.0
+    );
     println!();
     // The same rule as everywhere else in this repo: a difference smaller than the spread is not
     // a result. Said here rather than left for the reader to work out, because the spread on the
     // baseline is usually wider than the overhead being reported.
     let band = plain_spread.max(watched.1).max(0.01);
     let diff = watched.0 / plain - 1.0;
-    println!("   The baseline's own spread is {:.1}% and the watcher overhead is {:.1}%, so on a", plain_spread * 100.0, diff * 100.0);
+    println!(
+        "   The baseline's own spread is {:.1}% and the watcher overhead is {:.1}%, so on a",
+        plain_spread * 100.0,
+        diff * 100.0
+    );
     if diff > band {
         println!("   single run that overhead is outside the noise and is a real cost.");
     } else {
@@ -155,15 +193,19 @@ fn main() {
     // ---------- 3. steering ----------
     println!("3. Steering: one direction, one coefficient, at block.1.out");
     println!("   (a direction that alternates +1/-1 across the width)\n");
-    let direction =
-        Tensor::from_vec((0..CFG.width).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect(), &[1, 1, CFG.width]);
+    let direction = Tensor::from_vec(
+        (0..CFG.width).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect(),
+        &[1, 1, CFG.width],
+    );
     let baseline = model.loss(&ids, &targets, batch, len).value().item();
     println!("   | coefficient | loss | moved by |");
     println!("   |---|---|---|");
     println!("   | 0 (no hook) | {baseline:.6} | - |");
     for coeff in [0.25f32, 0.5, 1.0, 2.0, 4.0] {
         let d = direction.clone();
-        let _dial = hooks::on("block.1.out", move |_, x| Some(x + &Var::constant(d.clone()).scale(coeff)));
+        let _dial = hooks::on("block.1.out", move |_, x| {
+            Some(x + &Var::constant(d.clone()).scale(coeff))
+        });
         let loss = model.loss(&ids, &targets, batch, len).value().item();
         println!("   | {coeff} | {loss:.6} | {:+.6} |", loss - baseline);
     }
@@ -176,7 +218,9 @@ fn main() {
     println!("   again before the logits. Anything steering just before a LayerNorm has to vary");
     println!("   across channels. Measured at coefficient 4:\n");
     let moved = |t: Tensor| {
-        let _dial = hooks::on("block.1.out", move |_, x| Some(x + &Var::constant(t.clone()).scale(4.0)));
+        let _dial = hooks::on("block.1.out", move |_, x| {
+            Some(x + &Var::constant(t.clone()).scale(4.0))
+        });
         (model.loss(&ids, &targets, batch, len).value().item() - baseline).abs()
     };
     let uniform = moved(Tensor::from_vec(vec![1.0; CFG.width], &[1, 1, CFG.width]));

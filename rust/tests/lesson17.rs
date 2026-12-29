@@ -46,7 +46,11 @@ fn adds_and_relu_match_the_cpu_bit_for_bit() {
     // One float32 addition (or a max) per number, the same on both: nothing to round differently.
     // 1,000 numbers: not a multiple of the 256 threads in a group, so the edge check matters.
     let Some(dev) = device() else { return };
-    let (a, b, bias) = (rand(&[40, 25], -2.0, 2.0, 2), rand(&[40, 25], -2.0, 2.0, 3), rand(&[25], -1.0, 1.0, 4));
+    let (a, b, bias) = (
+        rand(&[40, 25], -2.0, 2.0, 2),
+        rand(&[40, 25], -2.0, 2.0, 3),
+        rand(&[25], -1.0, 1.0, 4),
+    );
     let (ga, gb, gbias) = (dev.upload(&a), dev.upload(&b), dev.upload(&bias));
     assert_eq!(bits(&dev.download(&dev.add(&ga, &gb))), bits(&a.add(&b)));
     assert_eq!(bits(&dev.download(&dev.add_rows(&ga, &gbias))), bits(&a.add(&bias)));
@@ -62,10 +66,20 @@ fn gelu_on_the_gpu_is_within_rounding_of_the_cpu() {
     let x = Tensor::from_vec((0..2001).map(|i| -10.0 + i as f32 * 0.01).collect(), &[2001]);
     let got = dev.download(&dev.gelu_tanh(&dev.upload(&x)));
     let want = x.map(burst::gpt::gelu_tanh);
-    let worst = got.to_vec().iter().zip(want.to_vec()).map(|(g, w)| (g - w).abs() / (1.0 + w.abs())).fold(0.0f32, f32::max);
+    let worst = got
+        .to_vec()
+        .iter()
+        .zip(want.to_vec())
+        .map(|(g, w)| (g - w).abs() / (1.0 + w.abs()))
+        .fold(0.0f32, f32::max);
     assert!(worst < 1e-6, "worst gap {worst:e}");
     let ends = got.to_vec();
-    assert!(ends[0].abs() < 1e-20 && ends[2000] == 10.0, "{} {}", ends[0], ends[2000]);
+    assert!(
+        ends[0].abs() < 1e-20 && ends[2000] == 10.0,
+        "{} {}",
+        ends[0],
+        ends[2000]
+    );
 }
 
 #[test]
@@ -77,7 +91,9 @@ fn matmul_is_lesson_13s_kernel_bit_for_bit() {
     let (x, w) = (rand(&[17, 33], -1.0, 1.0, 5), rand(&[29, 33], -1.0, 1.0, 6));
     let got = dev.download(&dev.matmul_t(&dev.upload(&x), &dev.upload(&w)));
     assert_eq!(got.shape(), &[17, 29]);
-    let one_shot = Gpu::new().unwrap().bmm_t(&x.to_vec(), false, &w.to_vec(), true, 1, 17, 33, 29);
+    let one_shot = Gpu::new()
+        .unwrap()
+        .bmm_t(&x.to_vec(), false, &w.to_vec(), true, 1, 17, 33, 29);
     assert_eq!(bits(&got), one_shot.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     let cpu = x.matmul(&w.t());
     assert!(rel_error(&got.to_vec(), &truth(&cpu)) < 1e-6);
@@ -154,7 +170,9 @@ fn dropping_an_input_before_its_queued_op_runs_is_safe() {
 #[test]
 #[should_panic(expected = "different Device")]
 fn tensors_from_two_devices_dont_mix() {
-    let (Ok(d1), Ok(d2)) = (Device::new(), Device::new()) else { panic!("different Device (no GPU: skipping)") };
+    let (Ok(d1), Ok(d2)) = (Device::new(), Device::new()) else {
+        panic!("different Device (no GPU: skipping)")
+    };
     let a = d1.upload(&Tensor::ones(&[3]));
     let b = d2.upload(&Tensor::ones(&[3]));
     d1.add(&a, &b);

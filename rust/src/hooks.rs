@@ -120,9 +120,18 @@ fn attach(pattern: impl Into<String>, change: Change) -> Attached {
         n.set(id + 1);
         id
     });
-    HOOKS.with(|h| h.borrow_mut().push(Entry { id, pattern: pattern.into(), change }));
+    HOOKS.with(|h| {
+        h.borrow_mut().push(Entry {
+            id,
+            pattern: pattern.into(),
+            change,
+        })
+    });
     ANY.with(|a| a.set(true));
-    Attached { id, _not_send: std::marker::PhantomData }
+    Attached {
+        id,
+        _not_send: std::marker::PhantomData,
+    }
 }
 
 /// Change what the model sees at every tap matching `pattern`. Return `None` to leave it alone.
@@ -174,7 +183,8 @@ pub fn record(pattern: impl Into<String>) -> (Attached, Recorded) {
         // copy and is measured as one. Nothing in burst mutates an activation after the fact
         // today (every op allocates), so no test failed; the guarantee was simply false.
         let v = x.value();
-        sink.borrow_mut().push((name.to_string(), Tensor::from_vec(v.to_vec(), v.shape())));
+        sink.borrow_mut()
+            .push((name.to_string(), Tensor::from_vec(v.to_vec(), v.shape())));
     });
     (attached, into)
 }
@@ -339,7 +349,10 @@ mod tests {
         clear();
         let x = v(&[1.0, 2.0, 3.0]);
         let out = tap("anywhere", &x);
-        assert_eq!(Digest::of_f32(&out.value().to_vec()), Digest::of_f32(&x.value().to_vec()));
+        assert_eq!(
+            Digest::of_f32(&out.value().to_vec()),
+            Digest::of_f32(&x.value().to_vec())
+        );
         assert!(!any());
     }
 
@@ -483,8 +496,7 @@ mod tests {
         // — otherwise its victim has already run by the time it drops it. (The first version of
         // this test had them the other way round and measured 200.0 instead of 2.0, which is the
         // victim firing before the dropper, not the skip failing.)
-        let slot: std::rc::Rc<std::cell::RefCell<Option<Attached>>> =
-            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Attached>>> = std::rc::Rc::new(std::cell::RefCell::new(None));
         let to_drop = std::rc::Rc::clone(&slot);
         let _dropper = on("t", move |_, x| {
             drop(to_drop.borrow_mut().take()); // detach the later hook from inside this one

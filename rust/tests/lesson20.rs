@@ -55,7 +55,11 @@ fn thirty_adamw_steps_on_the_gpu_follow_the_cpu() {
     let teacher = MlpStack::new(32, 1, &mut rng);
     let x = Tensor::rand(&[64, 32], -1.0, 1.0, &mut rng);
     let y = teacher.forward_cpu(&x);
-    let ps: Vec<[Var; 4]> = model.blocks.iter().map(|b| [0, 1, 2, 3].map(|i| Var::param(b[i].clone()))).collect();
+    let ps: Vec<[Var; 4]> = model
+        .blocks
+        .iter()
+        .map(|b| [0, 1, 2, 3].map(|i| Var::param(b[i].clone())))
+        .collect();
     let mut cpu = AdamW::new(ps.iter().flatten().cloned().collect(), 3e-3);
     let mut cpu_losses = vec![];
     for _ in 0..30 {
@@ -74,12 +78,24 @@ fn thirty_adamw_steps_on_the_gpu_follow_the_cpu() {
         let (out, grads) = loss_grads(&dev, &weights, &gx, &gy);
         gpu.step(&dev, &weights, &grads);
         let out = dev.download(&out);
-        gpu_losses.push((out.to_vec().iter().zip(y.to_vec()).map(|(o, t)| ((o - t) as f64).powi(2)).sum::<f64>() / out.numel() as f64) as f32);
+        gpu_losses.push(
+            (out.to_vec()
+                .iter()
+                .zip(y.to_vec())
+                .map(|(o, t)| ((o - t) as f64).powi(2))
+                .sum::<f64>()
+                / out.numel() as f64) as f32,
+        );
     }
     for (s, (c, g)) in cpu_losses.iter().zip(&gpu_losses).enumerate() {
         assert!((c - g).abs() <= 1e-4 * c, "step {s}: CPU {c}, GPU {g}");
     }
-    assert!(gpu_losses[29] < 0.5 * gpu_losses[0], "{} -> {}", gpu_losses[0], gpu_losses[29]);
+    assert!(
+        gpu_losses[29] < 0.5 * gpu_losses[0],
+        "{} -> {}",
+        gpu_losses[0],
+        gpu_losses[29]
+    );
     for (c, g) in ps.iter().zip(&weights) {
         for i in 0..4 {
             assert!(rel_error(&dev.download(&g[i]).to_vec(), &truth(&c[i].value())) < 1e-4);

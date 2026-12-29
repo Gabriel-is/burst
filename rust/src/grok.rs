@@ -29,7 +29,11 @@ pub fn world(p: usize, lawful: bool, frac: f64, seed: u64) -> World {
     let mut cells: Vec<(usize, usize, usize)> = Vec::with_capacity(p * p);
     for a in 0..p {
         for b in 0..p {
-            let c = if lawful { (2 * a + 3 * b) % p } else { (rng.next_u64() % p as u64) as usize };
+            let c = if lawful {
+                (2 * a + 3 * b) % p
+            } else {
+                (rng.next_u64() % p as u64) as usize
+            };
             cells.push((perm[a], perm[b], perm[c]));
         }
     }
@@ -40,7 +44,12 @@ pub fn world(p: usize, lawful: bool, frac: f64, seed: u64) -> World {
         let y = idx.iter().map(|&i| cells[i].2).collect();
         (x, y)
     };
-    World { p, train: split(&order[..k]), test: split(&order[k..]), perm }
+    World {
+        p,
+        train: split(&order[..k]),
+        test: split(&order[k..]),
+        perm,
+    }
 }
 
 /// The model from grok.py: embed a and b, add a position vector, one attention layer and one
@@ -59,11 +68,20 @@ pub struct Tiny {
 impl Tiny {
     pub fn new(p: usize, width: usize, heads: usize, rng: &mut Rng) -> Tiny {
         let emb = Embedding::new(p, width, rng);
-        let pos = Var::param(Tensor::from_vec((0..2 * width).map(|_| rng.normal() as f32 * 0.02).collect(), &[2, width]));
+        let pos = Var::param(Tensor::from_vec(
+            (0..2 * width).map(|_| rng.normal() as f32 * 0.02).collect(),
+            &[2, width],
+        ));
         let att = Attention::new(width, heads, rng);
         let mlp = Mlp::new(&[width, 4 * width, width], rng);
         let out = Linear::new(width, p, rng);
-        Tiny { emb, pos, att, mlp, out }
+        Tiny {
+            emb,
+            pos,
+            att,
+            mlp,
+            out,
+        }
     }
 
     /// pairs = [a0, b0, a1, b1, ...]; returns logits [pairs.len() / 2, p].

@@ -79,7 +79,9 @@ fn add(name: &'static str, forward: f64, backward: f64, calls: u64) {
 /// An op just recorded itself: charge it the time since the last one.
 pub(crate) fn op_recorded(name: &'static str) {
     let now = Instant::now();
-    let since = LAST.with(|c| c.replace(Some(now))).map_or(0.0, |t| (now - t).as_secs_f64());
+    let since = LAST
+        .with(|c| c.replace(Some(now)))
+        .map_or(0.0, |t| (now - t).as_secs_f64());
     add(name, since, 0.0, 1);
 }
 

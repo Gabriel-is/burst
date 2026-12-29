@@ -61,42 +61,76 @@ pub const VERSION: u32 = 1;
 /// What can be wrong with a trajectory file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    NotATrajectory { found: Vec<u8> },
-    UnknownVersion { found: u32, understood: u32 },
-    UnknownFlags { found: u32 },
+    NotATrajectory {
+        found: Vec<u8>,
+    },
+    UnknownVersion {
+        found: u32,
+        understood: u32,
+    },
+    UnknownFlags {
+        found: u32,
+    },
     /// The file ends inside a frame. `complete_frames` were read before it; they are good.
-    TruncatedTail { complete_frames: usize, bytes_left: usize },
+    TruncatedTail {
+        complete_frames: usize,
+        bytes_left: usize,
+    },
     /// A frame's digest does not match its bytes.
-    BadFrame { frame: usize, stored: u64, computed: u64 },
-    BadUtf8 { frame: usize },
+    BadFrame {
+        frame: usize,
+        stored: u64,
+        computed: u64,
+    },
+    BadUtf8 {
+        frame: usize,
+    },
     /// A frame's body does not parse: its step, name or shape is missing or malformed. Its own
     /// variant rather than BadUtf8's, because "the name is not UTF-8" and "the shape ran off the
     /// end of the frame" are different failures and reporting one as the other sends you looking
     /// in the wrong place.
-    BadFrameBody { frame: usize, what: &'static str },
-    Header { what: &'static str },
+    BadFrameBody {
+        frame: usize,
+        what: &'static str,
+    },
+    Header {
+        what: &'static str,
+    },
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::NotATrajectory { found } => {
-                write!(f, "not a burst trajectory: expected the magic {MAGIC:?}, found {found:?}")
+                write!(
+                    f,
+                    "not a burst trajectory: expected the magic {MAGIC:?}, found {found:?}"
+                )
             }
             Error::UnknownVersion { found, understood } => write!(
                 f,
                 "this trajectory is format version {found}; this build understands {understood}"
             ),
             Error::UnknownFlags { found } => {
-                write!(f, "trajectory has flags {found:#x} set, which this build does not understand")
+                write!(
+                    f,
+                    "trajectory has flags {found:#x} set, which this build does not understand"
+                )
             }
-            Error::TruncatedTail { complete_frames, bytes_left } => write!(
+            Error::TruncatedTail {
+                complete_frames,
+                bytes_left,
+            } => write!(
                 f,
                 "trajectory ends inside a frame, with {bytes_left} bytes left over. The \
                  {complete_frames} complete frames before it are intact and were returned — this \
                  is what a run that was killed while recording looks like, and is usually fine"
             ),
-            Error::BadFrame { frame, stored, computed } => write!(
+            Error::BadFrame {
+                frame,
+                stored,
+                computed,
+            } => write!(
                 f,
                 "frame {frame} is corrupt: it says {stored:016x}, its bytes say {computed:016x}"
             ),
@@ -136,7 +170,9 @@ impl Frame {
 pub enum Sink {
     File(BufWriter<File>),
     /// Throws the bytes away and counts them. For measuring the tap and the copy on their own.
-    Null { bytes: u64 },
+    Null {
+        bytes: u64,
+    },
     /// Keeps the bytes in memory, for tests.
     Memory(Vec<u8>),
 }
@@ -294,7 +330,9 @@ pub fn read(bytes: &[u8]) -> Result<Reading, Error> {
     let mut at = MAGIC.len();
     let u32_at = |at: &mut usize| -> Result<u32, Error> {
         if bytes.len() < *at + 4 {
-            return Err(Error::Header { what: "it ends before the version and flags" });
+            return Err(Error::Header {
+                what: "it ends before the version and flags",
+            });
         }
         let v = u32::from_le_bytes(bytes[*at..*at + 4].try_into().expect("4 bytes"));
         *at += 4;
@@ -302,7 +340,10 @@ pub fn read(bytes: &[u8]) -> Result<Reading, Error> {
     };
     let version = u32_at(&mut at)?;
     if version != VERSION {
-        return Err(Error::UnknownVersion { found: version, understood: VERSION });
+        return Err(Error::UnknownVersion {
+            found: version,
+            understood: VERSION,
+        });
     }
     let flags = u32_at(&mut at)?;
     if flags != 0 {
@@ -310,17 +351,27 @@ pub fn read(bytes: &[u8]) -> Result<Reading, Error> {
     }
 
     let mut meta = Vec::new();
-    let count = varint(bytes, &mut at).ok_or(Error::Header { what: "the metadata count is missing" })?;
+    let count = varint(bytes, &mut at).ok_or(Error::Header {
+        what: "the metadata count is missing",
+    })?;
     for _ in 0..count {
-        let k = string(bytes, &mut at).ok_or(Error::Header { what: "a metadata key is truncated" })?;
-        let v = string(bytes, &mut at).ok_or(Error::Header { what: "a metadata value is truncated" })?;
+        let k = string(bytes, &mut at).ok_or(Error::Header {
+            what: "a metadata key is truncated",
+        })?;
+        let v = string(bytes, &mut at).ok_or(Error::Header {
+            what: "a metadata value is truncated",
+        })?;
         meta.push((k, v));
     }
 
     let mut frames = Vec::new();
     loop {
         if at == bytes.len() {
-            return Ok(Reading { meta, frames, problem: None });
+            return Ok(Reading {
+                meta,
+                frames,
+                problem: None,
+            });
         }
         let frame_start = at;
         let Some(len) = varint(bytes, &mut at) else {
@@ -344,8 +395,16 @@ pub fn read(bytes: &[u8]) -> Result<Reading, Error> {
         let stored = u64::from_le_bytes(bytes[body_end..body_end + 8].try_into().expect("8 bytes"));
         let computed = fnv64(&bytes[frame_start..body_end]);
         if stored != computed {
-            let problem = Error::BadFrame { frame: frames.len(), stored, computed };
-            return Ok(Reading { meta, frames, problem: Some(problem) });
+            let problem = Error::BadFrame {
+                frame: frames.len(),
+                stored,
+                computed,
+            };
+            return Ok(Reading {
+                meta,
+                frames,
+                problem: Some(problem),
+            });
         }
 
         let mut p = at;
@@ -387,7 +446,7 @@ pub fn read(bytes: &[u8]) -> Result<Reading, Error> {
         // A zero dimension used to walk straight through this: any dim of 0 makes n == 0, and
         // n * 4 == 0 matched a body with no values left, so a forged frame declaring [0, 5] was
         // accepted as valid with a nonsense shape. A recorded tensor always has numbers in it.
-        if shape.iter().any(|d| *d == 0) {
+        if shape.contains(&0) {
             return Err(bad("a dimension is zero, so the frame holds no numbers"));
         }
         if n.checked_mul(4) != Some(body_end - p) {
@@ -400,14 +459,25 @@ pub fn read(bytes: &[u8]) -> Result<Reading, Error> {
         }
         // Guaranteed by the check above, now that nothing can read past body_end.
         debug_assert_eq!(p, body_end);
-        frames.push(Frame { step, name, values: Tensor::from_vec(values, &shape) });
+        frames.push(Frame {
+            step,
+            name,
+            values: Tensor::from_vec(values, &shape),
+        });
         at = body_end + 8;
     }
 }
 
 fn truncated(meta: Vec<(String, String)>, frames: Vec<Frame>, bytes_left: usize) -> Reading {
-    let problem = Error::TruncatedTail { complete_frames: frames.len(), bytes_left };
-    Reading { meta, frames, problem: Some(problem) }
+    let problem = Error::TruncatedTail {
+        complete_frames: frames.len(),
+        bytes_left,
+    };
+    Reading {
+        meta,
+        frames,
+        problem: Some(problem),
+    }
 }
 
 pub fn read_file(path: impl AsRef<Path>) -> std::io::Result<Result<Reading, Error>> {
@@ -574,7 +644,13 @@ mod tests {
     fn a_future_version_is_refused() {
         let mut bytes = sample();
         bytes[8..12].copy_from_slice(&7u32.to_le_bytes());
-        assert_eq!(read(&bytes).unwrap_err(), Error::UnknownVersion { found: 7, understood: 1 });
+        assert_eq!(
+            read(&bytes).unwrap_err(),
+            Error::UnknownVersion {
+                found: 7,
+                understood: 1
+            }
+        );
     }
 
     #[test]
@@ -660,7 +736,11 @@ mod tests {
         put_varint(&mut b, u64::MAX);
         b.extend_from_slice(&[0u8; 8]);
         let got = read(&b).expect("the header is fine");
-        assert!(matches!(got.problem, Some(Error::TruncatedTail { .. })), "{:?}", got.problem);
+        assert!(
+            matches!(got.problem, Some(Error::TruncatedTail { .. })),
+            "{:?}",
+            got.problem
+        );
 
         // And a large-but-finite length, which wrapped differently.
         let mut b = bare_header();
@@ -813,5 +893,3 @@ mod tests {
         assert_eq!(null.bytes() as usize, mem.as_memory().expect("memory").len());
     }
 }
-
-

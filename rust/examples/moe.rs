@@ -8,7 +8,11 @@ use burst::rng::Rng;
 use burst::Var;
 
 fn main() {
-    let gate = if std::env::args().nth(1).as_deref() == Some("straight") { Gate::StraightThrough } else { Gate::Switch };
+    let gate = if std::env::args().nth(1).as_deref() == Some("straight") {
+        Gate::StraightThrough
+    } else {
+        Gate::Switch
+    };
     let balance: f32 = std::env::args().nth(2).map(|s| s.parse().unwrap()).unwrap_or(0.01);
     let (width, hidden, experts, clusters, n, steps) = (8, 16, 4, 4, 512, 600);
     let mut rng = Rng::new(7);

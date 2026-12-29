@@ -38,7 +38,17 @@ fn blocked_kernel_gives_the_same_bits_as_lesson_7b() {
     // Same products added in the same order, so the same bits, on shapes that fill the 64 × 64
     // tiles exactly, leave them part-empty, are smaller than one tile, or are one row.
     let Some(dev) = device() else { return };
-    for (i, &(m, k, n)) in [(64, 64, 64), (128, 48, 192), (17, 33, 29), (1, 300, 5), (70, 1, 130), (3, 16, 65)].iter().enumerate() {
+    for (i, &(m, k, n)) in [
+        (64, 64, 64),
+        (128, 48, 192),
+        (17, 33, 29),
+        (1, 300, 5),
+        (70, 1, 130),
+        (3, 16, 65),
+    ]
+    .iter()
+    .enumerate()
+    {
         let (x, w) = (rand(&[m, k], 10 + i as u64), rand(&[n, k], 20 + i as u64));
         let (simple, blocked) = both(&dev, &x, &w);
         assert_eq!(blocked.shape(), &[m, n]);

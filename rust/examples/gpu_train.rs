@@ -45,7 +45,9 @@ fn group(name: &str) -> &'static str {
     match name {
         "matmul" | "bmm" => "matmul + bmm",
         "softmax" | "cross_entropy" => "softmax + cross-entropy",
-        "add" | "sub" | "mul" | "div" | "scale" | "relu" | "tanh" | "exp" | "log" | "powf" => "element-wise (add, mul, relu...)",
+        "add" | "sub" | "mul" | "div" | "scale" | "relu" | "tanh" | "exp" | "log" | "powf" => {
+            "element-wise (add, mul, relu...)"
+        }
         "reshape" | "transpose" | "permute" | "narrow" => "reshape, permute, narrow",
         "index_rows" | "scatter_rows" => "embedding lookup",
         "sum" | "sum_dim" => "sums",
@@ -149,7 +151,12 @@ fn main() {
     for r in 0..repeats {
         for (m, t) in modes.iter().zip(totals.iter_mut()) {
             run(*m, width, steps, t);
-            println!("  run {} {:<30} median step {:7.1} ms so far", r + 1, m.label(), median(&t.step_times) * 1e3);
+            println!(
+                "  run {} {:<30} median step {:7.1} ms so far",
+                r + 1,
+                m.label(),
+                median(&t.step_times) * 1e3
+            );
         }
     }
 
@@ -173,23 +180,49 @@ fn main() {
             println!("    {:<36} {:7.1}  {:4.0}%", g, ms(*secs), secs / n / mean_step * 100.0);
             if *g == "matmul + bmm" {
                 let s = &t.stats;
-                println!("      {:<34} {:7.1}", format!("{} calls, {:.1} GFLOP of arithmetic", s.calls / t.steps as u64, 2.0 * s.work as f64 / n / 1e9), ms(s.total));
+                println!(
+                    "      {:<34} {:7.1}",
+                    format!(
+                        "{} calls, {:.1} GFLOP of arithmetic",
+                        s.calls / t.steps as u64,
+                        2.0 * s.work as f64 / n / 1e9
+                    ),
+                    ms(s.total)
+                );
                 println!("      {:<34} {:7.1}", "gather views into order", ms(s.gather));
                 if s.cpu > 0.0 {
-                    println!("      {:<34} {:7.1}  ({:.0} GFLOP/s)", "CPU kernel", ms(s.cpu), 2.0 * s.work as f64 / s.cpu / 1e9);
+                    println!(
+                        "      {:<34} {:7.1}  ({:.0} GFLOP/s)",
+                        "CPU kernel",
+                        ms(s.cpu),
+                        2.0 * s.work as f64 / s.cpu / 1e9
+                    );
                 }
                 if s.gpu > 0.0 {
                     println!("      {:<34} {:7.1}", "GPU: buffers + copy in", ms(s.gpu_copy_in));
                     println!("      {:<34} {:7.1}", "GPU: launch, run, wait", ms(s.gpu_run));
-                    println!("      {:<34} {:7.1}  ({:.0} GFLOP/s while running)", "   of which the kernel itself", ms(s.gpu_kernel), 2.0 * s.work as f64 / s.gpu_kernel / 1e9);
+                    println!(
+                        "      {:<34} {:7.1}  ({:.0} GFLOP/s while running)",
+                        "   of which the kernel itself",
+                        ms(s.gpu_kernel),
+                        2.0 * s.work as f64 / s.gpu_kernel / 1e9
+                    );
                     println!("      {:<34} {:7.1}", "GPU: copy out + free/return", ms(s.gpu_copy_out));
                 }
             }
         }
-        println!("    {:<36} {:7.1}", "not inside any op (loss.item, setup)", ms(mean_step * n - counted));
+        println!(
+            "    {:<36} {:7.1}",
+            "not inside any op (loss.item, setup)",
+            ms(mean_step * n - counted)
+        );
         let mut ops = t.ops.clone();
         ops.sort_by(|a, b| (b.1 + b.2).total_cmp(&(a.1 + a.2)));
-        let top: Vec<String> = ops.iter().take(8).map(|(name, f, b)| format!("{name} {:.1}+{:.1}", ms(*f), ms(*b))).collect();
+        let top: Vec<String> = ops
+            .iter()
+            .take(8)
+            .map(|(name, f, b)| format!("{name} {:.1}+{:.1}", ms(*f), ms(*b)))
+            .collect();
         println!("  slowest ops, forward+backward ms: {}", top.join(", "));
     }
 }

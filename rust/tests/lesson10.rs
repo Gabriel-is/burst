@@ -44,13 +44,11 @@ fn solve_recovers_a_planted_answer() {
         let a = ModTensor::from_vec((0..n * n).map(|_| rng.next_u64() % P).collect(), &[n, n], P);
         let x: Vec<u64> = (0..n).map(|_| rng.next_u64() % P).collect();
         let b = a.matmul(&ModTensor::from_vec(x.clone(), &[n, 1], P)).to_vec();
-        match a.solve(&b) {
-            Some(got) => {
-                assert_eq!(got, x);
-                solved += 1;
-            }
-            // A random matrix mod 97 is singular about 1% of the time; then there's no unique answer.
-            None => {}
+        // A random matrix mod 97 is singular about 1% of the time; then there is no unique
+        // answer and solve returns None, which the count below allows for.
+        if let Some(got) = a.solve(&b) {
+            assert_eq!(got, x);
+            solved += 1;
         }
     }
     assert!(solved >= 18, "only {solved} of 20 random systems were solvable");
@@ -92,10 +90,18 @@ fn f32_matmul_gets_big_integers_wrong_but_mod_p_is_exact() {
 
     let to_f32 = |v: &[u64], s: &[usize]| Tensor::from_vec(v.iter().map(|&x| x as f32).collect(), s);
     let fa = to_f32(&a, &[m, k]);
-    assert!(fa.to_vec().iter().zip(&a).all(|(&f, &x)| f as u64 == x), "inputs fit in f32 exactly");
+    assert!(
+        fa.to_vec().iter().zip(&a).all(|(&f, &x)| f as u64 == x),
+        "inputs fit in f32 exactly"
+    );
     let float = fa.matmul(&to_f32(&b, &[k, n])).to_vec();
     let wrong = float.iter().zip(&exact).filter(|(&f, &e)| f as u128 != e).count();
-    let worst = float.iter().zip(&exact).map(|(&f, &e)| (f as i128 - e as i128).abs()).max().unwrap();
+    let worst = float
+        .iter()
+        .zip(&exact)
+        .map(|(&f, &e)| (f as i128 - e as i128).abs())
+        .max()
+        .unwrap();
     assert!(wrong > m * n / 2, "only {wrong} of {} f32 entries were wrong", m * n);
     assert!(worst > 1000, "worst f32 error was only {worst}");
 
@@ -106,9 +112,16 @@ fn f32_matmul_gets_big_integers_wrong_but_mod_p_is_exact() {
     let modp = ma.matmul(&mb).to_vec();
     assert!(modp.iter().zip(&exact).all(|(&x, &e)| x as u128 == e % p as u128));
     // And the f32 answer, reduced mod p, mostly doesn't match: the rounding error survives.
-    let float_mod_wrong = float.iter().zip(&exact).filter(|(&f, &e)| (f as u128) % p as u128 != e % p as u128).count();
+    let float_mod_wrong = float
+        .iter()
+        .zip(&exact)
+        .filter(|(&f, &e)| (f as u128) % p as u128 != e % p as u128)
+        .count();
     assert!(float_mod_wrong > 0);
-    println!("f32: {wrong}/{} entries wrong, worst off by {worst}; mod p: 0 wrong", m * n);
+    println!(
+        "f32: {wrong}/{} entries wrong, worst off by {worst}; mod p: 0 wrong",
+        m * n
+    );
 }
 
 // ---------- laws on operation tables ----------
@@ -149,7 +162,15 @@ fn grok_law_is_commutative_only_when_2_equals_3() {
             confirm(&t, &c);
         }
     }
-    assert_eq!(grok_law(97).check_commutative(), Err(Counterexample::NotCommutative { a: 0, b: 1, ab: 3, ba: 2 }));
+    assert_eq!(
+        grok_law(97).check_commutative(),
+        Err(Counterexample::NotCommutative {
+            a: 0,
+            b: 1,
+            ab: 3,
+            ba: 2
+        })
+    );
 }
 
 #[test]
@@ -168,7 +189,13 @@ fn grok_law_is_not_associative_except_mod_1_and_2() {
     // Mod 97 the first failure: (0⊛0)⊛1 = 0⊛1 = 3, but 0⊛(0⊛1) = 0⊛3 = 9.
     assert_eq!(
         grok_law(97).check_associative(),
-        Err(Counterexample::NotAssociative { a: 0, b: 0, c: 1, left: 3, right: 9 })
+        Err(Counterexample::NotAssociative {
+            a: 0,
+            b: 0,
+            c: 1,
+            left: 3,
+            right: 9
+        })
     );
     let no_id = grok_law(97).identity().unwrap_err();
     confirm(&grok_law(97), &no_id);
@@ -196,8 +223,11 @@ fn multiplication_mod_7_fails_only_at_zero() {
     assert!(nonzero.is_group());
     // Its inverses match Fermat's little theorem.
     let inv = nonzero.inverses().unwrap();
-    for a in 0..6 {
-        assert_eq!(inv[a] as u64 + 1, inv_mod(a as u64 + 1, 7).unwrap());
+    // take(6) alone would pass vacuously on a short vector; the old `for a in 0..6` would at
+    // least have panicked. Assert the length so the loop still has something to prove.
+    assert_eq!(inv.len(), 6, "Z/7 without zero has six invertible elements");
+    for (a, &got) in inv.iter().enumerate().take(6) {
+        assert_eq!(got as u64 + 1, inv_mod(a as u64 + 1, 7).unwrap());
     }
 }
 

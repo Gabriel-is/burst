@@ -49,7 +49,10 @@ struct Saved {
 
 impl Saved {
     fn new(t: &Tensor) -> Saved {
-        Saved { tensor: t.clone(), version: t.version() }
+        Saved {
+            tensor: t.clone(),
+            version: t.version(),
+        }
     }
 
     fn get(&self) -> &Tensor {
@@ -68,7 +71,14 @@ impl Saved {
 
 impl Var {
     fn leaf(value: Tensor, requires_grad: bool) -> Var {
-        Var(Rc::new(RefCell::new(Node { value, grad: None, requires_grad, backward: None, inputs: vec![], name: "" })))
+        Var(Rc::new(RefCell::new(Node {
+            value,
+            grad: None,
+            requires_grad,
+            backward: None,
+            inputs: vec![],
+            name: "",
+        })))
     }
 
     /// A constant: data, targets, masks. Never gets a gradient.
@@ -82,13 +92,31 @@ impl Var {
     }
 
     /// The result of an op. Records the backward function only if an input needs a gradient.
-    pub(crate) fn from_op<F: Fn(&Tensor) -> Vec<Tensor> + 'static>(value: Tensor, inputs: Vec<Var>, backward: F) -> Var {
+    pub(crate) fn from_op<F: Fn(&Tensor) -> Vec<Tensor> + 'static>(
+        value: Tensor,
+        inputs: Vec<Var>,
+        backward: F,
+    ) -> Var {
         let requires_grad = inputs.iter().any(Var::requires_grad);
         let name = std::any::type_name::<F>(); // a fixed string, free unless the profiler is on
         let node = if requires_grad {
-            Node { value, grad: None, requires_grad, backward: Some(Box::new(backward)), inputs, name }
+            Node {
+                value,
+                grad: None,
+                requires_grad,
+                backward: Some(Box::new(backward)),
+                inputs,
+                name,
+            }
         } else {
-            Node { value, grad: None, requires_grad, backward: None, inputs: vec![], name }
+            Node {
+                value,
+                grad: None,
+                requires_grad,
+                backward: None,
+                inputs: vec![],
+                name,
+            }
         };
         if profile::on() {
             profile::op_recorded(name);
@@ -154,16 +182,20 @@ impl Var {
 
     pub fn add(&self, other: &Var) -> Var {
         let (sa, sb) = (self.shape(), other.shape());
-        Var::from_op(self.value().add(&other.value()), vec![self.clone(), other.clone()], move |g| {
-            vec![g.sum_to(&sa), g.sum_to(&sb)]
-        })
+        Var::from_op(
+            self.value().add(&other.value()),
+            vec![self.clone(), other.clone()],
+            move |g| vec![g.sum_to(&sa), g.sum_to(&sb)],
+        )
     }
 
     pub fn sub(&self, other: &Var) -> Var {
         let (sa, sb) = (self.shape(), other.shape());
-        Var::from_op(self.value().sub(&other.value()), vec![self.clone(), other.clone()], move |g| {
-            vec![g.sum_to(&sa), g.map(|x| -x).sum_to(&sb)]
-        })
+        Var::from_op(
+            self.value().sub(&other.value()),
+            vec![self.clone(), other.clone()],
+            move |g| vec![g.sum_to(&sa), g.map(|x| -x).sum_to(&sb)],
+        )
     }
 
     pub fn mul(&self, other: &Var) -> Var {
@@ -188,7 +220,9 @@ impl Var {
 
     /// Multiply every element by a fixed number.
     pub fn scale(&self, k: f32) -> Var {
-        Var::from_op(self.value().map(|x| x * k), vec![self.clone()], move |g| vec![g.map(|x| x * k)])
+        Var::from_op(self.value().map(|x| x * k), vec![self.clone()], move |g| {
+            vec![g.map(|x| x * k)]
+        })
     }
 
     /// [m, k] x [k, n]. Backward: dA = dC Bᵀ and dB = Aᵀ dC, read through transposed views.
@@ -212,7 +246,9 @@ impl Var {
     pub fn tanh(&self) -> Var {
         let out = self.value().map(f32::tanh);
         let saved = Saved::new(&out);
-        Var::from_op(out, vec![self.clone()], move |g| vec![g.zip_with(saved.get(), |g, y| g * (1.0 - y * y))])
+        Var::from_op(out, vec![self.clone()], move |g| {
+            vec![g.zip_with(saved.get(), |g, y| g * (1.0 - y * y))]
+        })
     }
 
     pub fn exp(&self) -> Var {
@@ -230,7 +266,9 @@ impl Var {
     pub fn powf(&self, p: f32) -> Var {
         let a = Saved::new(&self.value());
         let out = a.tensor.map(|x| x.powf(p));
-        Var::from_op(out, vec![self.clone()], move |g| vec![g.zip_with(a.get(), |g, x| g * p * x.powf(p - 1.0))])
+        Var::from_op(out, vec![self.clone()], move |g| {
+            vec![g.zip_with(a.get(), |g, x| g * p * x.powf(p - 1.0))]
+        })
     }
 
     /// Total of every element, as a 0-D tensor.
@@ -249,16 +287,22 @@ impl Var {
     /// Add up along one dimension, keeping it as size 1.
     pub fn sum_dim(&self, dim: usize) -> Var {
         let shape = self.shape();
-        Var::from_op(self.value().sum_dim(dim), vec![self.clone()], move |g| vec![g.expand(&shape).contiguous()])
+        Var::from_op(self.value().sum_dim(dim), vec![self.clone()], move |g| {
+            vec![g.expand(&shape).contiguous()]
+        })
     }
 
     pub fn reshape(&self, shape: &[usize]) -> Var {
         let old = self.shape();
-        Var::from_op(self.value().reshape(shape), vec![self.clone()], move |g| vec![g.reshape(&old)])
+        Var::from_op(self.value().reshape(shape), vec![self.clone()], move |g| {
+            vec![g.reshape(&old)]
+        })
     }
 
     pub fn transpose(&self, d0: usize, d1: usize) -> Var {
-        Var::from_op(self.value().transpose(d0, d1), vec![self.clone()], move |g| vec![g.transpose(d0, d1)])
+        Var::from_op(self.value().transpose(d0, d1), vec![self.clone()], move |g| {
+            vec![g.transpose(d0, d1)]
+        })
     }
 
     pub fn t(&self) -> Var {
@@ -309,7 +353,9 @@ impl Var {
         for (i, &d) in dims.iter().enumerate() {
             inverse[d] = i;
         }
-        Var::from_op(self.value().permute(dims), vec![self.clone()], move |g| vec![g.permute(&inverse)])
+        Var::from_op(self.value().permute(dims), vec![self.clone()], move |g| {
+            vec![g.permute(&inverse)]
+        })
     }
 
     /// Batched matmul [b, m, k] x [b, k, n]. Same rule as matmul, once per batch entry.
@@ -370,14 +416,18 @@ impl Var {
     pub fn index_rows(&self, ids: &[usize]) -> Var {
         let rows = self.shape()[0];
         let ids = ids.to_vec();
-        Var::from_op(self.value().index_rows(&ids), vec![self.clone()], move |g| vec![g.index_add_rows(&ids, rows)])
+        Var::from_op(self.value().index_rows(&ids), vec![self.clone()], move |g| {
+            vec![g.index_add_rows(&ids, rows)]
+        })
     }
 
     /// The reverse of index_rows: add row i of self into row ids[i] of a [rows, width] grid of
     /// zeros. Mixture-of-experts uses it to put each expert's outputs back in token order.
     pub fn scatter_rows(&self, ids: &[usize], rows: usize) -> Var {
         let ids = ids.to_vec();
-        Var::from_op(self.value().index_add_rows(&ids, rows), vec![self.clone()], move |g| vec![g.index_rows(&ids)])
+        Var::from_op(self.value().index_add_rows(&ids, rows), vec![self.clone()], move |g| {
+            vec![g.index_rows(&ids)]
+        })
     }
 
     // ---------- backward ----------
@@ -399,7 +449,10 @@ impl Var {
     /// Fill in the gradient of this (one-number) result for every parameter it came from.
     /// Leaves accumulate across calls, as in PyTorch; intermediate results start fresh.
     pub fn backward(&self) {
-        assert!(self.requires_grad(), "backward: nothing here needs a gradient (no parameters went into it)");
+        assert!(
+            self.requires_grad(),
+            "backward: nothing here needs a gradient (no parameters went into it)"
+        );
         assert_eq!(
             self.value().numel(),
             1,
@@ -419,7 +472,9 @@ impl Var {
 
         for v in order.iter().rev() {
             let node = v.0.borrow();
-            let (Some(backward), Some(g)) = (&node.backward, &node.grad) else { continue };
+            let (Some(backward), Some(g)) = (&node.backward, &node.grad) else {
+                continue;
+            };
             let clock = timing.then(std::time::Instant::now);
             let grads = backward(g);
             if let Some(c) = clock {
@@ -430,7 +485,11 @@ impl Var {
             let clock = timing.then(std::time::Instant::now);
             for (input, gi) in node.inputs.iter().zip(grads) {
                 if input.requires_grad() {
-                    debug_assert_eq!(gi.shape(), input.shape().as_slice(), "a backward rule returned the wrong shape");
+                    debug_assert_eq!(
+                        gi.shape(),
+                        input.shape().as_slice(),
+                        "a backward rule returned the wrong shape"
+                    );
                     input.accumulate(gi);
                 }
             }
@@ -440,7 +499,10 @@ impl Var {
         }
         if timing {
             profile::backward_took("(adding gradients)", adding);
-            profile::backward_took("(graph walk and the rest)", start.elapsed().as_secs_f64() - rules - adding);
+            profile::backward_took(
+                "(graph walk and the rest)",
+                start.elapsed().as_secs_f64() - rules - adding,
+            );
         }
     }
 }
@@ -481,7 +543,12 @@ operator!(Div, div);
 
 impl fmt::Debug for Var {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Var(value={:?}, requires_grad={})", self.value(), self.requires_grad())
+        write!(
+            f,
+            "Var(value={:?}, requires_grad={})",
+            self.value(),
+            self.requires_grad()
+        )
     }
 }
 
@@ -492,7 +559,10 @@ impl fmt::Debug for Var {
 /// the tiny nudge. PyTorch's gradcheck insists on float64 for this reason. Lesson 5 does the exact
 /// comparison against PyTorch itself.
 pub fn gradcheck(f: impl Fn(&[Var]) -> Var, inputs: &[Tensor]) -> f32 {
-    let vars: Vec<Var> = inputs.iter().map(|t| Var::param(Tensor::from_vec(t.to_vec(), t.shape()))).collect();
+    let vars: Vec<Var> = inputs
+        .iter()
+        .map(|t| Var::param(Tensor::from_vec(t.to_vec(), t.shape())))
+        .collect();
     f(&vars).backward();
     let h = 1e-2f32;
     let mut worst = 0.0f32;
@@ -530,21 +600,72 @@ mod tests {
 
     const TOL: f32 = 5e-4; // the real errors here are 1e-6 to 3e-5
 
+    /// A named operation to gradcheck, the closure that builds it, and its inputs.
+    type GradcheckCase = (&'static str, Box<dyn Fn(&[Var]) -> Var>, Vec<Tensor>);
+
     #[test]
     fn every_op_passes_gradcheck() {
-        let cases: Vec<(&str, Box<dyn Fn(&[Var]) -> Var>, Vec<Tensor>)> = vec![
-            ("add+broadcast", Box::new(|v: &[Var]| (&v[0] + &v[1]).powf(2.0).sum()), vec![rand(&[2, 3], 1), rand(&[3], 2)]),
-            ("sub+broadcast", Box::new(|v: &[Var]| (&v[0] - &v[1]).powf(2.0).sum()), vec![rand(&[2, 3], 3), rand(&[2, 1], 4)]),
-            ("mul", Box::new(|v: &[Var]| (&v[0] * &v[1]).sum()), vec![rand(&[2, 3], 5), rand(&[1, 3], 6)]),
-            ("div", Box::new(|v: &[Var]| (&v[0] / &v[1]).sum()), vec![rand(&[2, 3], 7), positive(&[3], 8)]),
-            ("matmul", Box::new(|v: &[Var]| v[0].matmul(&v[1]).tanh().sum()), vec![rand(&[3, 4], 9), rand(&[4, 2], 10)]),
-            ("matmul of a transpose", Box::new(|v: &[Var]| v[0].t().matmul(&v[1]).sum()), vec![rand(&[4, 3], 11), rand(&[4, 2], 12)]),
-            ("relu", Box::new(|v: &[Var]| v[0].relu().powf(2.0).sum()), vec![rand(&[3, 3], 13)]),
-            ("exp+log", Box::new(|v: &[Var]| v[0].exp().log().powf(3.0).sum()), vec![rand(&[4], 14)]),
-            ("mean", Box::new(|v: &[Var]| v[0].powf(2.0).mean()), vec![rand(&[2, 5], 15)]),
-            ("sum_dim", Box::new(|v: &[Var]| v[0].sum_dim(1).powf(2.0).sum()), vec![rand(&[3, 4], 16)]),
-            ("reshape+transpose", Box::new(|v: &[Var]| v[0].reshape(&[3, 2]).t().matmul(&v[1]).sum()), vec![rand(&[6], 17), rand(&[3, 2], 18)]),
-            ("cross_entropy", Box::new(|v: &[Var]| v[0].cross_entropy(&[2, 0, 1])), vec![rand(&[3, 4], 19)]),
+        let cases: Vec<GradcheckCase> = vec![
+            (
+                "add+broadcast",
+                Box::new(|v: &[Var]| (&v[0] + &v[1]).powf(2.0).sum()),
+                vec![rand(&[2, 3], 1), rand(&[3], 2)],
+            ),
+            (
+                "sub+broadcast",
+                Box::new(|v: &[Var]| (&v[0] - &v[1]).powf(2.0).sum()),
+                vec![rand(&[2, 3], 3), rand(&[2, 1], 4)],
+            ),
+            (
+                "mul",
+                Box::new(|v: &[Var]| (&v[0] * &v[1]).sum()),
+                vec![rand(&[2, 3], 5), rand(&[1, 3], 6)],
+            ),
+            (
+                "div",
+                Box::new(|v: &[Var]| (&v[0] / &v[1]).sum()),
+                vec![rand(&[2, 3], 7), positive(&[3], 8)],
+            ),
+            (
+                "matmul",
+                Box::new(|v: &[Var]| v[0].matmul(&v[1]).tanh().sum()),
+                vec![rand(&[3, 4], 9), rand(&[4, 2], 10)],
+            ),
+            (
+                "matmul of a transpose",
+                Box::new(|v: &[Var]| v[0].t().matmul(&v[1]).sum()),
+                vec![rand(&[4, 3], 11), rand(&[4, 2], 12)],
+            ),
+            (
+                "relu",
+                Box::new(|v: &[Var]| v[0].relu().powf(2.0).sum()),
+                vec![rand(&[3, 3], 13)],
+            ),
+            (
+                "exp+log",
+                Box::new(|v: &[Var]| v[0].exp().log().powf(3.0).sum()),
+                vec![rand(&[4], 14)],
+            ),
+            (
+                "mean",
+                Box::new(|v: &[Var]| v[0].powf(2.0).mean()),
+                vec![rand(&[2, 5], 15)],
+            ),
+            (
+                "sum_dim",
+                Box::new(|v: &[Var]| v[0].sum_dim(1).powf(2.0).sum()),
+                vec![rand(&[3, 4], 16)],
+            ),
+            (
+                "reshape+transpose",
+                Box::new(|v: &[Var]| v[0].reshape(&[3, 2]).t().matmul(&v[1]).sum()),
+                vec![rand(&[6], 17), rand(&[3, 2], 18)],
+            ),
+            (
+                "cross_entropy",
+                Box::new(|v: &[Var]| v[0].cross_entropy(&[2, 0, 1])),
+                vec![rand(&[3, 4], 19)],
+            ),
         ];
         for (name, f, inputs) in cases {
             let err = gradcheck(f, &inputs);
@@ -605,7 +726,10 @@ mod tests {
         let fused = Var::param(x.clone()).cross_entropy(&[1, 3, 0]).value().item();
         let xv = Var::constant(x);
         let log_probs = &xv - &xv.exp().sum_dim(1).log();
-        let picked: f32 = [(0, 1), (1, 3), (2, 0)].iter().map(|&(i, t)| log_probs.value().get(&[i, t])).sum();
+        let picked: f32 = [(0, 1), (1, 3), (2, 0)]
+            .iter()
+            .map(|&(i, t)| log_probs.value().get(&[i, t]))
+            .sum();
         assert!((fused - (-picked / 3.0)).abs() < 1e-5);
     }
 

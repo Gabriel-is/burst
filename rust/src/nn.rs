@@ -56,12 +56,19 @@ pub struct Embedding {
 impl Embedding {
     pub fn new(tokens: usize, width: usize, rng: &mut Rng) -> Embedding {
         let w = (0..tokens * width).map(|_| rng.normal() as f32).collect();
-        Embedding { weight: Var::param(Tensor::from_vec(w, &[tokens, width])) }
+        Embedding {
+            weight: Var::param(Tensor::from_vec(w, &[tokens, width])),
+        }
     }
 
     /// ids for a [batch, length] grid of tokens, flattened row by row. Returns [batch, length, width].
     pub fn forward(&self, ids: &[usize], batch: usize, length: usize) -> Var {
-        assert_eq!(ids.len(), batch * length, "embedding: {} ids for a {batch} x {length} grid", ids.len());
+        assert_eq!(
+            ids.len(),
+            batch * length,
+            "embedding: {} ids for a {batch} x {length} grid",
+            ids.len()
+        );
         let width = self.weight.shape()[1];
         self.weight.index_rows(ids).reshape(&[batch, length, width])
     }
@@ -91,7 +98,11 @@ impl Attention {
         };
         let mut out_proj = Linear::new(width, width, rng);
         out_proj.bias = Var::param(Tensor::zeros(&[width]));
-        Attention { in_proj, out_proj, heads }
+        Attention {
+            in_proj,
+            out_proj,
+            heads,
+        }
     }
 
     /// x is [batch, tokens, width]; so is the result. Every token sees every token.
@@ -118,8 +129,13 @@ impl Attention {
         let (b, t, w) = (s[0], s[1], s[2]);
         let (h, d) = (self.heads, w / self.heads);
         let qkv = self.in_proj.forward(x); // [b, t, 3w]
-        // Split into q, k, v, then into heads: [b, t, h, d] -> [b, h, t, d] -> [b*h, t, d].
-        let split = |i: usize| qkv.narrow(2, i * w, w).reshape(&[b, t, h, d]).permute(&[0, 2, 1, 3]).reshape(&[b * h, t, d]);
+                                           // Split into q, k, v, then into heads: [b, t, h, d] -> [b, h, t, d] -> [b*h, t, d].
+        let split = |i: usize| {
+            qkv.narrow(2, i * w, w)
+                .reshape(&[b, t, h, d])
+                .permute(&[0, 2, 1, 3])
+                .reshape(&[b * h, t, d])
+        };
         let (q, k, v) = (split(0), split(1), split(2));
         let scores = q.bmm(&k.transpose(1, 2)).scale(1.0 / (d as f32).sqrt()); // [b*h, t, t]
         let scores = if causal { scores.causal_mask() } else { scores };
@@ -146,7 +162,9 @@ pub struct Mlp {
 impl Mlp {
     /// `Mlp::new(&[2, 32, 3], ..)` = 2 inputs, 32 hidden, 3 outputs.
     pub fn new(sizes: &[usize], rng: &mut Rng) -> Mlp {
-        Mlp { layers: sizes.windows(2).map(|w| Linear::new(w[0], w[1], rng)).collect() }
+        Mlp {
+            layers: sizes.windows(2).map(|w| Linear::new(w[0], w[1], rng)).collect(),
+        }
     }
 
     pub fn forward(&self, x: &Var) -> Var {

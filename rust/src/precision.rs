@@ -75,14 +75,22 @@ pub fn f32_to_fp16(x: f32) -> u16 {
         }
         let m = 0x80_0000 | man;
         let (q, rem, half) = (m >> shift, m & ((1 << shift) - 1), 1u32 << (shift - 1));
-        let q = if rem > half || (rem == half && q & 1 == 1) { q + 1 } else { q };
+        let q = if rem > half || (rem == half && q & 1 == 1) {
+            q + 1
+        } else {
+            q
+        };
         return sign | q as u16; // q = 0x400 means it rounded up to the smallest normal: still right
     }
     // Normal: keep 10 of the 23 mantissa bits. A carry out of the mantissa bumps the exponent,
     // and out of the largest exponent gives 0x7C00, infinity.
     let kept = ((e as u32) << 10) | (man >> 13);
     let (rem, half) = (man & 0x1FFF, 0x1000);
-    let kept = if rem > half || (rem == half && kept & 1 == 1) { kept + 1 } else { kept };
+    let kept = if rem > half || (rem == half && kept & 1 == 1) {
+        kept + 1
+    } else {
+        kept
+    };
     sign | kept as u16
 }
 
@@ -250,7 +258,11 @@ pub fn spiral_storage_run(storage: Storage, lr: f32, steps: usize, seed: u64) ->
     }
     let logits = net.forward(&x);
     let vanished = if asked == 0 { 0.0 } else { lost as f64 / asked as f64 };
-    StorageRun { loss: logits.cross_entropy(&y).value().item(), accuracy: accuracy(&logits.value(), &y), vanished }
+    StorageRun {
+        loss: logits.cross_entropy(&y).value().item(),
+        accuracy: accuracy(&logits.value(), &y),
+        vanished,
+    }
 }
 
 /// How the loss is scaled before backward in an fp16 run.
@@ -261,7 +273,9 @@ pub enum Scaling {
     Static(f32),
     /// PyTorch's GradScaler: start at 65,536; on any inf or NaN gradient skip the step and halve
     /// the scale; after `growth_interval` good steps in a row, double it.
-    Dynamic { growth_interval: usize },
+    Dynamic {
+        growth_interval: usize,
+    },
 }
 
 pub struct AmpRun {
@@ -306,7 +320,9 @@ pub fn spiral_amp_run(fp16: bool, scaling: Scaling, loss_weight: f32, lr: f32, s
         let (a, b) = take_underflow();
         nonzero += a;
         flushed += b;
-        let finite = params.iter().all(|p| p.grad().map_or(true, |g| g.to_vec().iter().all(|v| v.is_finite())));
+        let finite = params
+            .iter()
+            .all(|p| p.grad().is_none_or(|g| g.to_vec().iter().all(|v| v.is_finite())));
         if !finite {
             skipped += 1;
             good = 0;
@@ -332,7 +348,11 @@ pub fn spiral_amp_run(fp16: bool, scaling: Scaling, loss_weight: f32, lr: f32, s
     AmpRun {
         loss: logits.cross_entropy(&y).value().item(),
         accuracy: accuracy(&logits.value(), &y),
-        flushed: if nonzero == 0 { 0.0 } else { flushed as f64 / nonzero as f64 },
+        flushed: if nonzero == 0 {
+            0.0
+        } else {
+            flushed as f64 / nonzero as f64
+        },
         skipped,
         final_scale: scale,
     }

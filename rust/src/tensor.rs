@@ -111,7 +111,12 @@ impl Tensor {
 
     pub fn from_vec(data: Vec<f32>, shape: &[usize]) -> Tensor {
         let n: usize = shape.iter().product();
-        assert_eq!(data.len(), n, "{} numbers can't fill shape {shape:?} ({n} slots)", data.len());
+        assert_eq!(
+            data.len(),
+            n,
+            "{} numbers can't fill shape {shape:?} ({n} slots)",
+            data.len()
+        );
         Tensor {
             storage: Rc::new(RefCell::new(data)),
             version: Rc::new(Cell::new(0)),
@@ -190,7 +195,8 @@ impl Tensor {
     /// Lesson 13: the elements as a slice of the buffer, with no copy, if they're in order.
     pub(crate) fn in_order(&self) -> Option<std::cell::Ref<'_, [f32]>> {
         let (o, n) = (self.offset, self.numel());
-        self.is_contiguous().then(|| std::cell::Ref::map(self.storage.borrow(), |v| &v[o..o + n]))
+        self.is_contiguous()
+            .then(|| std::cell::Ref::map(self.storage.borrow(), |v| &v[o..o + n]))
     }
 
     /// Lesson 13: if this is a transpose of the last two dims of an in-order tensor (like
@@ -217,7 +223,11 @@ impl Tensor {
         );
         let mut pos = self.offset;
         for d in 0..index.len() {
-            assert!(index[d] < self.shape[d], "index {index:?} is out of bounds for shape {:?}", self.shape);
+            assert!(
+                index[d] < self.shape[d],
+                "index {index:?} is out of bounds for shape {:?}",
+                self.shape
+            );
             pos += index[d] * self.strides[d];
         }
         pos
@@ -243,7 +253,12 @@ impl Tensor {
 
     /// The single number in a one-element tensor.
     pub fn item(&self) -> f32 {
-        assert_eq!(self.numel(), 1, "item() needs exactly one element, this has {}", self.numel());
+        assert_eq!(
+            self.numel(),
+            1,
+            "item() needs exactly one element, this has {}",
+            self.numel()
+        );
         self.storage.borrow()[self.offset]
     }
 
@@ -284,7 +299,11 @@ impl Tensor {
         if self.numel() == 0 {
             return (vec![], self.shape[last], self.strides[last]);
         }
-        (self.narrow(last, 0, 1).storage_positions(), self.shape[last], self.strides[last])
+        (
+            self.narrow(last, 0, 1).storage_positions(),
+            self.shape[last],
+            self.strides[last],
+        )
     }
 
     /// All elements, in order, as a plain Vec (always a copy).
@@ -304,12 +323,22 @@ impl Tensor {
     // ---------- views: new shape/strides/offset, same buffer ----------
 
     fn view_of(&self, shape: Vec<usize>, strides: Vec<usize>, offset: usize) -> Tensor {
-        Tensor { storage: Rc::clone(&self.storage), version: Rc::clone(&self.version), shape, strides, offset }
+        Tensor {
+            storage: Rc::clone(&self.storage),
+            version: Rc::clone(&self.version),
+            shape,
+            strides,
+            offset,
+        }
     }
 
     /// Swap two dimensions. Swaps their sizes and strides; no data moves.
     pub fn transpose(&self, d0: usize, d1: usize) -> Tensor {
-        assert!(d0 < self.ndim() && d1 < self.ndim(), "transpose({d0}, {d1}) on a {}-D tensor", self.ndim());
+        assert!(
+            d0 < self.ndim() && d1 < self.ndim(),
+            "transpose({d0}, {d1}) on a {}-D tensor",
+            self.ndim()
+        );
         let (mut shape, mut strides) = (self.shape.clone(), self.strides.clone());
         shape.swap(d0, d1);
         strides.swap(d0, d1);
@@ -340,7 +369,12 @@ impl Tensor {
     /// Just moves the offset forward and shrinks one size.
     pub fn narrow(&self, dim: usize, start: usize, len: usize) -> Tensor {
         assert!(dim < self.ndim(), "narrow: no dimension {dim}");
-        assert!(start + len <= self.shape[dim], "narrow: {start}..{} is past size {}", start + len, self.shape[dim]);
+        assert!(
+            start + len <= self.shape[dim],
+            "narrow: {start}..{} is past size {}",
+            start + len,
+            self.shape[dim]
+        );
         let mut shape = self.shape.clone();
         shape[dim] = len;
         self.view_of(shape, self.strides.clone(), self.offset + start * self.strides[dim])
@@ -349,7 +383,12 @@ impl Tensor {
     /// Same numbers, new shape, no copy. Only possible when the data is in order (contiguous).
     pub fn view(&self, shape: &[usize]) -> Tensor {
         let n: usize = shape.iter().product();
-        assert_eq!(n, self.numel(), "view: shape {shape:?} has {n} elements but the tensor has {}", self.numel());
+        assert_eq!(
+            n,
+            self.numel(),
+            "view: shape {shape:?} has {n} elements but the tensor has {}",
+            self.numel()
+        );
         assert!(
             self.is_contiguous(),
             "view: this tensor isn't contiguous (its elements aren't in order in the buffer), so it \
@@ -381,7 +420,11 @@ impl Tensor {
     /// Broadcasting as a view: a size-1 dim (or a missing leading dim) is stretched by giving
     /// it stride 0, so every step along it reads the same number again. No copying at all.
     pub fn expand(&self, shape: &[usize]) -> Tensor {
-        assert!(shape.len() >= self.ndim(), "expand: can't go from {:?} down to {shape:?}", self.shape);
+        assert!(
+            shape.len() >= self.ndim(),
+            "expand: can't go from {:?} down to {shape:?}",
+            self.shape
+        );
         let extra = shape.len() - self.ndim();
         let strides = (0..shape.len())
             .map(|d| {
@@ -394,7 +437,11 @@ impl Tensor {
                 } else if n == 1 {
                     0
                 } else {
-                    panic!("expand: dimension {} has size {n}; only size-1 dims can stretch to {}", d - extra, shape[d])
+                    panic!(
+                        "expand: dimension {} has size {n}; only size-1 dims can stretch to {}",
+                        d - extra,
+                        shape[d]
+                    )
                 }
             })
             .collect();
@@ -479,7 +526,11 @@ impl Tensor {
     /// shape, so the result has `shape`. If a [3] bias was added to every row of a [2, 3] grid,
     /// its gradient is the column totals of the [2, 3] gradient.
     pub fn sum_to(&self, shape: &[usize]) -> Tensor {
-        assert!(shape.len() <= self.ndim(), "sum_to: can't grow {:?} into {shape:?}", self.shape);
+        assert!(
+            shape.len() <= self.ndim(),
+            "sum_to: can't grow {:?} into {shape:?}",
+            self.shape
+        );
         let extra = self.ndim() - shape.len();
         let mut t = self.clone();
         for d in 0..self.ndim() {
@@ -498,7 +549,11 @@ impl Tensor {
     pub fn matmul(&self, other: &Tensor) -> Tensor {
         assert!(self.ndim() == 2 && other.ndim() == 2, "matmul here is 2-D only");
         let (m, k, n) = (self.shape[0], self.shape[1], other.shape[1]);
-        assert_eq!(k, other.shape[0], "matmul: {:?} x {:?}, inner sizes differ", self.shape, other.shape);
+        assert_eq!(
+            k, other.shape[0],
+            "matmul: {:?} x {:?}, inner sizes differ",
+            self.shape, other.shape
+        );
         Tensor::from_vec(crate::device::bmm(self, other, 1, m, k, n), &[m, n])
     }
 }
@@ -512,7 +567,11 @@ impl Tensor {
         assert!(self.ndim() == 3 && other.ndim() == 3, "bmm wants two 3-D tensors");
         assert_eq!(self.shape[0], other.shape[0], "bmm: batch sizes differ");
         let (b, m, k, n) = (self.shape[0], self.shape[1], self.shape[2], other.shape[2]);
-        assert_eq!(k, other.shape[1], "bmm: {:?} x {:?}, inner sizes differ", self.shape, other.shape);
+        assert_eq!(
+            k, other.shape[1],
+            "bmm: {:?} x {:?}, inner sizes differ",
+            self.shape, other.shape
+        );
         Tensor::from_vec(crate::device::bmm(self, other, b, m, k, n), &[b, m, n])
     }
 

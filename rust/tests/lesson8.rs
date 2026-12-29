@@ -25,7 +25,9 @@ fn straight_through_output_is_exactly_the_chosen_expert() {
     let r = moe.forward(&x);
     let out = r.output.value();
     for (i, &e) in r.routes.iter().enumerate() {
-        let alone = moe.experts[e].forward(&Var::constant(x.value().index_rows(&[i]))).value();
+        let alone = moe.experts[e]
+            .forward(&Var::constant(x.value().index_rows(&[i])))
+            .value();
         for j in 0..4 {
             assert_eq!(out.get(&[i, j]), alone.get(&[0, j]), "token {i}");
         }
@@ -39,7 +41,9 @@ fn switch_output_is_scaled_by_the_router_probability() {
     let r = moe.forward(&x);
     let probs = moe.router.forward(&x).softmax().value();
     for (i, &e) in r.routes.iter().enumerate() {
-        let alone = moe.experts[e].forward(&Var::constant(x.value().index_rows(&[i]))).value();
+        let alone = moe.experts[e]
+            .forward(&Var::constant(x.value().index_rows(&[i])))
+            .value();
         let p = probs.get(&[i, e]);
         for j in 0..4 {
             assert!((r.output.value().get(&[i, j]) - p * alone.get(&[0, j])).abs() < 1e-6);
@@ -58,7 +62,10 @@ fn both_gates_give_the_router_the_same_gradient_for_a_linear_loss() {
         let moe = Moe::new(4, 8, 3, gate, &mut Rng::new(8)); // same seed: same weights
         (&moe.forward(&x).output * &c).sum().backward();
         let g = moe.router.weight.grad().expect("router got no gradient").to_vec();
-        assert!(g.iter().any(|v| v.abs() > 1e-6), "{gate:?}: router gradient is all zero");
+        assert!(
+            g.iter().any(|v| v.abs() > 1e-6),
+            "{gate:?}: router gradient is all zero"
+        );
         grads.push(g);
     }
     for (a, b) in grads[0].iter().zip(&grads[1]) {
@@ -115,6 +122,9 @@ fn experts_specialise_and_beat_a_dense_mlp_of_the_same_cost() {
         table[*c][*e] += 1;
     }
     let pure: usize = table.iter().map(|row| *row.iter().max().unwrap()).sum();
-    assert!(pure as f32 / n as f32 > 0.95, "routing purity only {pure}/{n}: {table:?}");
+    assert!(
+        pure as f32 / n as f32 > 0.95,
+        "routing purity only {pure}/{n}: {table:?}"
+    );
     assert!(ml < dl, "MoE loss {ml} not below dense loss {dl}");
 }
