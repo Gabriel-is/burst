@@ -19,7 +19,12 @@ pub struct Measured {
     pub best: f64,
     /// Seconds for the slowest run.
     pub worst: f64,
+    /// How many timed runs were actually taken — at least the caller's `reps`, and more for a
+    /// fast operation (see [`measure`]).
     pub reps: usize,
+    /// How many runs it took for the timings to settle before measuring began. More than two
+    /// means the thing being timed has real setup cost — a GPU path, typically.
+    pub warmed: usize,
 }
 
 impl Measured {
@@ -49,20 +54,76 @@ impl Measured {
     }
 }
 
-/// Time `f` `reps` times after one warm-up, and keep the best and the worst.
+/// Warm up until the timings settle, then stop. Returns how many runs it took.
+///
+/// One warm-up is not enough, and that is measured rather than assumed. Timing a GPU training
+/// step one rep at a time gives 140 ms, 99 ms, then a steady 66-67 ms: the device pays for shader
+/// compilation and buffer allocation across the first *two* runs. With a single warm-up, the
+/// second of those lands inside the timed set, pushing `worst` to ~99 against a `best` of 66 — a
+/// 50% spread made entirely of setup, with no run-to-run noise in it at all.
+///
+/// That matters because this harness publishes the spread as the thing that decides whether a
+/// difference means anything. A spread inflated by setup makes every row look like noise.
+///
+/// Adaptive rather than a hard-coded 3, because a different GPU may need a different number, and
+/// a fixed count would silently be wrong there in exactly the same way one was wrong here.
+fn warm_up(f: &mut impl FnMut()) -> usize {
+    const SETTLED: f64 = 0.10; // two consecutive runs within 10% of each other
+    const CAP: usize = 8;
+    let once = |f: &mut dyn FnMut()| {
+        let start = Instant::now();
+        f();
+        start.elapsed().as_secs_f64()
+    };
+    let mut previous = once(f);
+    for n in 2..=CAP {
+        let t = once(f);
+        let (lo, hi) = if t < previous { (t, previous) } else { (previous, t) };
+        if lo > 0.0 && (hi - lo) / lo <= SETTLED {
+            return n;
+        }
+        previous = t;
+    }
+    CAP
+}
+
+/// Time `f` at least `reps` times after warming up, and keep the best and the worst.
+///
+/// "At least", because `reps` alone is the wrong knob. A 256x256 matmul on the GPU takes about
+/// 0.17 ms, so 15 reps is 2.5 ms of measurement and one scheduler hiccup moves the answer a long
+/// way — an earlier version of `BENCHMARKS.md` reported that row at ±72%, which makes the number
+/// beside it worthless. A 256-wide training step is 67 ms and has the opposite problem.
+///
+/// So the rep count rises until the measured work covers `MIN_SAMPLE`, capped at `MAX_REPS`. The
+/// caller's `reps` is a floor, not the total, and [`Measured::reps`] reports what was actually
+/// taken.
 pub fn measure(reps: usize, mut f: impl FnMut()) -> Measured {
-    let reps = reps.max(1);
-    f(); // warm up: the first run pays for cold caches and lazy initialisation
+    /// Enough measured work that one hiccup is a small part of it.
+    const MIN_SAMPLE: f64 = 0.25;
+    /// So a microsecond-scale operation does not run for ever.
+    const MAX_REPS: usize = 20_000;
+
+    let floor = reps.max(1);
+    let warmed = warm_up(&mut f);
     let mut best = f64::INFINITY;
     let mut worst: f64 = 0.0;
-    for _ in 0..reps {
+    let mut taken = 0usize;
+    let mut elapsed = 0.0f64;
+    while taken < floor || (elapsed < MIN_SAMPLE && taken < MAX_REPS) {
         let start = Instant::now();
         f();
         let t = start.elapsed().as_secs_f64();
         best = best.min(t);
         worst = worst.max(t);
+        elapsed += t;
+        taken += 1;
     }
-    Measured { best, worst, reps }
+    Measured {
+        best,
+        worst,
+        reps: taken,
+        warmed,
+    }
 }
 
 /// Everything a reader needs to know *which* run a table came from: the machine, the toolchain

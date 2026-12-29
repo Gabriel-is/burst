@@ -32,9 +32,15 @@ fn row(name: &str, m: &Measured) -> String {
 /// Matmul, the operation everything else is built on.
 fn matmul_table(reps: usize) -> String {
     let mut s = String::from("### Matrix multiply\n\n");
-    s.push_str("`c = a · b`, both n x n, f32. GFLOP/s is 2n³ over the best time.\n\n");
-    s.push_str("| n | lesson 1 triple loop | CPU kernel (lesson 7) | Metal (lesson 18) | spread |\n");
-    s.push_str("|---|---|---|---|---|\n");
+    s.push_str(
+        "`c = a · b`, both n x n, f32. GFLOP/s is 2n³ over the best time, ± the spread across the \
+         reps.\n\n",
+    );
+    // A spread per column, not one for the row. An earlier version printed only the CPU kernel's
+    // spread beside all three numbers, which in a file whose whole argument is "the spread decides
+    // whether a difference means anything" tells the reader almost nothing about two of them.
+    s.push_str("| n | lesson 1 triple loop | CPU kernel (lesson 7) | Metal (lesson 18) |\n");
+    s.push_str("|---|---|---|---|\n");
 
     let mut rng = Rng::new(1);
     for n in [256usize, 512, 1024, 2048] {
@@ -62,15 +68,15 @@ fn matmul_table(reps: usize) -> String {
         });
 
         let cell = |m: &Option<Measured>| match m {
-            Some(m) => format!("{:.1} GF/s", m.gflops(flops)),
+            Some(m) => format!("{:.1} GF/s ±{:.0}%", m.gflops(flops), m.spread() * 100.0),
             None => "-".into(),
         };
         s.push_str(&format!(
-            "| {n}² | {} | {:.1} GF/s | {} | {:.1}% |\n",
+            "| {n}² | {} | {:.1} GF/s ±{:.0}% | {} |\n",
             cell(&naive),
             cpu.gflops(flops),
+            cpu.spread() * 100.0,
             cell(&gpu),
-            cpu.spread() * 100.0
         ));
     }
     s
@@ -225,7 +231,11 @@ fn main() {
     let mut out = String::from("# burst benchmarks\n\n");
     out.push_str(&Provenance::here().to_markdown());
     out.push_str("\nReproduce:\n\n```\ncargo run --release --example benchmarks -- --write\n```\n\n");
-    out.push_str(&format!("Best of {reps} runs each, after one warm-up.\n\n"));
+    out.push_str(&format!(
+        "Best of {reps} runs each, after an adaptive warm-up — runs are discarded until two \
+         consecutive timings agree within 10%, because the GPU path pays for shader compilation \
+         across its first two runs and a fixed single warm-up leaves that inside the timed set.\n\n"
+    ));
 
     for table in [
         matmul_table(reps),
