@@ -107,8 +107,11 @@ impl Stats {
             self.count, self.min, self.max, self.mean, self.std, self.rms
         );
         if self.zeros > 0 {
-            let pct = 100.0 * self.zeros as f64 / self.count.max(1) as f64;
-            let _ = write!(s, " zeros {:.0}%", pct);
+            // Against the FINITE values, which is what `zeros` is counted over. Dividing by
+            // `count` understated the share whenever NaNs or infinities were present.
+            let finite = self.count - self.nans - self.infs;
+            let pct = 100.0 * self.zeros as f64 / finite.max(1) as f64;
+            let _ = write!(s, " zeros {pct:.0}%");
         }
         s
     }
@@ -203,18 +206,32 @@ pub fn sparkline(xs: &[f32]) -> String {
 #[derive(Clone, Debug)]
 pub struct Change {
     pub name: String,
-    /// Largest absolute change in any one number.
+    /// Largest absolute change in any one number, over the differences that *are* a number.
     pub max_abs: f32,
     /// Root mean square of the change: how much it moved overall, not just at its worst point.
     pub rms: f64,
     /// How many of the numbers changed at all, bitwise.
     pub moved: usize,
+    /// How many of them changed into something that is not a number — a NaN or an infinity.
+    ///
+    /// This exists because without it a tensor that blew up was reported as a change of size
+    /// **zero**: a non-finite difference contributes nothing to `max_abs` or `rms`, so
+    /// `[1.0, 1.0] -> [NaN, inf]` came out as `0.000e0 / 0.000e0`, sorted below a tensor that had
+    /// moved by 1e-3, and vanished entirely once `to_text` truncated the list. In a module whose
+    /// first claim is that a NaN is the commonest way a run quietly stops meaning anything, the
+    /// diff was the one place that did not say so.
+    pub nonfinite: usize,
     pub count: usize,
 }
 
 impl Change {
     pub fn fraction_moved(&self) -> f64 {
         self.moved as f64 / self.count.max(1) as f64
+    }
+
+    /// Did anything here stop being a number? Sorted first and flagged in the table.
+    pub fn blew_up(&self) -> bool {
+        self.nonfinite > 0
     }
 }
 
@@ -287,18 +304,31 @@ impl Diff {
             self.identical.len(),
             self.mismatched.len()
         );
-        let _ = writeln!(s, "\n| entry | largest change | rms | numbers moved |");
-        let _ = writeln!(s, "|---|---|---|---|");
+        let blew_up: usize = self.changed.iter().filter(|c| c.blew_up()).count();
+        if blew_up > 0 {
+            let _ = writeln!(
+                s,
+                "\n**{blew_up} entries contain values that are no longer numbers.** They are listed \
+                 first, whatever the size of their measurable change."
+            );
+        }
+        let _ = writeln!(s, "\n| entry | largest change | rms | numbers moved | not a number |");
+        let _ = writeln!(s, "|---|---|---|---|---|");
         for c in self.changed.iter().take(top) {
             let _ = writeln!(
                 s,
-                "| {} | {:.3e} | {:.3e} | {}/{} ({:.0}%) |",
+                "| {} | {:.3e} | {:.3e} | {}/{} ({:.0}%) | {} |",
                 c.name,
                 c.max_abs,
                 c.rms,
                 c.moved,
                 c.count,
-                c.fraction_moved() * 100.0
+                c.fraction_moved() * 100.0,
+                if c.nonfinite > 0 {
+                    format!("**{}**", c.nonfinite)
+                } else {
+                    "-".into()
+                }
             );
         }
         if self.changed.len() > top {
@@ -342,9 +372,15 @@ pub fn diff(a: &Snapshot, b: &Snapshot) -> Diff {
                 let mut max_abs = 0.0f32;
                 let mut sum_sq = 0.0f64;
                 let mut moved = 0usize;
+                let mut nonfinite = 0usize;
                 for (p, q) in xs.iter().zip(ys) {
                     if p.to_bits() != q.to_bits() {
                         moved += 1;
+                    }
+                    // A value that is not a number *after* the change is the thing worth
+                    // reporting, whether or not the subtraction happens to be finite.
+                    if !q.is_finite() {
+                        nonfinite += 1;
                     }
                     let d = (p - q).abs();
                     if d.is_finite() {
@@ -361,6 +397,7 @@ pub fn diff(a: &Snapshot, b: &Snapshot) -> Diff {
                         max_abs,
                         rms: (sum_sq / n).sqrt(),
                         moved,
+                        nonfinite,
                         count: xs.len(),
                     });
                 }
@@ -382,7 +419,10 @@ pub fn diff(a: &Snapshot, b: &Snapshot) -> Diff {
             out.mismatched.push(format!("{name} (only in the second)"));
         }
     }
-    out.changed.sort_by(|p, q| q.rms.total_cmp(&p.rms));
+    // Anything that stopped being a number comes first, however small its measurable change.
+    // Sorting by rms alone put a blown-up tensor *below* one that had moved by 1e-3.
+    out.changed
+        .sort_by(|p, q| q.blew_up().cmp(&p.blew_up()).then(q.rms.total_cmp(&p.rms)));
     out
 }
 
@@ -601,6 +641,59 @@ mod tests {
         assert_eq!(d.changed[0].moved, 1);
         assert_eq!(d.changed[0].count, 2);
         assert!((d.changed[0].max_abs - 8.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_tensor_that_blew_up_is_reported_and_sorted_first() {
+        // Without the nonfinite count this was a change of size ZERO: a non-finite difference
+        // contributes nothing to max_abs or rms, so a tensor going to NaN sorted BELOW one that
+        // had moved by 1e-3 and then vanished when to_text truncated the list. In a module whose
+        // first claim is that a NaN is the commonest way a run quietly stops meaning anything,
+        // the diff was the one place that did not say so.
+        let mut a = Snapshot::new();
+        a.put_tensor("moved_a_little", &Tensor::from_vec(vec![1.0, 1.0], &[2]));
+        a.put_tensor("blew_up", &Tensor::from_vec(vec![1.0, 1.0], &[2]));
+        let mut b = Snapshot::new();
+        b.put_tensor("moved_a_little", &Tensor::from_vec(vec![1.001, 1.001], &[2]));
+        b.put_tensor("blew_up", &Tensor::from_vec(vec![f32::NAN, f32::INFINITY], &[2]));
+
+        let d = diff(&a, &b);
+        assert_eq!(d.changed.len(), 2);
+        assert_eq!(d.changed[0].name, "blew_up", "the blown-up tensor must sort first");
+        assert_eq!(d.changed[0].nonfinite, 2);
+        assert!(d.changed[0].blew_up());
+        assert_eq!(d.changed[1].nonfinite, 0);
+        assert!(!d.changed[1].blew_up());
+
+        // And it has to be visible even when the list is truncated to one row.
+        let text = d.to_text(1);
+        assert!(text.contains("no longer numbers"), "{text}");
+        assert!(text.contains("blew_up"), "{text}");
+    }
+
+    #[test]
+    fn a_tensor_still_holding_an_infinity_is_still_reported() {
+        // The count is of values that are not numbers after the change, so a tensor that was
+        // already infinite and stayed so is still flagged — a reader of this diff should know
+        // there is a non-number in there whether or not it arrived during this diff.
+        let mut a = Snapshot::new();
+        a.put_tensor("x", &Tensor::from_vec(vec![f32::INFINITY, 1.0], &[2]));
+        let mut b = Snapshot::new();
+        b.put_tensor("x", &Tensor::from_vec(vec![f32::INFINITY, 2.0], &[2]));
+        let d = diff(&a, &b);
+        assert_eq!(d.changed.len(), 1);
+        assert_eq!(d.changed[0].moved, 1, "only the second number moved");
+        assert_eq!(d.changed[0].nonfinite, 1);
+    }
+
+    #[test]
+    fn the_zeros_share_is_against_the_finite_values() {
+        // Dividing by `count` understated it whenever NaNs were present: `zeros` is only ever
+        // counted over the finite values, so the denominator has to match.
+        let st = Stats::of(&[0.0, 0.0, f32::NAN, f32::NAN]);
+        assert_eq!((st.zeros, st.nans, st.count), (2, 2, 4));
+        let line = st.line();
+        assert!(line.contains("zeros 100%"), "two of two finite values are zero: {line}");
     }
 
     #[test]

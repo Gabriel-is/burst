@@ -1490,7 +1490,7 @@ cargo test --release inspect              # 20 tests
 | `Stats` | range, mean, std, rms — and **how many of the numbers are not numbers**. A NaN in a gradient is the commonest way a run quietly stops meaning anything, so the NaN and infinity counts come *first* on the summary line rather than two calls away, and `suspicious()` also flags an all-zero tensor. |
 | `histogram` | ASCII bars. A distribution going flat or bimodal is invisible in a mean. |
 | `sparkline` | a sequence in one line. A non-finite point shows as `?` rather than being interpolated away. |
-| `diff` | what moved between two snapshots, biggest mover first. |
+| `diff` | what moved between two snapshots — anything that stopped being a number first, then biggest mover. |
 | `line_svg` | a chart, as text, with no dependency — SVG is a file format you can write with `format!`. The path breaks at a non-finite point, so a gap in the data is a gap in the line. |
 
 ### What writing the example changed
@@ -1502,6 +1502,8 @@ the example exists at all and not just the tests:
 run reported 120 changed tensors, of which only 40 were model parameters — the answer to "which
 parameters did this continuation touch" was there, under eighty rows of optimizer state. Hence
 `Diff::only("model.param")`.
+
+**A tensor that blew up was reported as a change of size zero.** A non-finite difference contributes nothing to `max_abs` or `rms`, so a parameter going to NaN came out as `0.000e0`, sorted *below* one that had moved by 1e-3, and vanished entirely once the list was truncated to five rows. In a module whose first claim is that a NaN is the commonest way a run quietly stops meaning anything, the diff was the one place that did not say so. `Change` now carries a non-finite count, those rows sort first, and the table says how many.
 
 **A changed scalar is a change, not an incomparability.** The first version lumped "the learning
 rate went from 0.003 to 0.005" in with "these two entries have different shapes" and reported both
@@ -1522,9 +1524,11 @@ roughly unit size, which is what makes the logits comparable. That is also the q
 of the finding in the taps section above — that a *uniform* direction added just before `ln_f` moves
 the loss by exactly zero.
 
-And filtered to the parameters, two branches of one origin differing only in learning rate moved
-them by 1.9e-3 and 1.7e-2 — about ten times apart, for a ten-times learning rate. Which is the
-reassuring kind of result: the tool agrees with the arithmetic.
+And filtered to the parameters, the gentle branch (lr 0.0005) moved `model.param.8` by 1.9e-3
+from the origin, while the gentle-to-brisk diff (lr 0.0005 against 0.005) shows 1.7e-2 — about ten
+times apart for a ten-times learning rate. Which is the reassuring kind of result: the tool agrees
+with the arithmetic. (Those are two *different* diffs, origin-to-gentle and gentle-to-brisk, and an
+earlier version of this paragraph presented them as if both were against the origin.)
 
 ## Surgical tweaking: taps and hooks
 A **tap** is a named point in a computation. The model calls it at each one and carries on with
