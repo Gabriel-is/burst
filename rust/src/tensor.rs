@@ -89,8 +89,12 @@ pub fn broadcast_shapes(a: &[usize], b: &[usize]) -> Vec<usize> {
 /// a different computation, and quoting it for this one overstates the error by 10 points.
 ///
 /// Every figure here is checked by a test, the 18,073,720 included — a comment correcting an
-/// untested number should not introduce another one. The percentages are against the decimal
-/// baseline 1,677,721.6; against the exact f32 total they are 15.340292% and 0.0000075%.
+/// untested number should not introduce another one. The percentages above are against the
+/// decimal baseline 1,677,721.6, where they are 15.340292% and 0.0000089%; against the exact f32
+/// total they are 15.340291% and 0.0000075%. (The exact total is the larger of the two, so the
+/// overshoot measured against it is the smaller one — which is the way round an earlier version
+/// of this comment had backwards, and the only two digits here that no test pinned. They are
+/// pinned now.)
 ///
 /// Pairs keep the partial sums similar in size, so the error grows like log(n) instead of n:
 /// the same 16.7 million numbers come to 1,677,721.8, which is 0.0000089% out. PyTorch's CPU sum

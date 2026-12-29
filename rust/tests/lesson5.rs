@@ -210,10 +210,11 @@ fn pairwise_sum_stays_accurate_where_left_to_right_fails() {
     // notice.
     //
     // The baseline matters when quoting a percentage, so: `truth` here is 0.1f64 * 2^24 =
-    // 1,677,721.6, the decimal intent. Against the exact f32 total (1,677,721.625, because 0.1 is
-    // not 0.1 in f32) the overshoot is 15.340292% rather than 15.340291%, and the pairwise error
-    // is 0.0000075% rather than 0.0000089%. Both baselines are defensible; mixing them silently
-    // is not.
+    // 1,677,721.6, the decimal intent. The exact f32 total is 1,677,721.625, because 0.1 is not
+    // 0.1 in f32 either — and being the larger of the two, it gives the SMALLER overshoot. See
+    // `the_two_baselines_give_the_percentages_the_docs_quote` below, which pins both pairs; an
+    // earlier version of this comment had them the wrong way round, and they were the only
+    // figures here that no test checked.
     assert_eq!(left_to_right, 1_935_089.0, "the documented left-to-right total changed");
     assert_eq!(pairs, 1_677_721.8, "the documented pairwise total changed");
     assert!(
@@ -258,6 +259,32 @@ fn the_left_to_right_sum_has_not_reached_where_it_would_stall() {
         "the whole point: reaching the stall takes more additions ({additions}) than the \
          documented sum has ({}), so the stalling value is not that sum's answer",
         1u64 << 24
+    );
+}
+
+#[test]
+fn the_two_baselines_give_the_percentages_the_docs_quote() {
+    // Which baseline a percentage is against changes its last two digits, and `src/tensor.rs`
+    // quotes all four numbers. The exact f32 total is larger than the decimal intent, so the
+    // overshoot against it is smaller — stated here as an assertion rather than as prose,
+    // because stated as prose it came out backwards.
+    let left_to_right = 1_935_089.0f64;
+    let pairwise = 1_677_721.75f64; // the f32 the documented "1,677,721.8" actually is
+    let decimal = 0.1f64 * (1u64 << 24) as f64; // 1,677,721.6
+    let exact = (0.1f32 as f64) * (1u64 << 24) as f64; // 1,677,721.625
+    assert!(exact > decimal, "the exact f32 total should be the larger baseline");
+
+    let pct = |value: f64, base: f64| (value - base) / base * 100.0;
+    let close = |a: f64, b: f64| (a - b).abs() < 5e-7;
+
+    assert!(close(pct(left_to_right, decimal), 15.340292), "{}", pct(left_to_right, decimal));
+    assert!(close(pct(left_to_right, exact), 15.340291), "{}", pct(left_to_right, exact));
+    assert!(close(pct(pairwise, decimal), 0.0000089), "{}", pct(pairwise, decimal));
+    assert!(close(pct(pairwise, exact), 0.0000075), "{}", pct(pairwise, exact));
+    // And the direction, which is the bit that was written down wrong:
+    assert!(
+        pct(left_to_right, exact) < pct(left_to_right, decimal),
+        "the larger baseline must give the smaller overshoot"
     );
 }
 
