@@ -9,7 +9,7 @@ it two things at once: a way to learn what a tensor framework actually does unde
 research tool for experiments where PyTorch gets in the way.
 
 On top of the framework sits the part that makes it usable for research rather than only for
-reading: a deterministic mode that guarantees the same bits out for the same state in, snapshots
+reading: a deterministic mode that pins or refuses everything that would change the bits, snapshots
 that save a full run and restore it bit-identically — including branching one saved state into
 several continuations — named taps for reading and modifying activations mid-forward-pass, and
 trajectory recording that streams intermediate states to disk. Each has a runnable example in
@@ -31,7 +31,7 @@ GPU: RTX 3090 (24 GB), more than enough for everything here.
 ### Lessons
 1. **`gpt.py`**: a tiny GPT trained on one text file (the knot-loners chronicles by default). Watch the loss fall
    from "pure guessing" and the samples turn from noise into words into almost-sentences.
-2. *(next)* The zero-prior mind: the same model trained only on operation tables from an alien world (`a ⊛ b = c`).
+2. **`grok.py`**: the zero-prior mind: the same model trained only on operation tables from an alien world (`a ⊛ b = c`).
    Hold some cells back and see whether it learns the *rule* or just memorises. This is the "grokking" setup
    (Power et al. 2022).
 3. **`interpret.py`**: opening the model up. The grokked model (lawful world (2a+3b) mod 97, grokked at step
