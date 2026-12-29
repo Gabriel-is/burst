@@ -305,14 +305,23 @@ fn a_run_drawing_real_batches_resumes_bit_identically() {
 }
 
 #[test]
-fn without_the_data_rng_the_same_run_does_not_come_back() {
-    // The control for the test above, and it has to actually restore something. The first version
-    // of this asserted only that an Rng advances when you draw from it — trivially true, and
-    // nothing to do with the snapshot module. A review caught it, which is embarrassing in a file
-    // whose own header says the negative control is what gives the rest of it teeth.
+fn the_sampler_is_what_makes_the_resume_exact() {
+    // This replaces two earlier attempts at a "negative control", both of which could not fail.
     //
-    // What it does now: snapshot the model and the optimizer but NOT the sampler's stream, resume,
-    // and show the run does not come back — because it is drawing different batches.
+    // The first asserted only that an Rng advances when you draw from it. The second compared
+    // whole-state digests that included the un-restored sampler, so the two runs differed
+    // whatever the module did. I then "fixed" it to compare only the model and optimizer — and
+    // it STILL could not fail, because the assertion is `assert_ne!`: breaking the restore makes
+    // the two runs differ *more*, never less. An `assert_ne!` on its own cannot be a control.
+    //
+    // What carries the claim is the CONTRAST, so the contrast is the test. Same origin, same
+    // extra steps, same continuation — restored two ways:
+    //
+    //   with the sampler    -> must reproduce the straight-through run exactly
+    //   without the sampler -> must not
+    //
+    // Break `Rng::restore_from` and the first half fails. That is the property worth guarding,
+    // and it is why this is one test and not two.
     let data: Vec<usize> = (0..2000).map(|i| (i * 7 + 3) % 19).collect();
 
     struct Partial {
@@ -339,45 +348,65 @@ fn without_the_data_rng_the_same_run_does_not_come_back() {
             }
         }
 
-        /// Everything except the sampler's stream — the mistake this is the control for.
-        fn snapshot_without_the_sampler(&self) -> Snapshot {
+        /// Model, optimizer and the sampler's stream: everything that decides the next step.
+        fn everything(&self) -> Snapshot {
             let mut s = Snapshot::new();
             self.model.snapshot_into(&mut s, "model");
             self.opt.snapshot_into(&mut s, "opt");
+            self.rng.snapshot_into(&mut s, "data");
             s
         }
 
-        fn restore_without_the_sampler(&mut self, from: &Snapshot) -> Result<(), Error> {
-            self.model.restore_from(from, "model")?;
-            self.opt.restore_from(from, "opt")
+        /// The weights and the optimizer, which is what both restores below put back.
+        fn weights_and_optimizer(&self) -> Digest {
+            let mut s = Snapshot::new();
+            self.model.snapshot_into(&mut s, "model");
+            self.opt.snapshot_into(&mut s, "opt");
+            s.digest()
         }
 
-        /// Including the stream, so the comparison is of the whole state.
-        fn digest(&self) -> Digest {
-            let mut s = self.snapshot_without_the_sampler();
-            self.rng.snapshot_into(&mut s, "data");
-            s.digest()
+        fn restore(&mut self, from: &Snapshot, sampler_too: bool) -> Result<(), Error> {
+            self.model.restore_from(from, "model")?;
+            self.opt.restore_from(from, "opt")?;
+            if sampler_too {
+                self.rng.restore_from(from, "data")?;
+            }
+            Ok(())
         }
     }
 
     let straight_through = {
         let mut p = Partial::new(61);
         p.steps(&data, 12);
-        p.digest()
+        p.weights_and_optimizer()
     };
 
-    let mut p = Partial::new(61);
-    p.steps(&data, 6);
-    let partial = p.snapshot_without_the_sampler();
-    p.steps(&data, 4); // wander off, advancing the sampler as it goes
-    p.restore_without_the_sampler(&partial).expect("restores");
-    p.steps(&data, 6);
+    // One origin, taken at step 6, with the sampler's stream in it.
+    let origin = {
+        let mut p = Partial::new(61);
+        p.steps(&data, 6);
+        p.everything()
+    };
 
+    let resume = |sampler_too: bool| {
+        let mut p = Partial::new(61);
+        p.steps(&data, 6);
+        p.steps(&data, 4); // wander off, drawing four batches as it goes
+        p.restore(&origin, sampler_too).expect("restores");
+        p.steps(&data, 6);
+        p.weights_and_optimizer()
+    };
+
+    assert_eq!(
+        straight_through,
+        resume(true),
+        "restoring the sampler too should reproduce the straight-through run exactly"
+    );
     assert_ne!(
         straight_through,
-        p.digest(),
-        "leaving the sampler's stream out should NOT reproduce the run; if it does, the positive \
-         test above could be passing without the Rng impl doing anything"
+        resume(false),
+        "leaving the sampler out should NOT reproduce it — if it does, the batches it draws make \
+         no difference and nothing here is testing the Rng impl"
     );
 }
 
