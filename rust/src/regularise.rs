@@ -125,6 +125,36 @@ impl Checkpoint {
     }
 }
 
+/// Normal random numbers with the given spread.
+fn normal(shape: &[usize], std: f32, rng: &mut Rng) -> Tensor {
+    let n: usize = shape.iter().product();
+    Tensor::from_vec((0..n).map(|_| rng.normal() as f32 * std).collect(), shape)
+}
+
+/// GPT-2's starting values, as nanoGPT writes them: every Linear weight and both embedding
+/// tables normal with spread 0.02, every Linear bias 0, LayerNorm left at 1 and 0. The two
+/// projections that add into the residual stream in each block (attention's output and the
+/// MLP's second Linear) get spread 0.02 / √(2 · layers): each block adds two things to the
+/// stream, so with 2 · layers additions of independent numbers the stream's spread would grow
+/// like √(2 · layers), and this cancels it. With a tied head the token table is the head, so
+/// its spread 0.02 is what keeps the first scores small.
+pub fn gpt2_init(model: &Gpt, rng: &mut Rng) {
+    let resid = 0.02 / (2.0 * model.cfg.layers as f32).sqrt();
+    let set = |v: &Var, t: Tensor| v.set_value(t);
+    set(&model.tok.weight, normal(&model.tok.weight.shape(), 0.02, rng));
+    set(&model.pos, normal(&model.pos.shape(), 0.02, rng));
+    for b in &model.blocks {
+        for (lin, std) in [(&b.att.in_proj, 0.02), (&b.att.out_proj, resid), (&b.fc, 0.02), (&b.proj, resid)] {
+            set(&lin.weight, normal(&lin.weight.shape(), std, rng));
+            set(&lin.bias, Tensor::zeros(&lin.bias.shape()));
+        }
+    }
+    if let Some(h) = &model.head {
+        set(&h.weight, normal(&h.weight.shape(), 0.02, rng));
+        set(&h.bias, Tensor::zeros(&h.bias.shape()));
+    }
+}
+
 #[cfg(test)]
 mod dropout_state_tests {
     use super::*;
@@ -192,35 +222,5 @@ mod dropout_state_tests {
         let replayed = masks(&d, 2);
         d.set_rng_state(fresh);
         assert_eq!(replayed, masks(&d, 2));
-    }
-}
-
-/// Normal random numbers with the given spread.
-fn normal(shape: &[usize], std: f32, rng: &mut Rng) -> Tensor {
-    let n: usize = shape.iter().product();
-    Tensor::from_vec((0..n).map(|_| rng.normal() as f32 * std).collect(), shape)
-}
-
-/// GPT-2's starting values, as nanoGPT writes them: every Linear weight and both embedding
-/// tables normal with spread 0.02, every Linear bias 0, LayerNorm left at 1 and 0. The two
-/// projections that add into the residual stream in each block (attention's output and the
-/// MLP's second Linear) get spread 0.02 / √(2 · layers): each block adds two things to the
-/// stream, so with 2 · layers additions of independent numbers the stream's spread would grow
-/// like √(2 · layers), and this cancels it. With a tied head the token table is the head, so
-/// its spread 0.02 is what keeps the first scores small.
-pub fn gpt2_init(model: &Gpt, rng: &mut Rng) {
-    let resid = 0.02 / (2.0 * model.cfg.layers as f32).sqrt();
-    let set = |v: &Var, t: Tensor| v.set_value(t);
-    set(&model.tok.weight, normal(&model.tok.weight.shape(), 0.02, rng));
-    set(&model.pos, normal(&model.pos.shape(), 0.02, rng));
-    for b in &model.blocks {
-        for (lin, std) in [(&b.att.in_proj, 0.02), (&b.att.out_proj, resid), (&b.fc, 0.02), (&b.proj, resid)] {
-            set(&lin.weight, normal(&lin.weight.shape(), std, rng));
-            set(&lin.bias, Tensor::zeros(&lin.bias.shape()));
-        }
-    }
-    if let Some(h) = &model.head {
-        set(&h.weight, normal(&h.weight.shape(), 0.02, rng));
-        set(&h.bias, Tensor::zeros(&h.bias.shape()));
     }
 }

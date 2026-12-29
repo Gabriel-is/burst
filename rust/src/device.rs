@@ -83,10 +83,13 @@ impl Drop for OnGpu {
     }
 }
 
-/// Send matmuls with at least `min_work` multiply-adds to the GPU (0 = all of them).
-/// Err if there's no GPU; then nothing changes and everything stays on the CPU.
 /// A threshold is "all of them" (0) or "none of them" (`usize::MAX`). Anything in between makes
 /// the device depend on the shape, which makes the bits depend on the shape.
+///
+/// `1` counts as shape-dependent even though only an empty matmul has fewer than 1 multiply-add,
+/// so `use_gpu(1)` is refused where `use_gpu(0)` is allowed. Over-strict by one, and left that
+/// way: "0 means all" is the documented spelling, and a rule with no edge cases is easier to
+/// trust than one with a special case nobody needs.
 fn shape_dependent(min_work: usize) -> bool {
     min_work != 0 && min_work != usize::MAX
 }
@@ -102,8 +105,12 @@ fn threshold_complaint(min_work: usize) -> String {
     )
 }
 
+/// Send matmuls with at least `min_work` multiply-adds to the GPU (0 = all of them).
+/// Err if there's no GPU; then nothing changes and everything stays on the CPU.
+///
 /// A threshold other than "all of them" or "none of them" makes the device depend on the
-/// shape, which makes the bits depend on the shape. See [`crate::determinism`].
+/// shape, which makes the bits depend on the shape, so it is refused in deterministic mode.
+/// See [`crate::determinism`].
 ///
 /// Refused here *and* at the dispatch site in [`bmm`], because the two orders are both real:
 /// entering deterministic mode and then calling `use_gpu(100_000)` is caught here, and calling

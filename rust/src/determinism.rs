@@ -67,9 +67,13 @@ impl Digest {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x100_0000_01b3;
 
-    /// The same function as [`crate::trace::fnv64`], and literally so: there is one
-    /// implementation, in `trace`, because two copies of a hash is two chances to mistype a
-    /// constant.
+    /// The same function as [`crate::trace::fnv64`], and this one delegates to it outright.
+    ///
+    /// [`Digest::feed`] still has its own copy of the loop, because streaming a big tensor
+    /// through `fnv64` would mean building a byte buffer for it. That is two copies of four
+    /// lines, so a test pins the constants against `fnv64` and another checks that streaming
+    /// floats agrees with digesting the same bytes — which is the protection that actually
+    /// matters, since a mistyped constant is exactly what went wrong the first time.
     pub fn of_bytes(bytes: &[u8]) -> Digest {
         Digest(crate::trace::fnv64(bytes))
     }
