@@ -1226,9 +1226,12 @@ let _watch = hooks::watch("block.*", move |name, x| {
 ```
 
 ### Streamable, not one giant blob
-Frames are **length-prefixed and appended**, so a reader can walk the file without loading it and
-skip a frame it does not want; a writer never needs to know how long the run will be or seek back
-to fix a header; and **a run killed halfway leaves every finished frame readable.**
+Frames are **length-prefixed and appended**, so a writer never needs to know how long the run will
+be or seek back to fix a header, and **a run killed halfway leaves every finished frame readable.**
+The layout also *permits* a reader to walk the file without loading it and skip frames it does not
+want — but the only reader shipped here is `read(&[u8])`, which loads the lot. The format allows
+streaming; this module does not do it yet, and the earlier wording of this paragraph claimed
+otherwise.
 
 That last one is why each frame carries its own digest rather than the file carrying one. A
 whole-file digest would make a killed run lose everything, which for a recording meant to be

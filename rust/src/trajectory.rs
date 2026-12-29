@@ -14,7 +14,8 @@
 //!
 //! Frames are **length-prefixed and appended**, so:
 //!
-//! - a reader can walk the file without loading it, and can skip a frame it does not want,
+//! - a reader *could* walk the file without loading it and skip frames it does not want — the
+//!   layout permits that, though the only reader here is [`read`], which takes the whole slice,
 //! - a writer never has to know how long the run will be or seek back to fix a header,
 //! - a run killed halfway leaves a file whose complete frames are all still readable. The
 //!   truncated last frame is detected and reported, not guessed at.
@@ -328,11 +329,15 @@ pub fn read(bytes: &[u8]) -> Result<Reading, Error> {
         let len = len as usize;
         // `len` is a varint straight out of the file, so it can be anything up to u64::MAX.
         // `at + len + 8` overflowed in debug and wrapped *past* this guard in release, where the
-        // next line then indexed a slice at 18446744073709551612. Subtract instead of adding, so
-        // there is nothing to overflow. A single flipped bit in a real recording's length prefix
-        // reaches this — the prefix is read before its frame's digest can be checked — so this is
-        // ordinary bit-rot, not only a crafted file.
-        if len > bytes.len().saturating_sub(at).saturating_sub(8) {
+        // next line then indexed a slice at 18446744073709551612. So: subtract, never add.
+        //
+        // But `len > bytes.len().saturating_sub(at).saturating_sub(8)` was still wrong. With
+        // fewer than 8 bytes left the two saturating subtractions collapse to 0, so the guard
+        // became `len > 0` and a `len` of exactly **zero** went straight through — then
+        // `bytes[body_end..body_end + 8]` read past the end and panicked, in debug and release
+        // alike. Check the remainder against 8 first, so the subtraction cannot collapse.
+        let remaining = bytes.len() - at;
+        if remaining < 8 || len > remaining - 8 {
             return Ok(truncated(meta, frames, bytes.len() - frame_start));
         }
         let body_end = at + len;
@@ -346,29 +351,32 @@ pub fn read(bytes: &[u8]) -> Result<Reading, Error> {
         let mut p = at;
         let at_frame = frames.len();
         let bad = move |what: &'static str| Error::BadFrameBody { frame: at_frame, what };
-        let step = varint(bytes, &mut p).ok_or_else(|| bad("the step is missing"))?;
+        // Every number in the body is read from `bytes[..body_end]`, not from the whole file, so
+        // a varint cannot run on into the frame's digest or into the next frame. Without this the
+        // step, rank and dimensions could all read past the body.
+        let body = &bytes[..body_end];
+        let step = varint(body, &mut p).ok_or_else(|| bad("the step is missing"))?;
         // Tell the two failures apart properly. The previous version guarded on
         // `name_at < body_end`, which is true of every frame with a body, so the "runs past the
         // end" arm was dead and a truncated name always surfaced as BadUtf8 — exactly the
         // one-error-wearing-another's-code failure BadFrameBody exists to avoid.
         let mut probe = p;
-        let declared = varint(bytes, &mut probe).ok_or_else(|| bad("the name length is missing"))?;
-        if declared > (body_end.saturating_sub(probe)) as u64 {
+        let declared = varint(body, &mut probe).ok_or_else(|| bad("the name length is missing"))?;
+        if declared > (body_end - probe) as u64 {
             return Err(bad("the name runs past the end of the frame"));
         }
-        let name = string_within(bytes, &mut p, body_end)
-            .ok_or(Error::BadUtf8 { frame: at_frame })?;
-        let rank = varint(bytes, &mut p).ok_or_else(|| bad("the rank is missing"))? as usize;
+        let name = string_within(body, &mut p, body_end).ok_or(Error::BadUtf8 { frame: at_frame })?;
+        let rank = varint(body, &mut p).ok_or_else(|| bad("the rank is missing"))? as usize;
         // The rank comes out of the file. Each dimension is at least one byte, so a rank larger
         // than the bytes left cannot be real — and handing it to Vec::with_capacity would abort
         // the process with "capacity overflow" instead of returning the error this function
         // promises. A 38-byte file with rank = u64::MAX used to do exactly that.
-        if rank > body_end.saturating_sub(p) {
+        if rank > body_end - p {
             return Err(bad("the rank is larger than the bytes left in the frame"));
         }
         let mut shape = Vec::with_capacity(rank);
         for _ in 0..rank {
-            shape.push(varint(bytes, &mut p).ok_or_else(|| bad("a dimension is missing"))? as usize);
+            shape.push(varint(body, &mut p).ok_or_else(|| bad("a dimension is missing"))? as usize);
         }
         // Same for the element count: checked, and required to match the bytes actually left,
         // which also covers trailing rubbish inside a body that the writer could not produce.
@@ -376,7 +384,13 @@ pub fn read(bytes: &[u8]) -> Result<Reading, Error> {
             .iter()
             .try_fold(1usize, |acc, d| acc.checked_mul(*d))
             .ok_or_else(|| bad("the dimensions multiply to more than can exist"))?;
-        if n.checked_mul(4) != Some(body_end.saturating_sub(p)) {
+        // A zero dimension used to walk straight through this: any dim of 0 makes n == 0, and
+        // n * 4 == 0 matched a body with no values left, so a forged frame declaring [0, 5] was
+        // accepted as valid with a nonsense shape. A recorded tensor always has numbers in it.
+        if shape.iter().any(|d| *d == 0) {
+            return Err(bad("a dimension is zero, so the frame holds no numbers"));
+        }
+        if n.checked_mul(4) != Some(body_end - p) {
             return Err(bad("the shape does not account for exactly the bytes in the frame"));
         }
         let mut values = Vec::with_capacity(n);
@@ -384,6 +398,7 @@ pub fn read(bytes: &[u8]) -> Result<Reading, Error> {
             values.push(f32::from_le_bytes(bytes[p..p + 4].try_into().expect("4 bytes")));
             p += 4;
         }
+        // Guaranteed by the check above, now that nothing can read past body_end.
         debug_assert_eq!(p, body_end);
         frames.push(Frame { step, name, values: Tensor::from_vec(values, &shape) });
         at = body_end + 8;
@@ -652,6 +667,62 @@ mod tests {
         put_varint(&mut b, 1 << 60);
         b.extend_from_slice(&[0u8; 8]);
         assert!(read(&b).expect("header fine").problem.is_some());
+
+        // And ZERO, which the first fix missed. With fewer than 8 bytes left the two saturating
+        // subtractions in the old guard collapsed to 0, so the test became `len > 0` and a length
+        // of exactly zero went through — then the digest read past the end and panicked, in debug
+        // and release alike. Both of the tests above used huge lengths; neither used zero.
+        for tail in 0..8usize {
+            let mut b = bare_header();
+            put_varint(&mut b, 0);
+            b.extend_from_slice(&vec![0u8; tail]);
+            let got = read(&b).expect("the header is fine");
+            assert!(
+                matches!(got.problem, Some(Error::TruncatedTail { .. })),
+                "a zero length with a {tail}-byte tail gave {:?}",
+                got.problem
+            );
+        }
+    }
+
+    #[test]
+    fn no_frame_length_at_all_can_make_the_reader_panic() {
+        // Two fixes in a row missed a case the one before had not thought of (first the overflow,
+        // then zero). So: sweep every length the prefix can encode in one byte against every tail
+        // length that fits, and require an answer rather than a crash. A brute force is the only
+        // honest way to stop claiming "all of them" a third time.
+        for len in 0u64..=130 {
+            for tail in 0..20usize {
+                let mut b = bare_header();
+                put_varint(&mut b, len);
+                b.extend_from_slice(&vec![0xABu8; tail]);
+                // The only requirement is that it answers. Which answer depends on the bytes.
+                let _ = read(&b);
+            }
+        }
+    }
+
+    #[test]
+    fn a_zero_dimension_is_refused() {
+        // Any dim of 0 makes the element count 0, and 0 * 4 == 0 matched a body with no values
+        // left — so a forged frame declaring [0, 5] was accepted as valid, carrying a nonsense
+        // shape. The "exactly the bytes" check was not as exhaustive as it read.
+        let mut body = Vec::new();
+        put_varint(&mut body, 0);
+        put_string(&mut body, "t");
+        put_varint(&mut body, 2);
+        put_varint(&mut body, 0);
+        put_varint(&mut body, 5);
+        let mut frame = Vec::new();
+        put_varint(&mut frame, body.len() as u64);
+        frame.extend_from_slice(&body);
+        frame.extend_from_slice(&fnv64(&frame).to_le_bytes());
+        let mut b = bare_header();
+        b.extend_from_slice(&frame);
+        match read(&b) {
+            Err(Error::BadFrameBody { what, .. }) => assert!(what.contains("zero"), "{what}"),
+            other => panic!("a shape of [0, 5] gave {other:?}"),
+        }
     }
 
     #[test]
@@ -742,4 +813,5 @@ mod tests {
         assert_eq!(null.bytes() as usize, mem.as_memory().expect("memory").len());
     }
 }
+
 
