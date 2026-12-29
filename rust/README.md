@@ -31,6 +31,7 @@ cargo run --release --example grok -- 23 0.5 1000 --trace runs   # appendix: the
 cargo run --release --example determinism     # determinism: the audit and what the mode costs (instant)
 cargo run --release --example snapshot        # snapshot: resume bit-identically, then branch (a few seconds)
 cargo run --release --example hooks           # taps: what they cost, reading, steering (a few seconds)
+cargo run --release --example inspect         # stats, histograms, a snapshot diff, an SVG (instant)
 cargo run --release --example trajectory      # trajectory: cost, what it records, a killed run
 ```
 
@@ -1472,6 +1473,58 @@ The picture is not the point; that the intermediate states are a file is.
 A test checks the recorded frames against what the live model computed, because a recording
 nobody compared against the model is a file rather than a measurement — and another checks that
 recording does not change what the model computes, for the same reason the taps have one.
+
+## Seeing it: stats, histograms, diffs and a chart
+Whatever makes the rest of this legible. **Text first, a static image second, and no web app** —
+a number you can paste into a commit message or an assertion is worth more than a picture you have
+to be looking at, so the picture is the last section of the example and the only part needing a
+viewer.
+
+```
+cargo run --release --example inspect     # all five, on a real model
+cargo test --release inspect              # 20 tests
+```
+
+| | |
+|---|---|
+| `Stats` | range, mean, std, rms — and **how many of the numbers are not numbers**. A NaN in a gradient is the commonest way a run quietly stops meaning anything, so the NaN and infinity counts come *first* on the summary line rather than two calls away, and `suspicious()` also flags an all-zero tensor. |
+| `histogram` | ASCII bars. A distribution going flat or bimodal is invisible in a mean. |
+| `sparkline` | a sequence in one line. A non-finite point shows as `?` rather than being interpolated away. |
+| `diff` | what moved between two snapshots, biggest mover first. |
+| `line_svg` | a chart, as text, with no dependency — SVG is a file format you can write with `format!`. The path breaks at a non-finite point, so a gap in the data is a gap in the line. |
+
+### What writing the example changed
+Two things only showed up once it ran against a real model rather than a unit test, which is why
+the example exists at all and not just the tests:
+
+**An unfiltered diff buries the question you asked.** AdamW keeps two tensors per parameter, so
+`opt.m.*` and `opt.v.*` both outnumber the weights and move further than they do. A diff of a whole
+run reported 120 changed tensors, of which only 40 were model parameters — the answer to "which
+parameters did this continuation touch" was there, under eighty rows of optimizer state. Hence
+`Diff::only("model.param")`.
+
+**A changed scalar is a change, not an incomparability.** The first version lumped "the learning
+rate went from 0.003 to 0.005" in with "these two entries have different shapes" and reported both
+as *could not be compared*. For a dial experiment the learning rate is the most interesting line in
+the diff. Scalars that moved are now reported with their before and after, and `mismatched` means
+only what it says.
+
+### What it shows on a 3-layer GPT
+The residual stream grows as it goes, then `ln_f` flattens it — straight from the example's first
+table, rms per tap:
+
+| embed | block.0.out | block.1.out | block.2.out | final_norm |
+|---|---|---|---|---|
+| 1.41 | 2.37 | 6.62 | 12.06 | **0.97** |
+
+Each block adds to the stream, so the stream gets bigger; the final LayerNorm puts it back to
+roughly unit size, which is what makes the logits comparable. That is also the quantitative version
+of the finding in the taps section above — that a *uniform* direction added just before `ln_f` moves
+the loss by exactly zero.
+
+And filtered to the parameters, two branches of one origin differing only in learning rate moved
+them by 1.9e-3 and 1.7e-2 — about ten times apart, for a ten-times learning rate. Which is the
+reassuring kind of result: the tool agrees with the arithmetic.
 
 ## Surgical tweaking: taps and hooks
 A **tap** is a named point in a computation. The model calls it at each one and carries on with
