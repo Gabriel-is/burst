@@ -77,8 +77,12 @@
 //! | An optimizer put onto the wrong weights | `ParamsMoved`, with both digests |
 //!
 //! The digest covers the whole file and is checked **before** any length prefix inside it is
-//! believed, so a corrupt file cannot send the reader somewhere strange on the way to finding
-//! out it is corrupt. A failed restore also leaves the subject untouched: everything is read and
+//! believed, so an *accidentally* corrupt file cannot send the reader somewhere strange on the
+//! way to finding out it is corrupt. It is a checksum and not a signature: FNV-1a is trivial to
+//! forge, so a deliberately crafted file can carry a correct digest. The reader therefore does
+//! not treat the digest as permission to trust the contents — dimensions are multiplied with
+//! `checked_mul`, counts are not pre-allocated for, and a shape that cannot exist is an error
+//! rather than an overflow. A failed restore also leaves the subject untouched: everything is read and
 //! checked before anything is written, because a model half-restored is worse than one not
 //! restored — it still runs.
 
@@ -116,6 +120,8 @@ pub enum Error {
     WrongCount { what: &'static str, wanted: usize, found: usize },
     /// An optimizer is being restored onto weights that are not the ones it was saved beside.
     ParamsMoved { stored: u64, found: u64 },
+    /// A shape whose dimensions multiply to more than can exist.
+    ImpossibleShape { name: String, shape: Vec<usize> },
 }
 
 impl fmt::Display for Error {
@@ -158,6 +164,11 @@ impl fmt::Display for Error {
                 f,
                 "snapshot has {found} {what}, the thing being restored has {wanted}. \
                  This is a snapshot of a different model"
+            ),
+            Error::ImpossibleShape { name, shape } => write!(
+                f,
+                "snapshot entry {name:?} claims shape {shape:?}, whose dimensions multiply to more \
+                 than a usize can hold. The file is corrupt or was not written by burst"
             ),
             Error::ParamsMoved { stored, found } => write!(
                 f,
@@ -210,17 +221,32 @@ impl Value {
 /// A model's state as data: named entries plus free-form metadata.
 ///
 /// Cheap to clone, which is what makes branching cheap: an origin is cloned, not re-read.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
+    /// The version this one was read from, or [`VERSION`] for one built in memory. `describe`
+    /// reports this rather than the build's constant: in a self-describing format, every line of
+    /// the description should come from the thing being described.
+    version: u32,
     meta: BTreeMap<String, String>,
     /// In insertion order, because the order parameters were written in is the order they are
     /// restored in, and a stable order is what makes the digest stable.
     entries: Vec<(String, Value)>,
 }
 
+impl Default for Snapshot {
+    fn default() -> Snapshot {
+        Snapshot { version: VERSION, meta: BTreeMap::new(), entries: Vec::new() }
+    }
+}
+
 impl Snapshot {
     pub fn new() -> Snapshot {
         Snapshot::default()
+    }
+
+    /// The format version this snapshot was read from.
+    pub fn version(&self) -> u32 {
+        self.version
     }
 
     // ---------- putting things in ----------
@@ -336,7 +362,8 @@ impl Snapshot {
     /// text a person can read.
     pub fn describe(&self) -> String {
         let mut s = format!(
-            "burst snapshot, format version {VERSION}: {} entries, {} numbers, {} bytes\n",
+            "burst snapshot, format version {}: {} entries, {} numbers, {} bytes\n",
+            self.version,
             self.entries.len(),
             self.numbers(),
             self.to_bytes().len()
@@ -459,8 +486,15 @@ impl Snapshot {
                     for _ in 0..rank {
                         shape.push(r.varint()? as usize);
                     }
-                    let n: usize = shape.iter().product();
-                    // Do not trust the count enough to pre-allocate for it: a corrupt (but
+                    // The dimensions come out of the file, so the product is checked rather than
+                    // computed: `[u32::MAX, u32::MAX]` would otherwise panic on overflow in a
+                    // debug build and wrap to 0 in release, accepting an empty tensor carrying a
+                    // nonsense shape.
+                    let n = shape
+                        .iter()
+                        .try_fold(1usize, |acc, d| acc.checked_mul(*d))
+                        .ok_or_else(|| Error::ImpossibleShape { name: name.clone(), shape: shape.clone() })?;
+                    // Do not trust the count enough to pre-allocate for it either: a corrupt (but
                     // correctly digested) file should not be able to ask for all the memory.
                     let mut data = Vec::new();
                     for _ in 0..n {
@@ -480,7 +514,7 @@ impl Snapshot {
             entries.push((name, value));
         }
 
-        Ok(Snapshot { meta, entries })
+        Ok(Snapshot { version, meta, entries })
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
@@ -641,6 +675,11 @@ impl Snapshotable for crate::gpt::Gpt {
             }
         }
         get_params(from, &key(prefix, "param"), &self.parameters())?;
+        // All three dropout entries, not two. An earlier version wrote `dropout.p` and never read
+        // it back, so a restore into a model with a different rate succeeded and carried on at the
+        // wrong one — silently, with no shape or count mismatch to catch it. Exactly the failure
+        // this module's own doc says it exists to prevent.
+        self.drop.p = from.f32(&key(prefix, "dropout.p"))?;
         self.drop.set_rng_state(from.u64(&key(prefix, "dropout.rng"))?);
         self.drop.set_training(from.u64(&key(prefix, "dropout.training"))? != 0);
         Ok(())

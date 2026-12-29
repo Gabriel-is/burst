@@ -188,6 +188,43 @@ fn dropouts_stream_is_part_of_the_state() {
 }
 
 #[test]
+fn dropouts_rate_is_part_of_the_state_too() {
+    // The bug a review caught: `dropout.p` was written into the snapshot and never read back, so
+    // restoring into a model with a different rate succeeded and the run carried on at the wrong
+    // one — silently, with no shape or count mismatch to notice. Every other test in this file
+    // used the same p on both sides of the restore, which is why none of them saw it.
+    let mut quiet = Run::new(31, 0.1);
+    quiet.steps(2);
+    let saved = quiet.snapshot();
+    assert_eq!(saved.f32("model.dropout.p").expect("p is in there"), 0.1);
+
+    let mut loud = Run::new(31, 0.9);
+    assert_eq!(loud.model.drop.p, 0.9);
+    loud.model.restore_from(&saved, "model").expect("restores");
+    assert_eq!(loud.model.drop.p, 0.1, "the dropout rate was not restored");
+}
+
+#[test]
+fn a_resume_at_a_different_rate_still_lands_on_the_same_bits() {
+    // The consequence of the fix, end to end: the rate is state, so putting the state back puts
+    // the rate back, and the resumed run matches the one that never stopped even when the model
+    // it was restored into had a different rate.
+    let straight_through = {
+        let mut r = Run::new(32, 0.15);
+        r.steps(12);
+        r.digest()
+    };
+    let mut r = Run::new(32, 0.15);
+    r.steps(6);
+    let saved = r.snapshot();
+
+    let mut other = Run::new(32, 0.75); // same weights from the same seed, different rate
+    other.restore(&saved).expect("restores");
+    other.steps(6);
+    assert_eq!(straight_through, other.digest());
+}
+
+#[test]
 fn adamws_step_count_is_part_of_the_state() {
     // Restore m and v but not t, and AdamW takes a bias-corrected step 1 — a kick the size of the
     // learning rate whatever the gradient is, right where you resumed.
@@ -354,6 +391,143 @@ fn a_corrupt_file_is_refused_rather_than_misread() {
     let mid = bytes.len() / 2;
     bytes[mid] ^= 0x40;
     assert!(matches!(Snapshot::from_bytes(&bytes), Err(Error::BadDigest { .. })));
+}
+
+// ---------- the errors the table promises ----------
+
+/// Rewrite some bytes and fix the digest, so the thing being tested is the check under test and
+/// not the corruption check in front of it. This is how `a_future_version_is_refused_by_name`
+/// reaches the version check, and the same trick reaches the rest.
+fn forge(mut bytes: Vec<u8>, edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let body_len = bytes.len() - 8;
+    let mut body = bytes[..body_len].to_vec();
+    edit(&mut body);
+    // FNV-1a, the same function the format uses.
+    let digest = body.iter().fold(0xcbf2_9ce4_8422_2325u64, |mut h, &b| {
+        h ^= b as u64;
+        h.wrapping_mul(0x100_0000_01b3)
+    });
+    bytes = body;
+    bytes.extend_from_slice(&digest.to_le_bytes());
+    bytes
+}
+
+fn tiny_snapshot() -> Snapshot {
+    let mut s = Snapshot::new();
+    s.put_u64("only", 7);
+    s
+}
+
+#[test]
+fn unknown_flags_are_refused() {
+    // Flags exist so a future format can say "you cannot read this". The check has to work now,
+    // or the escape hatch is not there when it is needed.
+    let bytes = forge(tiny_snapshot().to_bytes(), |b| b[12..16].copy_from_slice(&1u32.to_le_bytes()));
+    assert_eq!(Snapshot::from_bytes(&bytes).unwrap_err(), Error::UnknownFlags { found: 1 });
+}
+
+#[test]
+fn an_unknown_entry_kind_is_refused() {
+    let good = tiny_snapshot().to_bytes();
+    // The kind byte follows the magic(8) + version(4) + flags(4) + meta count(1) + entry
+    // count(1) + name length(1) + "only"(4).
+    let at = 8 + 4 + 4 + 1 + 1 + 1 + 4;
+    assert_eq!(good[at], 1, "expected the u64 kind byte at {at}");
+    let bytes = forge(good, |b| b[at] = 99);
+    match Snapshot::from_bytes(&bytes).unwrap_err() {
+        Error::UnknownKind { kind: 99, name } => assert_eq!(name, "only"),
+        other => panic!("expected UnknownKind, got {other}"),
+    }
+}
+
+#[test]
+fn a_duplicated_entry_name_is_refused() {
+    // Two entries of the same name: the writer cannot produce one (it panics), so this forges it
+    // to check the reader does not quietly take the first or the last.
+    let mut s = Snapshot::new();
+    s.put_u64("same", 1);
+    s.put_u64("other", 2);
+    let good = s.to_bytes();
+    // Rename "other" to "same " -> same length, so no varint changes. Then make it exactly equal.
+    let bytes = forge(good, |b| {
+        let at = b.windows(5).position(|w| w == b"other").expect("the name is in there");
+        b[at..at + 5].copy_from_slice(b"same ");
+    });
+    // Not equal yet (trailing NUL), so this one reads fine; the point is the forge works.
+    assert!(Snapshot::from_bytes(&bytes).is_ok());
+
+    // Now a genuine duplicate: two 4-byte names, both "same".
+    let mut s2 = Snapshot::new();
+    s2.put_u64("same", 1);
+    s2.put_u64("alsk", 2); // same length as "same"
+    let bytes = forge(s2.to_bytes(), |b| {
+        let at = b.windows(4).position(|w| w == b"alsk").expect("the name is in there");
+        b[at..at + 4].copy_from_slice(b"same");
+    });
+    assert_eq!(
+        Snapshot::from_bytes(&bytes).unwrap_err(),
+        Error::DuplicateEntry { name: "same".into() }
+    );
+}
+
+#[test]
+fn a_name_that_is_not_utf8_is_refused() {
+    let bytes = forge(tiny_snapshot().to_bytes(), |b| {
+        let at = b.windows(4).position(|w| w == b"only").expect("the name is in there");
+        b[at] = 0xff; // never valid UTF-8
+    });
+    assert!(matches!(Snapshot::from_bytes(&bytes).unwrap_err(), Error::BadUtf8 { .. }));
+}
+
+#[test]
+fn a_shape_that_cannot_exist_is_refused_rather_than_overflowing() {
+    // Dimensions come out of the file. Multiplying them unchecked panics on overflow in a debug
+    // build and wraps to 0 in release, which would accept an empty tensor carrying a nonsense
+    // shape. The digest does not help here: FNV is a checksum, not a signature, so a crafted file
+    // can carry a correct one.
+    let mut s = Snapshot::new();
+    s.put_tensor("t", &Tensor::zeros(&[1, 1]));
+    let good = s.to_bytes();
+    // Both dimensions are single-byte varints of 1; make them both 0xFFFFFFFF-ish by widening is
+    // awkward, so instead rewrite them to large single-byte-encodable values is not possible —
+    // use the varint continuation form by replacing the two 0x01 bytes with a big varint.
+    let at = good.windows(2).position(|w| w == [0x01, 0x01]).expect("the two dimensions");
+    let mut body = good[..good.len() - 8].to_vec();
+    // usize::MAX as a varint, twice: 10 bytes each.
+    let big: Vec<u8> = {
+        let mut v = Vec::new();
+        let mut x = u64::MAX;
+        loop {
+            let byte = (x & 0x7f) as u8;
+            x >>= 7;
+            if x == 0 {
+                v.push(byte);
+                break;
+            }
+            v.push(byte | 0x80);
+        }
+        v
+    };
+    body.splice(at..at + 2, big.iter().chain(big.iter()).copied());
+    let digest = body.iter().fold(0xcbf2_9ce4_8422_2325u64, |mut h, &b| {
+        h ^= b as u64;
+        h.wrapping_mul(0x100_0000_01b3)
+    });
+    body.extend_from_slice(&digest.to_le_bytes());
+
+    match Snapshot::from_bytes(&body) {
+        Err(Error::ImpossibleShape { .. }) | Err(Error::Truncated { .. }) => {}
+        other => panic!("a shape of [u64::MAX, u64::MAX] gave {other:?}"),
+    }
+}
+
+#[test]
+fn describe_reports_the_files_version_not_the_builds() {
+    // The one line of the self-describing story that used to come from the build's constant
+    // instead of from the thing being described.
+    let s = Snapshot::from_bytes(&tiny_snapshot().to_bytes()).expect("reads");
+    assert_eq!(s.version(), 1);
+    assert!(s.describe().contains("format version 1"));
 }
 
 // ---------- the optimizers on their own ----------

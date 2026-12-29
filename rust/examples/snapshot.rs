@@ -136,8 +136,11 @@ fn main() {
         origin.digest(),
         if all_same_origin { "yes" } else { "NO" }
     );
-    let losses: Vec<f32> = results.iter().map(|(_, _, l)| *l).collect();
-    let distinct = losses.windows(2).filter(|w| w[0] != w[1]).count() + 1;
+    // Count distinct values, not adjacent changes: [a, b, a] is two outcomes, not three.
+    let mut losses: Vec<u32> = results.iter().map(|(_, _, l)| l.to_bits()).collect();
+    losses.sort_unstable();
+    losses.dedup();
+    let distinct = losses.len();
     println!("   Distinct outcomes: {distinct} of {branches}. The dial did something.");
     if !all_same_origin {
         std::process::exit(1);
@@ -146,7 +149,9 @@ fn main() {
 
     // ---------- 3. read it back ----------
     println!("3. On disk");
-    let dir = std::env::temp_dir().join("burst-snapshot-example");
+    // The PID in the name, as tests/snapshot.rs does: two runs at once must not clash, and on a
+    // shared machine a fixed path under /tmp can be pre-created by somebody else.
+    let dir = std::env::temp_dir().join(format!("burst-snapshot-example-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join("origin.burst");
     origin.save(&path).expect("writes");

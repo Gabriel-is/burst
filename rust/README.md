@@ -1339,10 +1339,15 @@ error that names the problem:
 | An entry of the wrong shape or kind | `WrongShape` / `WrongKind`, with both |
 | A model of a different size | `WrongCount` naming the thing that differs, e.g. "snapshot has 32 width, the model has 64" — caught by the config before any shape check, so the message is about the model and not about entry 17 |
 | An optimizer put onto the wrong weights | `ParamsMoved`, with both digests |
+| A shape whose dimensions cannot multiply | `ImpossibleShape`, with the shape |
 
 The digest covers the whole file and is checked before any length prefix inside it is believed,
-so a corrupt file cannot send the reader somewhere strange on the way to finding out it is
-corrupt. A failed restore also leaves the subject untouched: everything is read and checked
+so an accidentally corrupt file cannot send the reader somewhere strange on the way to finding
+out it is corrupt. It is a **checksum, not a signature** — FNV-1a is trivial to forge — so the
+reader does not treat a correct digest as permission to trust the contents: dimensions are
+multiplied with `checked_mul`, counts are not pre-allocated for, and a shape that cannot exist is
+an error rather than an overflow. There is a test that feeds it a crafted file whose shape is
+`[u64::MAX, u64::MAX]` with a valid digest. A failed restore also leaves the subject untouched: everything is read and checked
 before anything is written, because a model half-restored is worse than one not restored — it
 still runs.
 
