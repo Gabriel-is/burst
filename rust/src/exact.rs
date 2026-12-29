@@ -56,11 +56,23 @@ pub fn pow_mod(mut base: u64, mut exp: u64, p: u64) -> u64 {
 /// Split off one a: a · a^(p-2) ≡ 1, so a^(p-2) is the inverse.
 pub fn inv_mod(a: u64, p: u64) -> Option<u64> {
     // `a % p == 0` used to divide by zero here, which stopped a nonsense modulus at the first
-    // line. `is_multiple_of(0)` is defined as `self == 0`, so the guard stopped being total:
-    // inv_mod(a, 0) now falls through and underflows at `p - 2`. It is not silent in release
-    // either — it still panics, one frame later inside pow_mod's `1 % p` — but a named assertion
-    // here beats a modulo-by-zero there. A modulus of 0 has no residues and 1 has only 0, so
-    // neither has a multiplicative inverse to find.
+    // line. `is_multiple_of(0)` is defined as `self == 0`, so the guard stopped being total.
+    // This is the one place the clippy cleanup is NOT semantics-preserving, so spell out all of
+    // it rather than just the common path (an earlier version of this comment covered only
+    // `a != 0`, and review was right to call that incomplete):
+    //
+    //   inv_mod(a, 0), a != 0 — `false`, so it falls through and underflows at `p - 2`. Not
+    //       silent in release: it still panics, one frame later inside pow_mod's `1 % p`.
+    //   inv_mod(0, 0)         — `0.is_multiple_of(0)` is TRUE, so this now returns None where
+    //       the old `0 % 0` panicked. A behaviour change on a pub fn, in release, verified by
+    //       running it. Returning None is defensible (0 has no inverse mod anything), but it is
+    //       a change, not a no-op.
+    //   inv_mod(a, 1)         — returned None before and still does in release; the debug_assert
+    //       below now aborts debug builds on it. 1 was a defined, non-panicking input.
+    //
+    // A modulus of 0 has no residues and 1 has only 0, so neither has an inverse to find, and no
+    // in-tree caller can reach either: ModTensor::from_vec asserts is_prime(p), which is false
+    // for 0 and 1. The assertion is a guard on an unreachable input, not a fix for a live bug.
     debug_assert!(p > 1, "inv_mod needs a modulus greater than 1, got {p}");
     if a.is_multiple_of(p) {
         None

@@ -4,7 +4,16 @@
 # clearly written in — lesson tables, long explanatory comments and dense argument lists that
 # read better on one line.
 #
+# MEASURE IT AGAINST f307ee2, the commit before this file existed. That is the point: the figures
+# describe how the code was written, which is the only thing that can justify a width. Run the
+# same command on any later commit and you get p99 = 100, because rustfmt has since rewrapped
+# everything to fit the width chosen here — a number that agrees with whatever you picked is not
+# evidence for having picked it. A reviewer hit exactly this and read the 100 as proof the
+# justification was wrong.
+#
 # Reproduce the measurement:
+#   git worktree add /tmp/burst-width f307ee2 && cd /tmp/burst-width/rust
 #   cat src/*.rs tests/*.rs examples/*.rs | awk '{print length}' | sort -n \
 #     | awk '{a[NR]=$1} END {print "p50="a[int(NR*0.5)]" p90="a[int(NR*0.9)]" p99="a[int(NR*0.99)]}'
+#   # -> n=16875 p50=35 p90=92 p99=117
 max_width = 120

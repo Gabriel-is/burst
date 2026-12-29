@@ -82,7 +82,12 @@ fn fast_erfc_is_within_its_stated_error() {
 // f32 — `0.841_344_8_f32` for the first one.
 //
 // To be exact about why that is declined, because an earlier version of this comment was not:
-// clippy's rewrite does NOT change a single bit. I checked all four. It is kept verbatim for
+// clippy's rewrite does NOT change a single bit. All 14 flagged literals across both attributes
+// were checked, by removing the attributes, reading clippy's own suggested replacement out of its
+// JSON output and comparing to_bits() of each pair: 14 of 14 identical. (An earlier version of
+// this comment said "I checked all four" — four was what had actually been checked at the time,
+// and the sentence before it generalised to every literal. It holds, but it was not measured
+// when it was written.) It is kept verbatim for
 // PROVENANCE, not precision — `0.8413447460685429` is recognisably what PyTorch printed, and
 // `0.841_344_8` is recognisably something a tool decided. In a teaching repo a fixture should
 // look like a fixture, so the reader can see where the number came from.
