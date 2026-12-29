@@ -1215,7 +1215,7 @@ file.
 
 ```
 cargo run --release --example trajectory    # cost, what it records, and a killed run
-cargo test --release --test trajectory      # 6 integration tests, 13 unit
+cargo test --release --test trajectory      # 6 integration tests, 17 unit
 ```
 
 ```rust
@@ -1245,12 +1245,18 @@ recording:
 The frame that was not finished is **reported**, not guessed at, and the ones before it are
 returned and correct.
 
-Because the frame digest is unkeyed, anyone writing a file can match it — so the rank and the
-element count arrive as hostile input, not merely damaged input. Both are bounds-checked against
-the bytes actually in the frame before anything is allocated. A review found that they were not:
-a **38-byte** crafted file with `rank = u64::MAX` aborted the process with "capacity overflow"
-rather than returning the error this module's whole contract is built on. There is a test for
-that file now, and for a shape that does not account for exactly the bytes in its frame.
+**Every length in the file is bounds-checked, and all of them were not.** Two review rounds found
+four places where a number read out of the file was trusted: the rank and the element count went
+to `Vec::with_capacity` unchecked (a 38-byte file with `rank = u64::MAX` aborted the process with
+"capacity overflow"), and the frame length prefix and the name length were added to an offset
+before being compared, which overflowed in debug and **wrapped past the guard** in release, where
+the next line indexed a slice at 18446744073709551612.
+
+The frame length prefix is the one that matters most: it is read *before* its frame's digest can
+be checked, so a single flipped bit in a real recording reaches it. That is ordinary bit-rot, not
+only a crafted file — and the module's entire contract is that damage is *reported*. All four now
+subtract rather than add, so there is nothing to overflow, and each has a test. The frame digest
+is FNV-1a and unkeyed, so it tells you a file is damaged; it does not let you trust one.
 
 ```text
 magic     8 bytes   "BURSTTRJ"

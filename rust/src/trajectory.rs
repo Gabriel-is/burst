@@ -326,8 +326,13 @@ pub fn read(bytes: &[u8]) -> Result<Reading, Error> {
             return Ok(truncated(meta, frames, bytes.len() - frame_start));
         };
         let len = len as usize;
-        // body, then the 8-byte digest
-        if bytes.len() < at + len + 8 {
+        // `len` is a varint straight out of the file, so it can be anything up to u64::MAX.
+        // `at + len + 8` overflowed in debug and wrapped *past* this guard in release, where the
+        // next line then indexed a slice at 18446744073709551612. Subtract instead of adding, so
+        // there is nothing to overflow. A single flipped bit in a real recording's length prefix
+        // reaches this — the prefix is read before its frame's digest can be checked — so this is
+        // ordinary bit-rot, not only a crafted file.
+        if len > bytes.len().saturating_sub(at).saturating_sub(8) {
             return Ok(truncated(meta, frames, bytes.len() - frame_start));
         }
         let body_end = at + len;
@@ -342,14 +347,17 @@ pub fn read(bytes: &[u8]) -> Result<Reading, Error> {
         let at_frame = frames.len();
         let bad = move |what: &'static str| Error::BadFrameBody { frame: at_frame, what };
         let step = varint(bytes, &mut p).ok_or_else(|| bad("the step is missing"))?;
-        let name_at = p;
-        let name = match string(bytes, &mut p) {
-            Some(n) => n,
-            // Tell the two apart: a length that ran off the end of the frame, and bytes that
-            // are not UTF-8.
-            None if name_at < body_end => return Err(Error::BadUtf8 { frame: at_frame }),
-            None => return Err(bad("the name runs past the end of the frame")),
-        };
+        // Tell the two failures apart properly. The previous version guarded on
+        // `name_at < body_end`, which is true of every frame with a body, so the "runs past the
+        // end" arm was dead and a truncated name always surfaced as BadUtf8 — exactly the
+        // one-error-wearing-another's-code failure BadFrameBody exists to avoid.
+        let mut probe = p;
+        let declared = varint(bytes, &mut probe).ok_or_else(|| bad("the name length is missing"))?;
+        if declared > (body_end.saturating_sub(probe)) as u64 {
+            return Err(bad("the name runs past the end of the frame"));
+        }
+        let name = string_within(bytes, &mut p, body_end)
+            .ok_or(Error::BadUtf8 { frame: at_frame })?;
         let rank = varint(bytes, &mut p).ok_or_else(|| bad("the rank is missing"))? as usize;
         // The rank comes out of the file. Each dimension is at least one byte, so a rank larger
         // than the bytes left cannot be real — and handing it to Vec::with_capacity would abort
@@ -415,14 +423,24 @@ fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
     }
 }
 
-fn string(bytes: &[u8], at: &mut usize) -> Option<String> {
+/// A length-prefixed string, refusing a length that runs past `limit`.
+///
+/// `limit` is the end of the structure the string belongs to — the end of a frame, not the end of
+/// the file — so a name cannot be decoded out of the bytes of a following frame. And the check
+/// subtracts rather than adding: `*at + n` overflowed in debug and wrapped past the guard in
+/// release, where the slice index then panicked.
+fn string_within(bytes: &[u8], at: &mut usize, limit: usize) -> Option<String> {
     let n = varint(bytes, at)? as usize;
-    if bytes.len() < *at + n {
+    if n > limit.min(bytes.len()).saturating_sub(*at) {
         return None;
     }
     let s = String::from_utf8(bytes[*at..*at + n].to_vec()).ok()?;
     *at += n;
     Some(s)
+}
+
+fn string(bytes: &[u8], at: &mut usize) -> Option<String> {
+    string_within(bytes, at, bytes.len())
 }
 
 #[cfg(test)]
@@ -507,17 +525,28 @@ mod tests {
     }
 
     #[test]
-    fn corrupting_the_first_frame_loses_only_that_frame_onward() {
-        // The other direction: a frame's digest covers that frame, so damage early in the file
-        // does not make the later frames unreadable — it stops the read at the damage, which is
-        // the most a one-pass format can do without an index.
+    fn corrupting_a_middle_frame_keeps_the_ones_before_it() {
+        // A frame's digest covers that frame alone, so damage in the middle of the file does not
+        // make the earlier frames unreadable — the read stops at the damage, which is the most a
+        // one-pass format can do without an index. (This test was named "the first frame" and
+        // asserted only that *some* frame was bad, so it passed whichever one the byte hit — the
+        // same assumption the test above it exists to correct.)
         let mut bytes = sample();
         // The header is magic(8) + version(4) + flags(4) + meta; the first frame starts after it.
         // Flipping a byte in the first frame's numbers is enough.
         let at = bytes.len() - 60;
         bytes[at] ^= 1;
         let got = read(&bytes).expect("the header is fine");
-        assert!(matches!(got.problem, Some(Error::BadFrame { .. })), "{:?}", got.problem);
+        // Assert WHICH frame, not just that some frame was bad. The test above this one exists
+        // because an earlier version assumed where a byte landed; this one was making the same
+        // assumption one line later.
+        match got.problem {
+            Some(Error::BadFrame { frame, .. }) => {
+                assert_eq!(frame, got.frames.len(), "the reported frame is the first bad one");
+                assert_eq!(frame, 1, "byte len-60 lands in the second frame of this sample");
+            }
+            other => panic!("expected BadFrame, got {other:?}"),
+        }
     }
 
     #[test]
@@ -597,6 +626,94 @@ mod tests {
         assert!(matches!(read(&forged_frame(&big)), Err(Error::BadFrameBody { .. })));
     }
 
+    fn bare_header() -> Vec<u8> {
+        let mut h = Vec::new();
+        h.extend_from_slice(MAGIC);
+        h.extend_from_slice(&VERSION.to_le_bytes());
+        h.extend_from_slice(&0u32.to_le_bytes());
+        put_varint(&mut h, 0); // no metadata
+        h
+    }
+
+    #[test]
+    fn a_crafted_frame_length_is_reported_not_a_panic() {
+        // The frame length prefix is read BEFORE its frame's digest can be checked, so a single
+        // flipped bit in a real recording reaches this — it is ordinary bit-rot, not only a
+        // crafted file. `at + len + 8` overflowed in debug and wrapped past the guard in release,
+        // where the next line indexed a slice at 18446744073709551612.
+        let mut b = bare_header();
+        put_varint(&mut b, u64::MAX);
+        b.extend_from_slice(&[0u8; 8]);
+        let got = read(&b).expect("the header is fine");
+        assert!(matches!(got.problem, Some(Error::TruncatedTail { .. })), "{:?}", got.problem);
+
+        // And a large-but-finite length, which wrapped differently.
+        let mut b = bare_header();
+        put_varint(&mut b, 1 << 60);
+        b.extend_from_slice(&[0u8; 8]);
+        assert!(read(&b).expect("header fine").problem.is_some());
+    }
+
+    #[test]
+    fn a_crafted_name_length_is_reported_not_a_panic() {
+        // Same shape of bug one level down, in `string`.
+        let mut body = Vec::new();
+        put_varint(&mut body, 0); // step
+        put_varint(&mut body, u64::MAX); // the name length
+        let mut frame = Vec::new();
+        put_varint(&mut frame, body.len() as u64);
+        frame.extend_from_slice(&body);
+        let d = fnv64(&frame);
+        frame.extend_from_slice(&d.to_le_bytes());
+        let mut b = bare_header();
+        b.extend_from_slice(&frame);
+        match read(&b) {
+            Err(Error::BadFrameBody { what, .. }) => assert!(what.contains("name"), "{what}"),
+            other => panic!("expected BadFrameBody about the name, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_truncated_name_is_not_reported_as_bad_utf8() {
+        // The arm that distinguishes these used to be dead, so every truncated name came back as
+        // BadUtf8 — one error wearing another's code, which is what BadFrameBody exists to avoid.
+        let mut body = Vec::new();
+        put_varint(&mut body, 0); // step
+        put_varint(&mut body, 50); // a name longer than the frame
+        body.extend_from_slice(b"short");
+        let mut frame = Vec::new();
+        put_varint(&mut frame, body.len() as u64);
+        frame.extend_from_slice(&body);
+        let d = fnv64(&frame);
+        frame.extend_from_slice(&d.to_le_bytes());
+        let mut b = bare_header();
+        b.extend_from_slice(&frame);
+        match read(&b) {
+            Err(Error::BadFrameBody { what, .. }) => {
+                assert!(what.contains("runs past the end"), "{what}")
+            }
+            other => panic!("a truncated name gave {other:?}, not BadFrameBody"),
+        }
+    }
+
+    #[test]
+    fn a_name_cannot_be_read_out_of_the_following_frames_bytes() {
+        // The length used to be bounded against the whole file rather than the frame, so a name
+        // could be decoded from bytes belonging to the next frame.
+        let mut body = Vec::new();
+        put_varint(&mut body, 0);
+        put_varint(&mut body, 20); // longer than this frame, shorter than the file
+        body.extend_from_slice(b"ab");
+        let mut frame = Vec::new();
+        put_varint(&mut frame, body.len() as u64);
+        frame.extend_from_slice(&body);
+        frame.extend_from_slice(&fnv64(&frame).to_le_bytes());
+        let mut b = bare_header();
+        b.extend_from_slice(&frame);
+        b.extend_from_slice(&[b'x'; 64]); // plenty of bytes after it
+        assert!(matches!(read(&b), Err(Error::BadFrameBody { .. })));
+    }
+
     #[test]
     fn a_shape_that_does_not_account_for_the_frames_bytes_is_refused() {
         // Claim a 2 x 2 shape in a frame that carries no numbers. Nothing the writer can produce,
@@ -625,3 +742,4 @@ mod tests {
         assert_eq!(null.bytes() as usize, mem.as_memory().expect("memory").len());
     }
 }
+
