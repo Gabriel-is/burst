@@ -1,0 +1,436 @@
+//! Snapshot, restore and branch, from outside the crate.
+//!
+//! The claim under test is narrow and strong: **a run stopped at step N and resumed from a
+//! snapshot ends up with the same bits as a run that never stopped.** Everything else here
+//! either supports that claim or checks that a wrong snapshot is refused rather than
+//! half-believed.
+//!
+//! The load-bearing test is the *negative control*
+//! (`restoring_the_parameters_alone_is_not_enough_which_is_why_this_module_exists`): resume from
+//! a lesson-15 `Checkpoint` instead, which saves the parameters and nothing else, and assert the
+//! result is **not** the same. Without it, every other test here could be passing because the
+//! restore does nothing at all.
+
+use burst::autograd::Var;
+use burst::determinism::Digest;
+use burst::gpt::{Config, Gpt};
+use burst::optim::{AdamW, Optimizer, Sgd};
+use burst::rng::Rng;
+use burst::snapshot::{Error, Snapshot, Snapshotable};
+use burst::tensor::Tensor;
+
+const CFG: Config = Config { vocab: 19, ctx: 16, width: 32, layers: 2, heads: 4, tied: true };
+
+/// A model, an optimizer and a fixed batch: the smallest thing that is a real training run.
+struct Run {
+    model: Gpt,
+    opt: AdamW,
+    ids: Vec<usize>,
+    targets: Vec<usize>,
+}
+
+impl Run {
+    fn new(seed: u64, dropout: f32) -> Run {
+        let mut rng = Rng::new(seed);
+        let mut model = Gpt::new(CFG, &mut rng);
+        if dropout > 0.0 {
+            model.set_dropout(dropout, seed ^ 0xabc);
+        }
+        let opt = AdamW::new(model.parameters(), 0.003);
+        let n = 4 * 16;
+        let ids = (0..n).map(|_| (rng.next_u64() % 19) as usize).collect();
+        let targets = (0..n).map(|_| (rng.next_u64() % 19) as usize).collect();
+        Run { model, opt, ids, targets }
+    }
+
+    fn step(&mut self) -> f32 {
+        let loss = self.model.loss(&self.ids, &self.targets, 4, 16);
+        self.opt.zero_grad();
+        loss.backward();
+        self.opt.step();
+        loss.value().item()
+    }
+
+    fn steps(&mut self, n: usize) -> f32 {
+        (0..n).map(|_| self.step()).last().unwrap_or(f32::NAN)
+    }
+
+    /// A fingerprint of everything that decides what the next step does.
+    fn digest(&self) -> Digest {
+        self.snapshot().digest()
+    }
+}
+
+/// A whole run is two snapshotable things under their own prefixes, which is how the trait is
+/// meant to be used: `Gpt` and `AdamW` do not know about each other, and neither needs to.
+impl Snapshotable for Run {
+    fn snapshot_into(&self, into: &mut Snapshot, prefix: &str) {
+        let under = |n: &str| if prefix.is_empty() { n.to_string() } else { format!("{prefix}.{n}") };
+        into.meta("what", "a burst test run").meta("step", self.opt.t().to_string());
+        self.model.snapshot_into(into, &under("model"));
+        self.opt.snapshot_into(into, &under("opt"));
+    }
+
+    fn restore_from(&mut self, from: &Snapshot, prefix: &str) -> Result<(), Error> {
+        let under = |n: &str| if prefix.is_empty() { n.to_string() } else { format!("{prefix}.{n}") };
+        // The model before the optimizer: the optimizer checks that the weights it is being put
+        // back beside are the ones it was saved beside.
+        self.model.restore_from(from, &under("model"))?;
+        self.opt.restore_from(from, &under("opt"))
+    }
+}
+
+// ---------- the main claim ----------
+
+#[test]
+fn stopping_and_resuming_lands_on_the_same_bits_as_never_stopping() {
+    let straight_through = {
+        let mut r = Run::new(11, 0.0);
+        r.steps(20);
+        r.digest()
+    };
+
+    let stopped_and_resumed = {
+        let mut r = Run::new(11, 0.0);
+        r.steps(10);
+        let saved = r.snapshot();
+        // Carry on past the snapshot and then come back, so the restore has something real to
+        // undo. A restore that quietly did nothing would pass a weaker version of this test.
+        r.steps(5);
+        r.restore(&saved).expect("restores");
+        r.steps(10);
+        r.digest()
+    };
+
+    assert_eq!(straight_through, stopped_and_resumed);
+}
+
+#[test]
+fn it_survives_a_round_trip_through_a_file() {
+    let dir = std::env::temp_dir().join(format!("burst-snapshot-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join("run.burst");
+
+    let straight_through = {
+        let mut r = Run::new(12, 0.0);
+        r.steps(16);
+        r.digest()
+    };
+
+    let mut r = Run::new(12, 0.0);
+    r.steps(8);
+    r.snapshot().save(&path).expect("writes");
+
+    let mut fresh = Run::new(12, 0.0);
+    fresh.steps(3); // somewhere else entirely
+    let loaded = Snapshot::load(&path).expect("reads the file").expect("is a valid snapshot");
+    fresh.restore(&loaded).expect("restores");
+    fresh.steps(8);
+
+    assert_eq!(straight_through, fresh.digest());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn restoring_the_parameters_alone_is_not_enough_which_is_why_this_module_exists() {
+    // The negative control, and the test that gives the rest of this file its teeth. `Checkpoint`
+    // copies the parameters and nothing else, which is all early stopping needs. Resume from one
+    // and the run does NOT come back: the optimizer's m, v and t are wherever the extra steps
+    // left them. If this ever starts coming out equal, the other tests prove nothing.
+    use burst::regularise::Checkpoint;
+
+    let straight_through = {
+        let mut r = Run::new(26, 0.0);
+        r.steps(12);
+        r.digest()
+    };
+
+    let mut r = Run::new(26, 0.0);
+    r.steps(6);
+    let params_only = Checkpoint::save(&r.model.parameters());
+    let full = r.snapshot();
+    r.steps(4);
+
+    params_only.restore(&r.model.parameters());
+    r.steps(6);
+    assert_ne!(
+        straight_through,
+        r.digest(),
+        "parameters alone should not be enough to resume; if they are, every other test here \
+         could be passing because the restore does nothing"
+    );
+
+    // And the full snapshot, from the same place, is enough.
+    let mut r2 = Run::new(26, 0.0);
+    r2.steps(6);
+    r2.steps(4);
+    r2.restore(&full).expect("restores");
+    r2.steps(6);
+    assert_eq!(straight_through, r2.digest());
+}
+
+#[test]
+fn dropouts_stream_is_part_of_the_state() {
+    // The piece most likely to be forgotten: restore the weights but not the mask stream and the
+    // run carries on along a different path, with no error and plausible numbers.
+    let straight_through = {
+        let mut r = Run::new(13, 0.2);
+        r.steps(12);
+        r.digest()
+    };
+    let mut r = Run::new(13, 0.2);
+    r.steps(6);
+    let saved = r.snapshot();
+    r.steps(4);
+    r.restore(&saved).expect("restores");
+    r.steps(6);
+    assert_eq!(straight_through, r.digest(), "the dropout mask stream was not restored");
+}
+
+#[test]
+fn adamws_step_count_is_part_of_the_state() {
+    // Restore m and v but not t, and AdamW takes a bias-corrected step 1 — a kick the size of the
+    // learning rate whatever the gradient is, right where you resumed.
+    let mut r = Run::new(14, 0.0);
+    r.steps(7);
+    let saved = r.snapshot();
+    assert_eq!(saved.i64("opt.t").expect("t is in there"), 7);
+    r.steps(5);
+    assert_eq!(r.opt.t(), 12);
+    r.restore(&saved).expect("restores");
+    assert_eq!(r.opt.t(), 7, "the step count came back wrong");
+}
+
+// ---------- branching ----------
+
+#[test]
+fn n_branches_all_start_from_the_same_origin() {
+    let mut r = Run::new(15, 0.0);
+    r.steps(10);
+    let origin = r.snapshot();
+    let origin_digest = origin.digest();
+
+    // Each branch takes a different number of steps, so they genuinely diverge — and each one
+    // records what it saw at the very start, before doing anything.
+    let starts = origin
+        .branches(&mut r, 4, |i, run| {
+            let at_start = run.digest();
+            run.steps(i + 1);
+            at_start
+        })
+        .expect("every branch restores");
+
+    assert_eq!(starts.len(), 4);
+    for (i, d) in starts.iter().enumerate() {
+        assert_eq!(*d, origin_digest, "branch {i} did not start from the origin");
+    }
+}
+
+#[test]
+fn a_branch_rerun_reproduces_itself_exactly() {
+    // The property a dial experiment needs: run branch i, run it again, get the same thing.
+    let mut r = Run::new(16, 0.0);
+    r.steps(8);
+    let origin = r.snapshot();
+
+    let first = origin.branches(&mut r, 3, |i, run| {
+        run.steps(2 * i + 1);
+        run.digest()
+    });
+    let again = origin.branches(&mut r, 3, |i, run| {
+        run.steps(2 * i + 1);
+        run.digest()
+    });
+    assert_eq!(first.expect("runs"), again.expect("runs"));
+}
+
+#[test]
+fn branches_that_do_different_things_end_up_different() {
+    // The control for the test above: if every branch came out identical whatever it did, the
+    // "same origin" tests would pass for the wrong reason.
+    let mut r = Run::new(17, 0.0);
+    r.steps(5);
+    let origin = r.snapshot();
+    let ends = origin
+        .branches(&mut r, 3, |i, run| {
+            run.opt.lr = 0.001 * (i + 1) as f32; // one dial, three settings
+            run.steps(4);
+            run.digest()
+        })
+        .expect("runs");
+    assert_ne!(ends[0], ends[1]);
+    assert_ne!(ends[1], ends[2]);
+}
+
+#[test]
+fn branching_restores_before_the_first_branch_too() {
+    // So it does not matter what state the subject was left in beforehand.
+    let mut r = Run::new(18, 0.0);
+    r.steps(6);
+    let origin = r.snapshot();
+    r.steps(20); // wander a long way off
+    let starts = origin.branches(&mut r, 2, |_, run| run.digest()).expect("runs");
+    assert_eq!(starts[0], origin.digest());
+    assert_eq!(starts[1], origin.digest());
+}
+
+// ---------- refusing the wrong snapshot ----------
+
+#[test]
+fn a_snapshot_of_a_different_sized_model_is_refused_by_name() {
+    let mut small = Run::new(19, 0.0);
+    small.steps(1);
+    let saved = small.snapshot();
+
+    let mut rng = Rng::new(19);
+    let mut other = Gpt::new(Config { width: 64, ..CFG }, &mut rng);
+    let err = other.restore_from(&saved, "model").unwrap_err();
+    assert_eq!(err, Error::WrongCount { what: "width", wanted: 64, found: 32 });
+    assert!(err.to_string().contains("a different model"), "{err}");
+}
+
+#[test]
+fn a_snapshot_of_a_different_vocab_is_refused_before_any_shape_check() {
+    let mut r = Run::new(20, 0.0);
+    r.steps(1);
+    let saved = r.snapshot();
+    let mut rng = Rng::new(20);
+    let mut other = Gpt::new(Config { vocab: 40, ..CFG }, &mut rng);
+    let err = other.restore_from(&saved, "model").unwrap_err();
+    assert!(err.to_string().contains("tokens in the vocabulary"), "want the config name, got: {err}");
+}
+
+#[test]
+fn a_failed_restore_leaves_the_model_alone() {
+    // Half-restored is worse than not restored, because it still runs.
+    let mut r = Run::new(21, 0.0);
+    r.steps(3);
+    let saved = r.snapshot();
+
+    let mut rng = Rng::new(21);
+    let mut other = Gpt::new(Config { width: 64, ..CFG }, &mut rng);
+    let before: Vec<Digest> = other.parameters().iter().map(|p| Digest::of_f32(&p.value().to_vec())).collect();
+    assert!(other.restore_from(&saved, "model").is_err());
+    let after: Vec<Digest> = other.parameters().iter().map(|p| Digest::of_f32(&p.value().to_vec())).collect();
+    assert_eq!(before, after, "a refused restore changed the model anyway");
+}
+
+#[test]
+fn an_optimizer_restored_onto_the_wrong_weights_is_refused() {
+    // The failure this guard exists for: restore AdamW's m and v onto weights it never saw, and
+    // training carries on looking perfectly healthy while stepping on averages of someone else's
+    // gradients. There is no shape mismatch to catch it, because the shapes are right.
+    let mut a = Run::new(27, 0.0);
+    a.steps(5);
+    let saved = a.snapshot();
+
+    let mut b = Run::new(28, 0.0); // same architecture, different starting weights
+    let err = b.opt.restore_from(&saved, "opt").unwrap_err();
+    assert!(matches!(err, Error::ParamsMoved { .. }), "{err}");
+    assert!(err.to_string().contains("different runs"), "{err}");
+
+    // Restore the model first and it is accepted, which is the documented order.
+    b.model.restore_from(&saved, "model").expect("the model restores");
+    b.opt.restore_from(&saved, "opt").expect("then the optimizer does");
+}
+
+#[test]
+fn restoring_a_whole_run_does_the_model_before_the_optimizer() {
+    // Run::restore_from relies on that order. If anyone swaps it this fails loudly, rather than
+    // the ordering quietly becoming accidental.
+    let mut a = Run::new(29, 0.0);
+    a.steps(4);
+    let saved = a.snapshot();
+    let mut b = Run::new(30, 0.0);
+    b.restore(&saved).expect("a whole run restores in one call");
+    assert_eq!(b.digest(), saved.digest());
+}
+
+#[test]
+fn a_corrupt_file_is_refused_rather_than_misread() {
+    let mut r = Run::new(22, 0.0);
+    r.steps(2);
+    let mut bytes = r.snapshot().to_bytes();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x40;
+    assert!(matches!(Snapshot::from_bytes(&bytes), Err(Error::BadDigest { .. })));
+}
+
+// ---------- the optimizers on their own ----------
+
+#[test]
+fn sgd_momentum_survives_a_round_trip_including_the_slots_it_has_not_filled() {
+    let p = Var::param(Tensor::from_vec(vec![1.0, -2.0], &[2]));
+    let untouched = Var::param(Tensor::from_vec(vec![5.0], &[1]));
+    let mut opt = Sgd::new(vec![p.clone(), untouched.clone()], 0.1, 0.9);
+    // Only p gets a gradient, so `untouched`'s momentum slot stays None. None is not zeros: the
+    // first real step uses v = g, not v = momentum * 0 + g.
+    p.powf(2.0).sum().backward();
+    opt.step();
+    assert!(opt.velocity()[0].is_some() && opt.velocity()[1].is_none());
+
+    let saved = opt.snapshot();
+    let mut fresh = Sgd::new(vec![p.clone(), untouched.clone()], 0.5, 0.0);
+    fresh.restore(&saved).expect("restores");
+    assert!(fresh.velocity()[0].is_some(), "a filled slot came back empty");
+    assert!(fresh.velocity()[1].is_none(), "an empty slot came back filled");
+    assert_eq!(fresh.lr, 0.1);
+    assert_eq!(fresh.momentum, 0.9);
+}
+
+#[test]
+fn adamw_settings_come_back_too() {
+    let p = Var::param(Tensor::from_vec(vec![1.0, 2.0, 3.0], &[3]));
+    let q = Var::param(Tensor::zeros(&[2, 2]));
+    let mut opt = AdamW::new(vec![p.clone(), q.clone()], 0.007).decay_matrices_only();
+    opt.eps = 1e-6;
+    opt.weight_decay = 0.03;
+    opt.betas = (0.8, 0.95);
+    p.powf(2.0).sum().backward();
+    opt.step();
+    let saved = opt.snapshot();
+
+    let mut fresh = AdamW::new(vec![p.clone(), q.clone()], 0.1);
+    fresh.restore(&saved).expect("restores");
+    assert_eq!(fresh.lr, 0.007);
+    assert_eq!(fresh.eps, 1e-6);
+    assert_eq!(fresh.weight_decay, 0.03);
+    assert_eq!(fresh.betas, (0.8, 0.95));
+    assert_eq!(fresh.t(), 1);
+    // decay_matrices_only: the 1-D parameter is not decayed, the 2-D one is.
+    assert_eq!(fresh.decay(), [false, true]);
+}
+
+// ---------- the self-describing part ----------
+
+#[test]
+fn a_snapshot_says_what_is_in_it_without_being_told_what_it_is() {
+    let mut r = Run::new(23, 0.1);
+    r.steps(4);
+    let text = r.snapshot().describe();
+    for want in ["format version 1", "model.cfg.width: u64 32", "opt.t: i64 4", "model.dropout.rng"] {
+        assert!(text.contains(want), "describe() is missing {want:?}:\n{text}");
+    }
+}
+
+#[test]
+fn the_metadata_is_there_for_whoever_opens_it_later() {
+    let mut r = Run::new(24, 0.0);
+    r.steps(2);
+    let s = r.snapshot();
+    assert_eq!(s.meta_get("step"), Some("2"));
+    assert_eq!(s.meta_get("what"), Some("a burst test run"));
+}
+
+#[test]
+fn a_snapshot_of_a_real_model_is_the_size_its_parameters_are() {
+    // Not a compression claim, a sanity one: nothing enormous is being stored alongside.
+    let r = Run::new(25, 0.0);
+    let s = r.snapshot();
+    let bytes = s.to_bytes().len();
+    // Three copies of every number: the parameters once, plus AdamW's m and v. The optimizer
+    // does NOT store the parameters again — it stores a digest of them — so this is 3, not 4.
+    let floor = r.model.parameter_count() * 3 * 4;
+    assert!(bytes >= floor, "{bytes} bytes for {floor} bytes of numbers");
+    assert!(bytes < floor + floor / 10 + 4096, "{bytes} bytes is more than 10% overhead on {floor}");
+}

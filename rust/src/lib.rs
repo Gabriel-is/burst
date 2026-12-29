@@ -28,6 +28,8 @@
 //! - [`determinism`]: same state in, same bits out. Names every source of non-determinism in
 //!   burst, pins what can be pinned, refuses what cannot, and measures the rest
 //!   ([`determinism::audit`]).
+//! - [`snapshot`]: a model's whole runtime state as bytes you can put back — save, restore and
+//!   branch, in a versioned self-describing format that fails loudly rather than quietly.
 //! - [`trajectory`]: the sequence of intermediate states, streamed to disk as they happen.
 //!   Length-prefixed frames, so a run killed halfway leaves every finished frame readable.
 //! - [`trace`]: an appendix, tracing runs in blackbox's flight-recorder format, so its reader
@@ -60,6 +62,7 @@ pub mod regularise;
 pub mod resident;
 pub mod rng;
 pub mod scalar;
+pub mod snapshot;
 pub mod tensor;
 pub mod trace;
 pub mod trajectory;
