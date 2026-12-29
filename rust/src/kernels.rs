@@ -22,11 +22,44 @@ use std::thread;
 /// Below this many multiply-adds, starting threads costs more than it saves.
 const PARALLEL_WORK: usize = 1 << 18;
 
+thread_local! {
+    /// The largest number of pieces any kernel on this thread has actually split work into
+    /// since [`take_widest_split`]. A determinism check that claims to compare 1 thread against
+    /// many has to be able to prove it ran multithreaded at all — otherwise it compares
+    /// single-threaded against single-threaded and cannot fail.
+    ///
+    /// This counts the chunks that were **spawned**, not the thread count that was asked for.
+    /// They differ: `rows_each` is rounded up to a multiple of 4, so a matmul with few rows and
+    /// a large k·n can ask for 12 threads and get one chunk. Recording the intention would be
+    /// this counter telling the same kind of lie the check exists to catch.
+    static WIDEST_SPLIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Note that `pieces` units of work ran side by side.
+fn note_split(pieces: usize) {
+    WIDEST_SPLIT.with(|c| c.set(c.get().max(pieces)));
+}
+
+/// The widest split actually used since the last call, then reset to 0. `1` means every kernel
+/// ran on one thread; `0` means no kernel ran at all.
+///
+/// A measurement channel for [`crate::determinism::audit`], not something to build on: reading
+/// it resets it, so two readers on one thread would take each other's answers.
+#[doc(hidden)]
+pub fn take_widest_split() -> usize {
+    WIDEST_SPLIT.with(|c| c.replace(0))
+}
+
 fn threads_for(work: usize, max_split: usize) -> usize {
     if work < PARALLEL_WORK {
         return 1;
     }
-    let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    // A pinned count (see [`crate::determinism::pin_threads`]) wins over asking the machine, so
+    // the row partition is the same on a 4-core box and a 16-core one. The *answer* does not
+    // depend on this either way — each output row is summed by one thread in index order — but
+    // pinning it means a divergence can never be blamed on the core count.
+    let cores = crate::determinism::pinned_threads()
+        .unwrap_or_else(|| thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
     cores.min(max_split).max(1)
 }
 
@@ -86,11 +119,13 @@ pub fn matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
     }
     let threads = threads_for(m * k * n, m.div_ceil(4));
     if threads <= 1 {
+        note_split(1);
         matmul_rows(a, b, &mut c, k, n);
         return c;
     }
     // Hand each thread a block of whole rows (a multiple of 4, to keep the blocking intact).
     let rows_each = m.div_ceil(threads).div_ceil(4) * 4;
+    note_split(m.div_ceil(rows_each));
     thread::scope(|s| {
         for (c_part, a_part) in c.chunks_mut(rows_each * n).zip(a.chunks(rows_each * k)) {
             s.spawn(move || matmul_rows(a_part, b, c_part, k, n));
@@ -113,9 +148,11 @@ pub fn bmm(a: &[f32], b: &[f32], batch: usize, m: usize, k: usize, n: usize) -> 
         }
     };
     if threads <= 1 {
+        note_split(1);
         one(a, b, &mut c);
         return c;
     }
+    note_split(batch.div_ceil(each));
     thread::scope(|s| {
         for ((ap, bp), cp) in a.chunks(each * m * k).zip(b.chunks(each * k * n)).zip(c.chunks_mut(each * m * n)) {
             s.spawn(move || one(ap, bp, cp));

@@ -83,10 +83,45 @@ impl Drop for OnGpu {
     }
 }
 
+/// A threshold is "all of them" (0) or "none of them" (`usize::MAX`). Anything in between makes
+/// the device depend on the shape, which makes the bits depend on the shape.
+///
+/// `1` counts as shape-dependent even though only an empty matmul has fewer than 1 multiply-add,
+/// so `use_gpu(1)` is refused where `use_gpu(0)` is allowed. Over-strict by one, and left that
+/// way: "0 means all" is the documented spelling, and a rule with no edge cases is easier to
+/// trust than one with a special case nobody needs.
+fn shape_dependent(min_work: usize) -> bool {
+    min_work != 0 && min_work != usize::MAX
+}
+
+/// Why a middling threshold is refused in deterministic mode. One message, because the check
+/// happens in two places and the two must not drift apart.
+fn threshold_complaint(min_work: usize) -> String {
+    format!(
+        "matmuls of at least {min_work} multiply-adds would go to the GPU and smaller ones would \
+         stay on the CPU. The two kernels group their sums differently, so changing a batch size \
+         could move a matmul across that line and silently change the answer. Use use_gpu(0) for \
+         all of them or use_gpu(usize::MAX) for none"
+    )
+}
+
 /// Send matmuls with at least `min_work` multiply-adds to the GPU (0 = all of them).
 /// Err if there's no GPU; then nothing changes and everything stays on the CPU.
+///
+/// A threshold other than "all of them" or "none of them" makes the device depend on the
+/// shape, which makes the bits depend on the shape, so it is refused in deterministic mode.
+/// See [`crate::determinism`].
+///
+/// Refused here *and* at the dispatch site in [`bmm`], because the two orders are both real:
+/// entering deterministic mode and then calling `use_gpu(100_000)` is caught here, and calling
+/// `use_gpu(100_000)` and *then* entering deterministic mode is caught there. Only checking
+/// here would leave the second order running with the hazard fully live, which is what an
+/// earlier version of this did.
 pub fn use_gpu(min_work: usize) -> Result<OnGpu, String> {
     gpu_available()?;
+    if shape_dependent(min_work) {
+        crate::determinism::refuse(&format!("use_gpu({min_work}) is being called: {}", threshold_complaint(min_work)));
+    }
     let before = MIN_WORK.with(|c| c.replace(Some(min_work)));
     Ok(OnGpu { before })
 }
@@ -165,18 +200,58 @@ pub fn set_direct_transposes(on: bool) {
 pub(crate) fn bmm(a: &Tensor, b: &Tensor, batch: usize, m: usize, k: usize, n: usize) -> Vec<f32> {
     let start = Instant::now();
     let work = batch * m * k * n;
-    let on_gpu = cfg!(target_os = "macos") && MIN_WORK.with(|c| c.get()).is_some_and(|min| work >= min);
+    let min_work = MIN_WORK.with(|c| c.get());
+    // The authoritative place to catch a shape-dependent device choice: whatever order the
+    // threshold and the deterministic scope were set up in, every matmul comes through here.
+    // `is_on()` is one thread-local read, and the message is only built when it is true, so
+    // nothing is paid for this outside deterministic mode.
+    if crate::determinism::is_on() && min_work.is_some_and(shape_dependent) {
+        let min = min_work.expect("just checked");
+        crate::determinism::refuse(&format!(
+            "a matmul of {work} multiply-adds is being dispatched while a threshold of {min} is \
+             set: {}",
+            threshold_complaint(min)
+        ));
+    }
+    let on_gpu = cfg!(target_os = "macos") && min_work.is_some_and(|min| work >= min);
     let direct = on_gpu && DIRECT_TRANSPOSES.with(|c| c.get());
     let ((av, a_t), (bv, b_t)) = (gather(a, direct), gather(b, direct));
     let gathered = Instant::now();
 
     #[allow(unused_mut)]
     let mut out = None;
+    #[allow(unused_mut)]
+    let mut why_not: Option<String> = None;
     #[cfg(target_os = "macos")]
     if on_gpu {
-        out = with_gpu(|g| g.bmm_t(&av, a_t, &bv, b_t, batch, m, k, n)).ok();
+        match with_gpu(|g| g.bmm_t(&av, a_t, &bv, b_t, batch, m, k, n)) {
+            Ok(v) => out = Some(v),
+            // Keep the reason: a refusal that cannot say why Metal failed sends you looking in
+            // the wrong place.
+            Err(e) => why_not = Some(e),
+        }
     }
     let used_gpu = out.is_some();
+    if on_gpu && !used_gpu {
+        // The GPU was asked for and could not do it. Falling back to the CPU kernel here returns
+        // CPU bits from what the caller believes was a GPU run: a silent divergence, and the
+        // worst kind, because the run looks fine. Outside deterministic mode we keep the old
+        // behaviour (the point of lessons 13-20 is that the CPU path always works); inside it,
+        // stop.
+        //
+        // **This is currently unreachable, and is a guard rather than a fix.** `Gpu::bmm_t`
+        // returns `Vec<f32>` and not a `Result`, so the only error `with_gpu` can produce is a
+        // failed `Gpu::new()` — and that is already ruled out, because `MIN_WORK` can only be
+        // set by `use_gpu`, which calls `gpu_available()` first and initialises the very same
+        // thread-local GPU. So there is no test for this branch: there is no way to reach it
+        // without fault injection. It is here because the day a Metal call *does* learn to
+        // fail — a command buffer error, a device lost — the fallback is written and waiting,
+        // and this is the difference between finding out and not.
+        let reason = why_not.as_deref().unwrap_or("no reason given");
+        crate::determinism::refuse(&format!(
+            "a Metal call failed ({reason}) and the CPU kernel would answer instead"
+        ));
+    }
     let out = out.unwrap_or_else(|| {
         // (If a GPU call ever fell through to here, re-gather anything read transposed.)
         let (ac, bc) = (a_t.then(|| a.to_vec()), b_t.then(|| b.to_vec()));

@@ -23,6 +23,9 @@
 //!   waiting for each op, and a faster matmul kernel (macOS only).
 //! - [`gpu_backprop`]: lessons 19 and 20, backward, SGD and AdamW on the GPU too: a whole
 //!   training step in one command buffer (macOS only).
+//! - [`determinism`]: same state in, same bits out. Names every source of non-determinism in
+//!   burst, pins what can be pinned, refuses what cannot, and measures the rest
+//!   ([`determinism::audit`]).
 //! - [`trace`]: an appendix, tracing runs in blackbox's flight-recorder format, so its reader
 //!   and MCP tools can read them.
 //! - [`data`]: small seeded toy datasets.
@@ -31,6 +34,7 @@
 pub mod autograd;
 pub mod compare;
 pub mod data;
+pub mod determinism;
 pub mod device;
 pub mod evolve;
 pub mod exact;

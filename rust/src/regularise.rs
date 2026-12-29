@@ -83,6 +83,19 @@ impl Dropout {
         *self.rng.borrow_mut() = Rng::new(seed);
     }
 
+    /// Where the mask stream has got to. Part of a model's state, and easy to forget: restore
+    /// the weights without this and the next masks are different ones, so training carries on
+    /// along a different path. How many numbers it has drawn depends on the shapes it was
+    /// applied to, so it cannot be worked out from a step count either.
+    pub fn rng_state(&self) -> u64 {
+        self.rng.borrow().state()
+    }
+
+    /// Put the mask stream back where [`Dropout::rng_state`] found it.
+    pub fn set_rng_state(&self, state: u64) {
+        *self.rng.borrow_mut() = Rng::from_state(state);
+    }
+
     pub fn apply(&self, x: &Var) -> Var {
         if !self.training.get() || self.p == 0.0 {
             return x.clone();
@@ -139,5 +152,75 @@ pub fn gpt2_init(model: &Gpt, rng: &mut Rng) {
     if let Some(h) = &model.head {
         set(&h.weight, normal(&h.weight.shape(), 0.02, rng));
         set(&h.bias, Tensor::zeros(&h.bias.shape()));
+    }
+}
+
+#[cfg(test)]
+mod dropout_state_tests {
+    use super::*;
+    use crate::autograd::Var;
+
+    fn masks(d: &Dropout, n: usize) -> Vec<Vec<f32>> {
+        (0..n)
+            .map(|_| d.apply(&Var::constant(Tensor::full(&[4, 4], 1.0))).value().to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn the_mask_stream_carries_on_from_its_saved_state() {
+        // The piece a snapshot is most likely to forget: restore the weights without this and
+        // the next masks are different ones, so training walks a different path with no error
+        // and entirely plausible numbers.
+        let d = Dropout::new(0.5, 7);
+        masks(&d, 3); // get somewhere into the stream
+        let state = d.rng_state();
+        let after_save = masks(&d, 4);
+
+        d.set_rng_state(state);
+        assert_eq!(masks(&d, 4), after_save, "the mask stream did not resume where it was saved");
+    }
+
+    #[test]
+    fn a_saved_state_is_not_the_same_as_reseeding() {
+        // If set_rng_state were secretly doing what reseed does, the test above would pass for
+        // the wrong reason, because both would restart the same stream.
+        let d = Dropout::new(0.5, 7);
+        masks(&d, 3);
+        let state = d.rng_state();
+        let from_state = {
+            d.set_rng_state(state);
+            masks(&d, 2)
+        };
+        let from_seed = {
+            d.reseed(7);
+            masks(&d, 2)
+        };
+        assert_ne!(from_state, from_seed, "mid-stream state should not equal a fresh seed");
+    }
+
+    #[test]
+    fn how_far_the_stream_has_gone_depends_on_the_shapes_it_saw() {
+        // Why the state cannot be worked out from a step count: a mask is one draw per number,
+        // so a wider tensor advances the stream further.
+        let narrow = Dropout::new(0.5, 3);
+        narrow.apply(&Var::constant(Tensor::full(&[2, 2], 1.0)));
+        let wide = Dropout::new(0.5, 3);
+        wide.apply(&Var::constant(Tensor::full(&[8, 8], 1.0)));
+        assert_ne!(
+            narrow.rng_state(),
+            wide.rng_state(),
+            "one apply each, but different shapes, so the streams must be in different places"
+        );
+    }
+
+    #[test]
+    fn a_stream_that_has_drawn_nothing_is_still_restorable() {
+        let d = Dropout::new(0.5, 11);
+        let fresh = d.rng_state();
+        masks(&d, 2);
+        d.set_rng_state(fresh);
+        let replayed = masks(&d, 2);
+        d.set_rng_state(fresh);
+        assert_eq!(replayed, masks(&d, 2));
     }
 }

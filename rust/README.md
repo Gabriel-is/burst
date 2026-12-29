@@ -28,6 +28,7 @@ cargo run --release --example gpu_matmul   # lesson 18: lesson 7b's GPU kernel v
 cargo run --release --example resident_train -- 512 256 4 20   # lesson 19: SGD steps, CPU autograd vs all on the GPU (a few seconds)
 cargo run --release --example resident_adam -- 512 256   # lesson 20: AdamW on the CPU vs on the GPU (a few seconds)
 cargo run --release --example grok -- 23 0.5 1000 --trace runs   # appendix: the same run, traced (a few seconds)
+cargo run --release --example determinism     # determinism: the audit and what the mode costs (instant)
 ```
 
 ## Lessons
@@ -1198,6 +1199,135 @@ CPU's AdamW's weights to within 1e-6 (the GPU fuses multiply-adds, the CPU round
 30 AdamW training steps on the GPU follow 30 on the CPU (every loss within 1e-4 relative, the
 loss more than halves, the final weights agree to 1e-4); and `write` waits for queued work
 that still reads the old numbers.
+
+## Determinism: same state in, same bits out
+burst is meant to be an instrument, and an instrument you cannot re-read is not an instrument.
+Everything the research plan wants — snapshots you can resume from, branches that share an
+origin, dials whose effect you can attribute to the dial and not to the weather — rests on one
+property:
+
+> The same state, the same input and the same code give the same bits. Every time.
+
+That is not free, and the reason is one line of arithmetic: **float addition is not
+associative.** `(a + b) + c` and `a + (b + c)` differ in the last digits. So *the order the
+numbers are added in is part of the answer*, and anything that changes the order changes the
+answer. On a GPU this is the usual cause of "why did the same script give a different number" —
+many kernels split one sum across threads and add the pieces up in whatever order they finish.
+
+So the work is not "add a deterministic flag". It is: name every thing in burst that could
+change the order, pin the ones that can be pinned, refuse the ones that cannot, and **measure**
+the rest rather than claiming anything about them.
+
+```
+cargo run --release --example determinism        # the audit, on your machine
+cargo test --release --test determinism          # the same promises, as tests
+```
+
+### What can change the order, and what burst does about it
+
+| Source | Status | Why |
+|---|---|---|
+| RNG | **pinned** | `src/rng.rs` is a seeded xorshift64\*: same seed, same stream, every machine and every version. PyTorch's `manual_seed` aims at this but doesn't promise it across devices or releases. |
+| Thread count | **safe by construction** | The CPU kernel gives each output row to exactly one thread, which sums it in index order (lesson 7). Splitting *rows* between threads cannot change any row's sum, which is what makes the bits safe. `determinism::enter` also pins the count — but to *this machine's* core count, so it makes the partition reproducible between runs here, not between machines. For the same partition on two different machines, pass a number: `pin_threads(Some(8))`. |
+| GPU reduction order | **safe by construction** | The Metal kernels accumulate each output element in one thread, over tiles taken in order. No atomics, no cross-thread sum splitting, so nothing for the scheduler to change. This is the thing most GPU stacks don't give you. |
+| Device chosen by size | **refused** | `device::use_gpu(min_work)` sends matmuls of at least `min_work` multiply-adds to the GPU and leaves smaller ones on the CPU. The two kernels group their sums differently, so **changing a batch size can move a matmul across that line and silently change the answer.** In deterministic mode any threshold but "all" (`0`) or "none" (`usize::MAX`) is refused — both when the threshold is set, and again when a matmul is dispatched, because the two set-up orders are both real and checking only the first left the hazard live for the second. |
+| Silent GPU fallback | **guarded, not yet reachable** | If a Metal call failed, `device::bmm` would fall back to the CPU kernel and return CPU bits from what the caller believed was a GPU run, with nothing said — the worst kind of divergence, because the run looks fine. In deterministic mode it stops instead. **Being honest about this one: the branch cannot currently be reached.** `Gpu::bmm_t` returns `Vec<f32>` rather than a `Result`, and the one error `with_gpu` can give is a failed `Gpu::new()`, which `use_gpu` has already ruled out. So it is a guard waiting for the day a Metal call learns to fail, not a bug that was found and fixed, and it has no test because there is no way to reach it without fault injection. |
+| Work on another thread | **not covered; know about it** | The mode, the thread pin and the device choice are all thread-locals, in the same style as `use_gpu` and for the same reason — a deterministic run beside a fast one must keep its own settings. The consequence: enter the mode on one thread and then do the work on a `std::thread::spawn`ed one, and the mode is simply not on over there. Nothing warns. Enter it on the thread that does the work. |
+| Shape | **cannot be pinned; measured** | `pairwise_sum` groups a sum by halves, so 1,000 numbers are grouped differently from the same 1,000 padded to 1,024 — the zeros contribute nothing and change the answer. Pin your shapes if you need the bits. |
+| CPU vs GPU | **cannot be pinned; measured** | Different grouping, so different rounding. Pick one for a given experiment. |
+| `set_direct_transposes` | **measured, and it is fine** | It decides whether the Metal kernel reads a transposed view like `w.t()` as it is, or whether the CPU copies it into row-major first — two routes to the same arithmetic, and a sticky thread-local with no guard, so exactly the kind of switch that could change an accumulation order. It measured bit-identical. It is in the table because a table claiming to name *every* source has to name the ones that turned out not to matter too, or it is a list of the ones somebody thought of. |
+
+Turn it on for a thread, in the same style as `use_gpu`:
+
+```rust
+let _d = burst::determinism::enter();
+```
+
+### What was measured
+From `cargo run --release --example determinism` on an Apple M6, 12 cores, Metal GPU. The
+"must be exact" rows are promises and are also asserted by tests; the "measured" rows are
+facts about float arithmetic, reported so that a change in them is visible rather than passed
+or failed.
+
+| check | must be exact | bitwise equal | largest difference | what a failure means |
+|---|---|---|---|---|
+| the same seed twice | yes | yes | 0 (identical) | starting weights and dropout masks are not reproducible, so no run is |
+| same computation twice | yes | yes | 0 (identical) | the run cannot be repeated at all; nothing downstream works |
+| same seed, rebuilt from scratch | yes | yes | 0 (identical) | a seed does not determine a model, so no experiment can be set up twice |
+| 1 thread vs 16 threads | yes | yes | 0 (identical) | a kernel is splitting a sum across threads, so the answer depends on the scheduler |
+| the same computation twice on the GPU | yes | yes | 0 (identical) | the Metal kernels depend on the scheduler, so GPU runs cannot be reproduced |
+| 4 rows alone vs the first 4 of 32 | no, measured | yes | 0 (identical) | nothing, and it measured identical: how many rows are below yours does not change yours |
+| 1,000 numbers vs the same 1,000 padded to 1,024 with zeros | no, measured | no | 6.104e-5 | nothing; the zeros change the grouping, not the arithmetic. Pin your shapes if you need the bits |
+| CPU matmul at k=100 vs padded to k=128 | no, measured | yes | 0 (identical) | nothing, and it measured identical: the CPU kernel sums k in index order |
+| GPU matmul at k=100 vs padded to k=128 | no, measured | yes | 0 (identical) | nothing, and it measured identical: the Metal kernel accumulates its k-tiles in order too |
+| CPU kernel vs Metal kernel | no, measured | no | 1.907e-6 | nothing; different grouping. Do not compare a CPU run to a GPU run bit for bit |
+| Metal reading a transposed view vs a CPU-made copy | no, measured | yes | 0 (identical) | set_direct_transposes would change the bits, and it is a sticky global with no guard |
+
+Four of those are worth reading twice.
+
+**The thread check has to be big enough to use threads**, and the first version of it was not.
+The CPU kernels run single-threaded below `kernels::PARALLEL_WORK` (2^18 multiply-adds), so a
+small model compares single-threaded against single-threaded and *cannot fail* however broken a
+kernel is — a check that proves nothing while printing "must be exact: yes". It now uses a model
+whose matmuls clear that threshold, and `kernels::take_widest_split` reports whether work really
+was split, so the check reports itself as **skipped** rather than passed if it was not. Two tests
+hold that in place: one asserts the big model does parallelise, and its control asserts the small
+one does not, so the size was chosen for a measured reason rather than an arbitrary one.
+
+**Adding rows below yours does not change yours.** The CPU kernel takes four rows at a time and
+walks the reduction in the same order whatever the row count is, so the first four rows of a
+batch of 32 came out bit-identical to the same four rows on their own. That is the reassuring
+direction, and it is measured rather than assumed.
+
+**Padding the reduction dimension does not change it either, on the CPU *or* the GPU.** The
+argument that it would is attractive — the GPU walks `k` in tiles, and 100 doesn't tile like
+128 — and it is wrong, because the tiles are accumulated one after another and each tile in
+index order, so the first `k` additions happen in the same sequence either way. The measurement
+is kept rather than the argument, because the argument is the kind that stays right only until
+someone splits `k` across threads to go faster. Then this check is what notices.
+
+**Padding a plain sum does change it**, by 6.1e-5 on 1,000 numbers between 1e-4 and 1. That is
+where the shape sensitivity actually lives: `Tensor::sum`, `mean`, and anything built on them.
+
+### What it costs
+Nothing measurable, and the reason is structural rather than lucky: burst's kernels were already
+written to accumulate in a fixed order (lesson 7, point 3), so deterministic mode adds no
+arithmetic at all. It pins the thread count and refuses two API shapes. There is no slower
+kernel and no barrier, because there was never a fast-but-unordered path to fall back from.
+
+Best of 60 runs of one forward and backward of a 2-layer 32-wide GPT on 8 x 16 tokens, on an
+Apple M6 with 12 cores (`cargo run --release --example determinism -- 60`):
+
+| mode | seconds | x ordinary |
+|---|---|---|
+| ordinary | 0.002117 | 1.000 |
+| deterministic | 0.002063 | 0.974 |
+| ordinary, measured again (the control) | 0.002079 | 0.982 |
+
+**The noise floor is the thing to read first.** Across all 120 ordinary-mode runs the slowest and
+the fastest differ by **13.7%**. Deterministic mode came out at 0.974x — *faster*, which it
+cannot actually be, which is the clearest possible demonstration that a difference of a few
+percent on this machine means nothing at all.
+
+So the honest statement is **"no cost, to the precision this measurement has"** — not "no cost".
+The example works that out from its own numbers and prints the conclusion, with three rules it
+applies rather than a sentence that was typed once: a ratio at or below 1.0 is never reported as
+a negative cost (a mode that adds no arithmetic cannot make things faster); the noise band comes
+from the measured spread across every ordinary run, not from comparing two best-of-N minima,
+because minima cluster tightly and comparing them understates the spread badly; and only a
+difference outside that band is called a cost. An earlier version of this got it wrong in exactly
+that way, reporting "deterministic mode really is costing -2.1%, and that wants explaining" — a
+negative cost, declared significant. There is a test for each of the three rules now.
+
+What it costs in **options** is real, though, and is the actual price: you cannot mix devices by
+size, and you cannot let a failed GPU call quietly become a CPU one.
+
+### What this does not promise
+It is a guarantee about burst, not about floating point. Two different shapes are not promised
+to agree. The CPU and the GPU are not promised to agree. Those two are measured, above, and
+the numbers are small but not zero. The rule that follows is short: **pin the shape and pin the
+device for anything you intend to compare.**
+
 
 ## Appendix: tracing a run
 A run prints numbers and is gone. A **trace** keeps them: a log of what the run did, written
