@@ -1255,11 +1255,18 @@ example works that out and says so itself.
 
 Using the hooks does cost something, and it is worth knowing which part:
 
-| per forward pass, 15 taps firing | ms | x plain |
-|---|---|---|
-| nothing attached | 2.815 | 1.000 |
-| a watcher on every tap | 3.204 | 1.138 |
-| recording every tap (copies each tensor) | 3.230 | 1.148 |
+| per forward pass, 15 taps firing | run 1, ms | x plain | run 2, ms | x plain |
+|---|---|---|---|---|
+| nothing attached | 2.815 | 1.000 | 2.800 | 1.000 |
+| a watcher on every tap | 3.204 | 1.138 | 3.203 | 1.144 |
+| recording every tap (copies each tensor) | 3.230 | 1.148 | 3.226 | 1.152 |
+
+**Two runs, because one would not have been evidence.** The baseline's own best-to-worst spread
+on this machine is 15–30% depending on what else is running, which is wider than the ~14%
+overhead being reported — so on a single run that overhead sits inside the noise. What makes it
+believable is that two independent runs agree to within a few thousandths. The example prints
+that comparison and says which of the two it measured, rather than leaving the reader to notice
+that the spread column is bigger than the result.
 
 ### A dial, swept
 From the example: one direction (alternating +1/−1 across the width) added at `block.1.out`, with

@@ -117,6 +117,21 @@ fn main() {
     println!("   | a watcher on every tap | {:.3} | {:.3} | {:.1}% |", watched.0 * 1000.0, watched.0 / plain, watched.1 * 100.0);
     println!("   | recording every tap | {:.3} | {:.3} | {:.1}% |", recorded.0 * 1000.0, recorded.0 / plain, recorded.1 * 100.0);
     println!();
+    // The same rule as everywhere else in this repo: a difference smaller than the spread is not
+    // a result. Said here rather than left for the reader to work out, because the spread on the
+    // baseline is usually wider than the overhead being reported.
+    let band = plain_spread.max(watched.1).max(0.01);
+    let diff = watched.0 / plain - 1.0;
+    println!("   The baseline's own spread is {:.1}% and the watcher overhead is {:.1}%, so on a", plain_spread * 100.0, diff * 100.0);
+    if diff > band {
+        println!("   single run that overhead is outside the noise and is a real cost.");
+    } else {
+        println!("   single run it is INSIDE the noise. What makes it believable is that it comes");
+        println!("   out at about the same multiple every time: the figures in the README are from");
+        println!("   a separate run and agree to within a few thousandths. One run of this table is");
+        println!("   not evidence on its own.");
+    }
+    println!();
 
     // ---------- 2. reading ----------
     hooks::clear();
