@@ -353,6 +353,65 @@ fn a_failed_restore_leaves_the_model_alone() {
 }
 
 #[test]
+fn a_restore_that_fails_partway_through_leaves_the_model_alone() {
+    // The all-or-nothing guarantee, on the path that actually broke it. The existing
+    // `a_failed_restore_leaves_the_model_alone` only exercises a config mismatch, which fails
+    // before any parameter is touched, so it never saw this: a snapshot with correct config and
+    // correct parameters but a MISSING dropout entry used to overwrite all 28 parameters and
+    // then return an error, leaving the model in a mixed state that still runs.
+    let mut source = Run::new(33, 0.1);
+    source.steps(2);
+    let full = source.snapshot();
+
+    // Rebuild the snapshot without the dropout entries, keeping everything else.
+    let mut maimed = Snapshot::new();
+    for name in full.names() {
+        if name.starts_with("model.dropout.") {
+            continue;
+        }
+        maimed.put(name, full.get(name).expect("it is there").clone());
+    }
+
+    let mut target = Run::new(34, 0.1); // different weights
+    let before: Vec<Digest> =
+        target.model.parameters().iter().map(|p| Digest::of_f32(&p.value().to_vec())).collect();
+    let err = target.model.restore_from(&maimed, "model").unwrap_err();
+    assert_eq!(err, Error::MissingEntry { name: "model.dropout.p".into() });
+    let after: Vec<Digest> =
+        target.model.parameters().iter().map(|p| Digest::of_f32(&p.value().to_vec())).collect();
+    assert_eq!(before, after, "a restore that failed partway through changed the parameters anyway");
+}
+
+#[test]
+fn a_varint_that_cannot_fit_gets_its_own_error_not_truncateds() {
+    // Distinct failures get distinct codes: "this number does not fit" and "the file ends early"
+    // are different problems, and reporting the first as the second (with invented byte counts)
+    // sends you looking in the wrong place.
+    let mut s = Snapshot::new();
+    s.put_u64("x", 1);
+    let good = s.to_bytes();
+    // Replace the meta count varint (a single 0x00 right after magic+version+flags) with eleven
+    // continuation bytes: more than a u64 can hold.
+    let mut body = good[..good.len() - 8].to_vec();
+    body.splice(16..17, std::iter::repeat_n(0x80u8, 11));
+    let digest = body.iter().fold(0xcbf2_9ce4_8422_2325u64, |mut h, &b| {
+        h ^= b as u64;
+        h.wrapping_mul(0x100_0000_01b3)
+    });
+    body.extend_from_slice(&digest.to_le_bytes());
+    assert!(matches!(Snapshot::from_bytes(&body).unwrap_err(), Error::BadVarint { .. }));
+}
+
+#[test]
+fn a_snapshot_written_back_out_keeps_the_version_it_was_read_with() {
+    // Unreachable while 1 is the only version, and a trap the day it is not: a v1 file read and
+    // re-serialised must still be a v1 file, not silently relabelled to the build's version.
+    let original = tiny_snapshot().to_bytes();
+    let round_tripped = Snapshot::from_bytes(&original).expect("reads").to_bytes();
+    assert_eq!(original, round_tripped, "a round trip changed the bytes");
+}
+
+#[test]
 fn an_optimizer_restored_onto_the_wrong_weights_is_refused() {
     // The failure this guard exists for: restore AdamW's m and v onto weights it never saw, and
     // training carries on looking perfectly healthy while stepping on averages of someone else's

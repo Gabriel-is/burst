@@ -122,6 +122,10 @@ pub enum Error {
     ParamsMoved { stored: u64, found: u64 },
     /// A shape whose dimensions multiply to more than can exist.
     ImpossibleShape { name: String, shape: Vec<usize> },
+    /// A varint with more continuation bytes than a u64 can hold. Its own variant rather than
+    /// `Truncated`: a number that does not fit and a file that ends early are different failures,
+    /// and reporting one as the other with invented byte counts helps nobody.
+    BadVarint { at: usize },
 }
 
 impl fmt::Display for Error {
@@ -164,6 +168,11 @@ impl fmt::Display for Error {
                 f,
                 "snapshot has {found} {what}, the thing being restored has {wanted}. \
                  This is a snapshot of a different model"
+            ),
+            Error::BadVarint { at } => write!(
+                f,
+                "snapshot has a number at byte {at} with more continuation bytes than a u64 can \
+                 hold. The file is corrupt or was not written by burst"
             ),
             Error::ImpossibleShape { name, shape } => write!(
                 f,
@@ -400,7 +409,10 @@ impl Snapshot {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
+        // self.version, not the build's VERSION: a snapshot read from a v1 file and written back
+        // out must still be a v1 file. Unreachable while 1 is the only version, and a trap the
+        // day it is not — silently relabelling someone's file and changing its digest.
+        out.extend_from_slice(&self.version.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes()); // flags
 
         put_varint(&mut out, self.meta.len() as u64);
@@ -473,9 +485,13 @@ impl Snapshot {
         }
 
         let mut entries: Vec<(String, Value)> = Vec::new();
+        // A set, not a scan over `entries` per entry: the entry count comes out of the file, so a
+        // crafted 1 MB file of a few hundred thousand one-byte names would otherwise be a cheap
+        // way to make the reader do quadratic work.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for _ in 0..r.varint()? {
             let name = r.string()?;
-            if entries.iter().any(|(n, _)| *n == name) {
+            if !seen.insert(name.clone()) {
                 return Err(Error::DuplicateEntry { name });
             }
             let kind = r.u8()?;
@@ -674,14 +690,24 @@ impl Snapshotable for crate::gpt::Gpt {
                 return Err(Error::WrongCount { what: config_word(name), wanted: mine, found: theirs });
             }
         }
+        // Read the dropout entries BEFORE get_params writes anything. All three of them, and
+        // before rather than after, each for a reason a review had to point out:
+        //
+        //  - all three, because an earlier version wrote `dropout.p` and never read it back, so a
+        //    restore into a model with a different rate succeeded and carried on at the wrong one;
+        //  - before, because reading them after get_params meant a missing or wrong-kind dropout
+        //    entry returned an error with the parameters already overwritten. That is the
+        //    "half-restored is worse than not restored, it still runs" failure this module's own
+        //    doc calls impossible. AdamW and Sgd already did it in this order; Gpt was the odd
+        //    one out.
+        let p = from.f32(&key(prefix, "dropout.p"))?;
+        let rng_state = from.u64(&key(prefix, "dropout.rng"))?;
+        let training = from.u64(&key(prefix, "dropout.training"))? != 0;
+
         get_params(from, &key(prefix, "param"), &self.parameters())?;
-        // All three dropout entries, not two. An earlier version wrote `dropout.p` and never read
-        // it back, so a restore into a model with a different rate succeeded and carried on at the
-        // wrong one — silently, with no shape or count mismatch to catch it. Exactly the failure
-        // this module's own doc says it exists to prevent.
-        self.drop.p = from.f32(&key(prefix, "dropout.p"))?;
-        self.drop.set_rng_state(from.u64(&key(prefix, "dropout.rng"))?);
-        self.drop.set_training(from.u64(&key(prefix, "dropout.training"))? != 0);
+        self.drop.p = p;
+        self.drop.set_rng_state(rng_state);
+        self.drop.set_training(training);
         Ok(())
     }
 }
@@ -858,6 +884,7 @@ impl<'a> Reader<'a> {
     }
 
     fn varint(&mut self) -> Result<u64, Error> {
+        let at = self.at;
         let mut v = 0u64;
         let mut shift = 0;
         loop {
@@ -868,7 +895,7 @@ impl<'a> Reader<'a> {
             }
             shift += 7;
             if shift >= 64 {
-                return Err(Error::Truncated { wanted: 1, left: 0 });
+                return Err(Error::BadVarint { at });
             }
         }
     }

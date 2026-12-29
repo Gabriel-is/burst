@@ -149,8 +149,9 @@ fn main() {
 
     // ---------- 3. read it back ----------
     println!("3. On disk");
-    // The PID in the name, as tests/snapshot.rs does: two runs at once must not clash, and on a
-    // shared machine a fixed path under /tmp can be pre-created by somebody else.
+    // The PID in the name, as tests/snapshot.rs does, so two runs at once do not clash. That is
+    // all it is for: a PID is a small guessable space and create_dir_all will follow a planted
+    // symlink, so this is not protection against anything on a shared machine.
     let dir = std::env::temp_dir().join(format!("burst-snapshot-example-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join("origin.burst");
