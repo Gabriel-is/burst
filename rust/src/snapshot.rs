@@ -125,6 +125,9 @@ pub enum Error {
     ImpossibleShape { name: String, shape: Vec<usize> },
     /// An optimizer step count that is negative, or too large to be one.
     ImpossibleStepCount { found: i64 },
+    /// A dropout rate that is not a probability. The raw bits, not an `f32`, so that `Error` can
+    /// stay `Eq` and so that which NaN it was survives the report.
+    ImpossibleDropoutRate { found_bits: u32 },
     /// A varint with more continuation bytes than a u64 can hold. Its own variant rather than
     /// `Truncated`: a number that does not fit and a file that ends early are different failures,
     /// and reporting one as the other with invented byte counts helps nobody.
@@ -177,6 +180,14 @@ impl fmt::Display for Error {
                 "snapshot says this optimizer has taken {found} steps, which is not a number of \
                  steps anything has taken. A negative count would make AdamW's bias correction \
                  negative and flip the sign of every step"
+            ),
+            Error::ImpossibleDropoutRate { found_bits } => write!(
+                f,
+                "snapshot says this model's dropout rate is {}, which is not a probability. \
+                 Dropout::new refuses anything outside 0..=1 for a reason: above 1 the 1/(1 - p) \
+                 scale goes negative, and NaN makes the p == 0.0 fast path false so every mask \
+                 scales to NaN — in both cases the model trains, wrongly and quietly",
+                f32::from_bits(*found_bits)
             ),
             Error::BadVarint { at } => write!(
                 f,
@@ -733,7 +744,13 @@ impl Snapshotable for crate::gpt::Gpt {
         //    "half-restored is worse than not restored, it still runs" failure this module's own
         //    doc calls impossible. AdamW and Sgd already did it in this order; Gpt was the odd
         //    one out.
+        // Checked, not just read. Dropout::new asserts 0..=1 and this path bypassed it, so a
+        // hand-edited or crafted snapshot could restore p = 1.5 or NaN and the model would train.
+        // `t` and the shapes already got this treatment; `p` is the same shape of problem.
         let p = from.f32(&key(prefix, "dropout.p"))?;
+        if !(0.0..=1.0).contains(&p) {
+            return Err(Error::ImpossibleDropoutRate { found_bits: p.to_bits() });
+        }
         let rng_state = from.u64(&key(prefix, "dropout.rng"))?;
         let training = from.u64(&key(prefix, "dropout.training"))? != 0;
 

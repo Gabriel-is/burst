@@ -306,28 +306,79 @@ fn a_run_drawing_real_batches_resumes_bit_identically() {
 
 #[test]
 fn without_the_data_rng_the_same_run_does_not_come_back() {
-    // The control for the test above. Restore the model and the optimizer but leave the sampler's
-    // stream where the extra steps left it, and the resumed run trains on different batches —
-    // silently, with plausible numbers. That is what the Rng impl is for.
+    // The control for the test above, and it has to actually restore something. The first version
+    // of this asserted only that an Rng advances when you draw from it — trivially true, and
+    // nothing to do with the snapshot module. A review caught it, which is embarrassing in a file
+    // whose own header says the negative control is what gives the rest of it teeth.
+    //
+    // What it does now: snapshot the model and the optimizer but NOT the sampler's stream, resume,
+    // and show the run does not come back — because it is drawing different batches.
     let data: Vec<usize> = (0..2000).map(|i| (i * 7 + 3) % 19).collect();
-    let mut rng_a = Rng::new(0xda7a);
-    let model = Gpt::new(CFG, &mut Rng::new(42));
-    let mut opt = AdamW::new(model.parameters(), 0.003);
-    let mut step = |rng: &mut Rng, opt: &mut AdamW| {
-        let (ids, targets) = burst::gpt::random_windows(&data, 16, 4, rng);
-        let loss = model.loss(&ids, &targets, 4, 16);
-        opt.zero_grad();
-        loss.backward();
-        opt.step();
+
+    struct Partial {
+        model: Gpt,
+        opt: AdamW,
+        rng: Rng,
+    }
+
+    impl Partial {
+        fn new(seed: u64) -> Partial {
+            let mut rng = Rng::new(seed);
+            let model = Gpt::new(CFG, &mut rng);
+            let opt = AdamW::new(model.parameters(), 0.003);
+            Partial { model, opt, rng: Rng::new(seed ^ 0xba7c4) }
+        }
+
+        fn steps(&mut self, data: &[usize], n: usize) {
+            for _ in 0..n {
+                let (ids, targets) = burst::gpt::random_windows(data, 16, 4, &mut self.rng);
+                let loss = self.model.loss(&ids, &targets, 4, 16);
+                self.opt.zero_grad();
+                loss.backward();
+                self.opt.step();
+            }
+        }
+
+        /// Everything except the sampler's stream — the mistake this is the control for.
+        fn snapshot_without_the_sampler(&self) -> Snapshot {
+            let mut s = Snapshot::new();
+            self.model.snapshot_into(&mut s, "model");
+            self.opt.snapshot_into(&mut s, "opt");
+            s
+        }
+
+        fn restore_without_the_sampler(&mut self, from: &Snapshot) -> Result<(), Error> {
+            self.model.restore_from(from, "model")?;
+            self.opt.restore_from(from, "opt")
+        }
+
+        /// Including the stream, so the comparison is of the whole state.
+        fn digest(&self) -> Digest {
+            let mut s = self.snapshot_without_the_sampler();
+            self.rng.snapshot_into(&mut s, "data");
+            s.digest()
+        }
+    }
+
+    let straight_through = {
+        let mut p = Partial::new(61);
+        p.steps(&data, 12);
+        p.digest()
     };
-    for _ in 0..5 {
-        step(&mut rng_a, &mut opt);
-    }
-    let at_five = rng_a.state();
-    for _ in 0..3 {
-        step(&mut rng_a, &mut opt);
-    }
-    assert_ne!(rng_a.state(), at_five, "the sampler's stream did not move, so this proves nothing");
+
+    let mut p = Partial::new(61);
+    p.steps(&data, 6);
+    let partial = p.snapshot_without_the_sampler();
+    p.steps(&data, 4); // wander off, advancing the sampler as it goes
+    p.restore_without_the_sampler(&partial).expect("restores");
+    p.steps(&data, 6);
+
+    assert_ne!(
+        straight_through,
+        p.digest(),
+        "leaving the sampler's stream out should NOT reproduce the run; if it does, the positive \
+         test above could be passing without the Rng impl doing anything"
+    );
 }
 
 // ---------- branching ----------
@@ -529,6 +580,54 @@ fn an_optimizer_with_a_short_v_says_so_rather_than_naming_an_entry() {
         fresh.restore(&rebuilt).unwrap_err(),
         Error::WrongCount { what: "optimizer v slots", wanted: 1, found: 2 }
     );
+}
+
+#[test]
+fn an_impossible_dropout_rate_is_refused() {
+    // Dropout::new asserts 0..=1; restore_from bypassed it. Above 1 the 1/(1 - p) scale goes
+    // negative; NaN makes the `p == 0.0` fast path false so every mask scales to NaN. Either way
+    // the model trains, wrongly and quietly — the same failure class as ImpossibleStepCount.
+    let mut r = Run::new(71, 0.1);
+    r.steps(1);
+    let saved = r.snapshot();
+
+    for bad in [1.5f32, -0.1, f32::NAN, f32::INFINITY] {
+        let mut forged = Snapshot::new();
+        for name in saved.names() {
+            let value = if name == "model.dropout.p" {
+                Value::F32(bad)
+            } else {
+                saved.get(name).expect("there").clone()
+            };
+            forged.put(name, value);
+        }
+        let mut target = Run::new(71, 0.1);
+        match target.model.restore_from(&forged, "model") {
+            Err(Error::ImpossibleDropoutRate { found_bits }) => {
+                assert_eq!(found_bits, bad.to_bits(), "reported {found_bits:#x} for {bad}")
+            }
+            other => panic!("a dropout rate of {bad} gave {other:?}"),
+        }
+        // And the model is untouched, since the check runs before anything is written.
+        assert_eq!(target.model.drop.p, 0.1);
+    }
+
+    // The ends of the range are still allowed: 0 is "off" and 1 is "drop everything", which
+    // Dropout::new accepts too.
+    for ok in [0.0f32, 1.0] {
+        let mut forged = Snapshot::new();
+        for name in saved.names() {
+            let value = if name == "model.dropout.p" {
+                Value::F32(ok)
+            } else {
+                saved.get(name).expect("there").clone()
+            };
+            forged.put(name, value);
+        }
+        let mut target = Run::new(71, 0.1);
+        target.model.restore_from(&forged, "model").expect("a rate of 0 or 1 is a probability");
+        assert_eq!(target.model.drop.p, ok);
+    }
 }
 
 #[test]

@@ -1227,7 +1227,7 @@ A snapshot here is all of it.
 
 ```
 cargo run --release --example snapshot          # resume, branch, and read it back
-cargo test --release --test snapshot            # 38 tests, including the negative control
+cargo test --release --test snapshot            # 39 tests, including the negative control
 ```
 
 ### 1. Resume
@@ -1327,6 +1327,11 @@ hold a copy of the same weights, which one wins on restore? The check is "the sa
 `m` and `v` that are averages of someone else's gradients, there is no shape mismatch to catch
 it, and training carries on looking perfectly healthy. Overhead above the raw numbers is 1,883
 bytes, or 0.15%.
+
+The byte total will not match exactly on your machine, and nor will the digests: `meta` holds the
+git commit, whose string length differs between a clean tree and a dirty one, so both the size and
+the digest move with it. The entry count and the number of numbers are the stable figures. A review
+round caught two different byte totals being quoted here for exactly this reason.
 
 ### Failing loudly
 A snapshot read later must either give the right answer or say it cannot. Each of these is an
