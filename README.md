@@ -8,6 +8,13 @@ explaining what it does, and checking it against PyTorch and against float64 ari
 it two things at once: a way to learn what a tensor framework actually does underneath, and a
 research tool for experiments where PyTorch gets in the way.
 
+On top of the framework sits the part that makes it usable for research rather than only for
+reading: a deterministic mode that guarantees the same bits out for the same state in, snapshots
+that save a full run and restore it bit-identically — including branching one saved state into
+several continuations — named taps for reading and modifying activations mid-forward-pass, and
+trajectory recording that streams intermediate states to disk. Each has a runnable example in
+[`rust/examples/`](rust/).
+
 The Rust library is in [`rust/`](rust/README.md), and that is the main body of work. The Python
 files at the top level are the earlier experiments this project grew out of: a tiny GPT, a grokking
 run, and the interpretability pass that found the model inventing clock arithmetic.
