@@ -30,6 +30,7 @@ cargo run --release --example resident_adam -- 512 256   # lesson 20: AdamW on t
 cargo run --release --example grok -- 23 0.5 1000 --trace runs   # appendix: the same run, traced (a few seconds)
 cargo run --release --example determinism     # determinism: the audit and what the mode costs (instant)
 cargo run --release --example hooks           # taps: what they cost, reading, steering (a few seconds)
+cargo run --release --example trajectory      # trajectory: cost, what it records, a killed run
 ```
 
 ## Lessons
@@ -1202,6 +1203,113 @@ CPU's AdamW's weights to within 1e-6 (the GPU fuses multiply-adds, the CPU round
 30 AdamW training steps on the GPU follow 30 on the CPU (every loss within 1e-4 relative, the
 loss more than halves, the final weights agree to 1e-4); and `write` waits for queued work
 that still reads the old numbers.
+
+## Trajectory recording
+The sequence of intermediate states, streamed to disk as they happen. This went in early for one
+reason: it is **nearly free to collect and impossible to backfill**. A run that did not record its
+intermediates cannot be asked about them later — it has to be run again, and if anything about the
+machine or the code has moved, the re-run is a different run.
+
+What it is *for* is measuring structure rather than reusing it: from one origin, where does this
+input travel, where does that one, do they share territory before diverging. Those are questions
+nobody can ask of a closed API, because the intermediate states never come out. Here they are a
+file.
+
+```
+cargo run --release --example trajectory    # cost, what it records, and a killed run
+cargo test --release --test trajectory      # 6 integration tests, 17 unit
+```
+
+```rust
+let mut rec = Recorder::to_file("run.bbtraj", &[("app", "mine")])?;
+let _watch = hooks::watch("block.*", move |name, x| {
+    if name.ends_with(".out") { rec.push(step, name, &x.value()).unwrap(); }
+});
+```
+
+### Streamable, not one giant blob
+Frames are **length-prefixed and appended**, so a writer never needs to know how long the run will
+be or seek back to fix a header, and **a run killed halfway leaves every finished frame readable.**
+The layout also *permits* a reader to walk the file without loading it and skip frames it does not
+want — but the only reader shipped here is `read(&[u8])`, which loads the lot. The format allows
+streaming; this module does not do it yet, and the earlier wording of this paragraph claimed
+otherwise.
+
+That last one is why each frame carries its own digest rather than the file carrying one. A
+whole-file digest would make a killed run lose everything, which for a recording meant to be
+switched on and forgotten is the wrong trade. From the example, truncating a complete 60-frame
+recording:
+
+| bytes kept | frames readable | what it says |
+|---|---|---|
+| 3,933,910 | 60 | complete |
+| 3,933,909 | 59 | ends inside a frame |
+| 2,950,432 | 44 | ends inside a frame |
+| 1,966,955 | 29 | ends inside a frame |
+
+The frame that was not finished is **reported**, not guessed at, and the ones before it are
+returned and correct.
+
+**Every length in the file is bounds-checked, and all of them were not.** Two review rounds found
+four places where a number read out of the file was trusted: the rank and the element count went
+to `Vec::with_capacity` unchecked (a 38-byte file with `rank = u64::MAX` aborted the process with
+"capacity overflow"), and the frame length prefix and the name length were added to an offset
+before being compared, which overflowed in debug and **wrapped past the guard** in release, where
+the next line indexed a slice at 18446744073709551612.
+
+The frame length prefix is the one that matters most: it is read *before* its frame's digest can
+be checked, so a single flipped bit in a real recording reaches it. That is ordinary bit-rot, not
+only a crafted file — and the module's entire contract is that damage is *reported*. All four now
+subtract rather than add, so there is nothing to overflow, and each has a test. The frame digest
+is FNV-1a and unkeyed, so it tells you a file is damaged; it does not let you trust one.
+
+```text
+magic     8 bytes   "BURSTTRJ"
+version   u32       format version; 1 is the only one that exists
+flags     u32       reserved, must be 0
+meta      varint n, then n x (string key, string value)
+then, repeated to the end of the file:
+  varint  how many bytes the rest of this frame is (so a reader can skip it)
+  varint  step
+  string  name
+  varint  rank, then rank x varint dimension
+  f32s    the numbers, little-endian, row-major
+  u64     FNV-1a over this frame's bytes, the length prefix included
+```
+
+### What it costs
+Split three ways, because the tap, the copy and the disk are three separate decisions, and a
+`Sink::Null` that counts bytes without writing them is what makes the split measurable. On an
+Apple M6, a 3-layer 64-wide GPT on 8 x 32 tokens, recording all three block outputs
+(3.1 MB a pass):
+
+| | ms a forward pass | x plain |
+|---|---|---|
+| not recording | 3.170 | 1.000 |
+| recording to nowhere (tap + copy + encode) | 3.370 | 1.063 |
+| recording to a file (the above, plus the disk) | 3.407 | 1.075 |
+
+**Read the noise band before the numbers:** it was 31.5% on that run, against a 7.5% difference,
+so what was measured is "nearly free, to the precision this measurement has" — and the example
+says so itself, including telling you the machine was busy and to re-run it on a quiet one before
+quoting anything. It also refuses to report a measurement at or below the baseline as a negative
+cost, since recording cannot make a forward pass faster.
+
+### What it records
+Each `block.<i>.out` is the residual stream leaving that block. Its size over 20 training steps,
+straight from the example:
+
+```
+| block.0.out | ▁▁▁▁▂▂▂▃▄▄▅▅▆▆▆▇▇▇██  1.444 to 2.568  |
+| block.1.out | ▁▁▁▁▂▂▃▃▄▄▅▅▆▆▆▇▇▇██  1.478 to 7.660  |
+| block.2.out | ▁▁▁▂▂▂▃▃▄▄▅▅▆▆▆▇▇▇██  1.501 to 14.245 |
+```
+
+The picture is not the point; that the intermediate states are a file is.
+
+A test checks the recorded frames against what the live model computed, because a recording
+nobody compared against the model is a file rather than a measurement — and another checks that
+recording does not change what the model computes, for the same reason the taps have one.
 
 ## Surgical tweaking: taps and hooks
 A **tap** is a named point in a computation. The model calls it at each one and carries on with

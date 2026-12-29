@@ -28,6 +28,8 @@
 //! - [`determinism`]: same state in, same bits out. Names every source of non-determinism in
 //!   burst, pins what can be pinned, refuses what cannot, and measures the rest
 //!   ([`determinism::audit`]).
+//! - [`trajectory`]: the sequence of intermediate states, streamed to disk as they happen.
+//!   Length-prefixed frames, so a run killed halfway leaves every finished frame readable.
 //! - [`trace`]: an appendix, tracing runs in blackbox's flight-recorder format, so its reader
 //!   and MCP tools can read them.
 //! - [`data`]: small seeded toy datasets.
@@ -60,6 +62,7 @@ pub mod rng;
 pub mod scalar;
 pub mod tensor;
 pub mod trace;
+pub mod trajectory;
 
 pub use autograd::Var;
 pub use scalar::Value;
