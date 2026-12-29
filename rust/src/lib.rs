@@ -23,6 +23,8 @@
 //!   waiting for each op, and a faster matmul kernel (macOS only).
 //! - [`gpu_backprop`]: lessons 19 and 20, backward, SGD and AdamW on the GPU too: a whole
 //!   training step in one command buffer (macOS only).
+//! - [`hooks`]: surgical tweaking — read and change what a model is thinking, mid-forward-pass.
+//!   Named taps that cost one thread-local read when nothing is attached.
 //! - [`determinism`]: same state in, same bits out. Names every source of non-determinism in
 //!   burst, pins what can be pinned, refuses what cannot, and measures the rest
 //!   ([`determinism::audit`]).
@@ -42,6 +44,7 @@ pub mod gpt;
 #[cfg(target_os = "macos")]
 pub mod gpu_backprop;
 pub mod grok;
+pub mod hooks;
 pub mod kernels;
 #[cfg(target_os = "macos")]
 pub mod metal;

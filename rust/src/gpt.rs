@@ -273,10 +273,25 @@ impl Block {
     /// on attention's output just before it is added back (`resid_dropout`), and on the MLP's
     /// output just before it is added back. The residual path itself is never dropped.
     pub fn forward_dropout(&self, x: &Var, drop: &Dropout) -> Var {
+        self.forward_tapped(x, drop, "")
+    }
+
+    /// The same, with [`crate::hooks`] taps at `<prefix>.attn`, `<prefix>.mlp` and
+    /// `<prefix>.out`. An empty prefix still taps, under `attn`, `mlp` and `out`.
+    ///
+    /// With no hooks attached every tap is one thread-local `bool` read and a refcount bump, so
+    /// this is the only body: having an untapped copy beside it would be two things to keep in
+    /// step for no measurable gain. `tests/hooks.rs` checks the output is bit-identical to the
+    /// pre-taps model.
+    pub fn forward_tapped(&self, x: &Var, drop: &Dropout, prefix: &str) -> Var {
+        let name = |part: &str| if prefix.is_empty() { part.to_string() } else { format!("{prefix}.{part}") };
         let a = self.att.forward_causal_dropout(&self.ln1.forward(x), drop);
+        let a = crate::hooks::tap(&name("attn"), &a);
         let x = x + &drop.apply(&a);
         let h = self.fc.forward(&self.ln2.forward(&x)).gelu();
-        &x + &drop.apply(&self.proj.forward(&h))
+        let m = self.proj.forward(&h);
+        let m = crate::hooks::tap(&name("mlp"), &m);
+        crate::hooks::tap(&name("out"), &(&x + &drop.apply(&m)))
     }
 
     pub fn parameters(&self) -> Vec<Var> {
@@ -338,14 +353,17 @@ impl Gpt {
         // Dropout (lesson 15) also goes on the token + position vectors, as nanoGPT's
         // `transformer.drop`. With dropout off, every apply hands back its input unchanged.
         let mut x = self.drop.apply(&(&self.tok.forward(ids, batch, len) + &self.pos.narrow(0, 0, len)));
-        for b in &self.blocks {
-            x = b.forward_dropout(&x, &self.drop);
+        x = crate::hooks::tap("embed", &x);
+        for (i, b) in self.blocks.iter().enumerate() {
+            x = crate::hooks::tap(&format!("block.{i}.in"), &x);
+            x = b.forward_tapped(&x, &self.drop, &format!("block.{i}"));
         }
-        let h = self.ln_f.forward(&x).reshape(&[batch * len, w]);
-        match &self.head {
+        let h = crate::hooks::tap("final_norm", &self.ln_f.forward(&x)).reshape(&[batch * len, w]);
+        let logits = match &self.head {
             Some(head) => head.forward(&h),
             None => h.matmul(&self.tok.weight.t()),
-        }
+        };
+        crate::hooks::tap("logits", &logits)
     }
 
     /// Mean cross-entropy (in nats) of predicting `targets` (the same grid shifted by one).
