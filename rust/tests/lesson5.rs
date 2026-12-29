@@ -198,6 +198,122 @@ fn pairwise_sum_stays_accurate_where_left_to_right_fails() {
     let err = |v: f32| ((v as f64 - truth) / truth).abs();
     assert!(err(left_to_right) > 0.1, "left to right was unexpectedly fine: {left_to_right}");
     assert!(err(pairs) < 1e-6, "pairwise sum off by {}", err(pairs));
+
+    // The exact values, not just the inequalities. `src/tensor.rs` and the README both quote
+    // these, and a figure in a teaching repo is the product: the only way to keep a documented
+    // number true is to make a test fail when it stops being true.
+    //
+    // This doubles as a canary for accidental re-association. Every value below came out
+    // bit-identical across `rustc -C opt-level=0` and `-C opt-level=3`, both cargo profiles, and
+    // the same loop in C built with `cc -O2 -ffp-contract=off`. If a compiler flag, a fast-math
+    // setting or a vectorised rewrite ever reorders this sum, these are the assertions that
+    // notice.
+    //
+    // The baseline matters when quoting a percentage, so: `truth` here is 0.1f64 * 2^24 =
+    // 1,677,721.6, the decimal intent. The exact f32 total is 1,677,721.625, because 0.1 is not
+    // 0.1 in f32 either — and being the larger of the two, it gives the SMALLER overshoot. See
+    // `the_two_baselines_give_the_percentages_the_docs_quote` below, which pins both pairs; an
+    // earlier version of this comment had them the wrong way round, and they were the only
+    // figures here that no test checked.
+    assert_eq!(left_to_right, 1_935_089.0, "the documented left-to-right total changed");
+    assert_eq!(pairs, 1_677_721.8, "the documented pairwise total changed");
+    assert!(
+        left_to_right as f64 > truth,
+        "left to right should come out HIGH, not low: 0.1 is more than half the gap between \
+         neighbouring floats up there, so it rounds up more often than down"
+    );
+    let overshoot = (left_to_right as f64 - truth) / truth * 100.0;
+    assert!((overshoot - 15.34).abs() < 0.01, "the documented 15.3% is now {overshoot:.2}%");
+}
+
+#[test]
+fn the_left_to_right_sum_has_not_reached_where_it_would_stall() {
+    // Why `src/tensor.rs` does not quote 2,097,152: that is where the accumulator stalls for
+    // good, when the gap between floats reaches 0.25 and adding 0.1 rounds to nothing. It is a
+    // real number about a different computation — reaching it takes 18,073,720 additions, and
+    // the sum above only has 16,777,216. Quoting it there overstated the error by 10 points.
+    //
+    let stall = 2_097_152.0f32; // 2^21
+    assert_eq!(stall + 0.1, stall, "2^21 should be where adding 0.1 stops doing anything");
+    // The documented reason, not just the effect: the gap between neighbouring floats reaches
+    // 0.25 here, and 0.1 is less than half of that, so it rounds to nothing. This was the last
+    // figure in the comment that nothing checked.
+    assert_eq!(f32::from_bits(stall.to_bits() + 1) - stall, 0.25, "the documented gap at 2^21");
+    // And just below, where the gap is 0.125 and 0.1 is more than half of it, so it rounds up.
+    let below = 1_048_576.0f32; // 2^20
+    assert_eq!(f32::from_bits(below.to_bits() + 1) - below, 0.125, "the documented gap at 2^20");
+    // One float below the stall, 0.1 still moves it: the stall is exactly at 2^21, not before.
+    let just_under = f32::from_bits(stall.to_bits() - 1);
+    assert_ne!(just_under + 0.1, just_under);
+
+    // And count all the way, rather than asserting 18,073,720 in prose. It is 18 million float
+    // adds, which is a fraction of a second — the comment used to guess "a few hundred million"
+    // and use that as a reason not to check, which in a fix for an unchecked number was poor.
+    let mut acc = 0.0f32;
+    let mut additions = 0u64;
+    loop {
+        let next = acc + 0.1;
+        if next == acc {
+            break;
+        }
+        acc = next;
+        additions += 1;
+    }
+    assert_eq!(acc, stall, "the accumulator should come to rest exactly at 2^21");
+    assert_eq!(additions, 18_073_720, "the documented number of additions to reach the stall");
+    assert!(
+        additions > (1 << 24),
+        "the whole point: reaching the stall takes more additions ({additions}) than the \
+         documented sum has ({}), so the stalling value is not that sum's answer",
+        1u64 << 24
+    );
+}
+
+#[test]
+fn the_two_baselines_give_the_percentages_the_docs_quote() {
+    // Which baseline a percentage is against changes its last two digits, and `src/tensor.rs`
+    // quotes all four numbers. The exact f32 total is larger than the decimal intent, so the
+    // overshoot against it is smaller — stated here as an assertion rather than as prose,
+    // because stated as prose it came out backwards.
+    let left_to_right = 1_935_089.0f64;
+    let pairwise = 1_677_721.75f64; // the f32 the documented "1,677,721.8" actually is
+    let decimal = 0.1f64 * (1u64 << 24) as f64; // 1,677,721.6
+    let exact = (0.1f32 as f64) * (1u64 << 24) as f64; // 1,677,721.625
+    assert!(exact > decimal, "the exact f32 total should be the larger baseline");
+
+    let pct = |value: f64, base: f64| (value - base) / base * 100.0;
+    // 1e-6, not 5e-7: the two baselines differ by about 1.7e-6, so this still tells them apart,
+    // and the tightest of these four gaps was using 90% of a 5e-7 budget.
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+
+    assert!(close(pct(left_to_right, decimal), 15.340292), "{}", pct(left_to_right, decimal));
+    assert!(close(pct(left_to_right, exact), 15.340291), "{}", pct(left_to_right, exact));
+    assert!(close(pct(pairwise, decimal), 0.0000089), "{}", pct(pairwise, decimal));
+    assert!(close(pct(pairwise, exact), 0.0000075), "{}", pct(pairwise, exact));
+    // And the direction, which is the bit that was written down wrong:
+    assert!(
+        pct(left_to_right, exact) < pct(left_to_right, decimal),
+        "the larger baseline must give the smaller overshoot"
+    );
+}
+
+#[test]
+fn the_other_numbers_the_docs_quote_are_pinned_too() {
+    // `src/tensor.rs` claims "every figure here is checked by a test", and the README quotes two
+    // more: that ten 0.1s come to 1.0000001192, and that the gap between neighbouring floats at
+    // 2^24 is 2. A claim about pinning figures has to pin all of them.
+    let mut ten = 0.0f32;
+    for _ in 0..10 {
+        ten += 0.1;
+    }
+    assert_eq!(ten, 1.000_000_1, "the documented value of ten 0.1s added up");
+    assert_ne!(ten, 1.0);
+
+    let big = 16_777_216.0f32; // 2^24
+    assert_eq!(f32::from_bits(big.to_bits() + 1) - big, 2.0, "the documented gap at 2^24");
+
+    // And the exact f32 total the comment gives as the other baseline.
+    assert_eq!((0.1f32 as f64) * (1u64 << 24) as f64, 1_677_721.625);
 }
 
 #[test]
