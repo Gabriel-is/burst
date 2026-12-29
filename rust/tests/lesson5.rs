@@ -225,14 +225,33 @@ fn the_left_to_right_sum_has_not_reached_where_it_would_stall() {
     // real number about a different computation — reaching it takes 18,073,720 additions, and
     // the sum above only has 16,777,216. Quoting it there overstated the error by 10 points.
     //
-    // Counting all the way is a few hundred million float adds, so this checks the boundary
-    // instead: 2^21 is a fixed point, and the value the real sum reaches is below it.
     let stall = 2_097_152.0f32; // 2^21
     assert_eq!(stall + 0.1, stall, "2^21 should be where adding 0.1 stops doing anything");
-    assert!(1_935_089.0f32 < stall, "the sum's actual total is below the stalling value");
     // One float below the stall, 0.1 still moves it: the stall is exactly at 2^21, not before.
     let just_under = f32::from_bits(stall.to_bits() - 1);
     assert_ne!(just_under + 0.1, just_under);
+
+    // And count all the way, rather than asserting 18,073,720 in prose. It is 18 million float
+    // adds, which is a fraction of a second — the comment used to guess "a few hundred million"
+    // and use that as a reason not to check, which in a fix for an unchecked number was poor.
+    let mut acc = 0.0f32;
+    let mut additions = 0u64;
+    loop {
+        let next = acc + 0.1;
+        if next == acc {
+            break;
+        }
+        acc = next;
+        additions += 1;
+    }
+    assert_eq!(acc, stall, "the accumulator should come to rest exactly at 2^21");
+    assert_eq!(additions, 18_073_720, "the documented number of additions to reach the stall");
+    assert!(
+        additions > (1 << 24),
+        "the whole point: reaching the stall takes more additions ({additions}) than the \
+         documented sum has ({}), so the stalling value is not that sum's answer",
+        1u64 << 24
+    );
 }
 
 #[test]
