@@ -842,7 +842,7 @@ fn a_duplicated_entry_name_is_refused() {
     // Rename "other" to "same " -> same length, so no varint changes. Then make it exactly equal.
     let bytes = forge(good, |b| {
         let at = b.windows(5).position(|w| w == b"other").expect("the name is in there");
-        b[at..at + 5].copy_from_slice(b"same ");
+        b[at..at + 5].copy_from_slice(b"same\0");
     });
     // Not equal yet (trailing NUL), so this one reads fine; the point is the forge works.
     assert!(Snapshot::from_bytes(&bytes).is_ok());

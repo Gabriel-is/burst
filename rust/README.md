@@ -1359,6 +1359,13 @@ an error rather than an overflow. There is a test that feeds it a crafted file w
 before anything is written, because a model half-restored is worse than one not restored — it
 still runs.
 
+**That guarantee is per `Snapshotable`, not per composite**, and it is worth being exact because an
+unqualified version of this sentence is the kind of claim this repo keeps getting wrong. `Gpt`,
+`AdamW` and `Sgd` each honour it. A composite subject whose `restore_from` calls two of them in
+turn — as `examples/snapshot.rs` does — does not: a snapshot with good `model.*` entries and a bad
+`opt.*` one restores the weights and then fails. Snapshot the subject before restoring into it if
+you need the stronger property across a composite.
+
 ## Trajectory recording
 The sequence of intermediate states, streamed to disk as they happen. This went in early for one
 reason: it is **nearly free to collect and impossible to backfill**. A run that did not record its
