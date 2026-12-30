@@ -13,6 +13,47 @@ jobs:
     with:
       runs-on: '"macos-latest"'
       working-directory: rust
-      # TODO(factory): turn fmt on and tighten clippy to -D warnings after a cargo fmt + clippy cleanup PR (TTT Factory task).
+      # fmt and clippy are left at the reusable workflow's defaults: fmt on, clippy -D warnings.
+
+  msrv:
+    # Cargo.toml claims rust-version = "1.87". Nothing verified that until this job.
+    # Measured with the compiler, after lowering the field so cargo could not answer from the
+    # field alone: 1.87 builds; 1.86 fails with `unstable library feature
+    # unsigned_is_multiple_of` at src/exact.rs:30:14 and src/exact.rs:77:10 — the two
+    # is_multiple_of call sites, at #10's merge, at main and here.
+    #
+    # fmt is off here. clippy is NOT off: factory-ci's clippy step has no `if:`, so
+    # clippy-args: "" still runs clippy with nothing denied. Deny-by-default lints can still
+    # fail this job. That is tolerable but it is not "clippy is off", and an older toolchain
+    # carries a different lint set, so a future failure here may have nothing to do with the
+    # minimum version. The build and the tests are what the claim is about.
+    #
+    # This check is ONE-SIDED: toolchain "1.87" duplicates rust-version = "1.87", so RAISING the
+    # real requirement fails the job, but LOWERING rust-version goes unnoticed. Reading the field
+    # from Cargo.toml instead of pinning it twice would close that.
+    #
+    # macOS, not Linux, and that is a deliberate trade. The Metal modules are gated behind
+    # cfg(target_os = "macos"), so a Linux MSRV job compiles them out. Note precisely what that
+    # buys: the CURRENT blocker above is in platform-neutral code, so a Linux job would have
+    # caught this one. macOS buys FORWARD coverage of the Metal modules' own MSRV, not detection
+    # of the failure cited here.
+    #
+    # The cost is a SECOND macOS job per PR, and the reason that matters is queue depth rather
+    # than a pool that refuses to serve. Measured from the Actions API for 2026-12-29 (UTC),
+    # workflow "ci", job "rust / rust": 48 runs, 22 cancelled, 20 of them never assigned a
+    # runner. SIXTEEN of the 22 were cancelled within 120s of a newer run on the same ref —
+    # this repo's own `concurrency: cancel-in-progress: true`, not the queue. Five of the
+    # remaining six were cancelled at 901-902s with no runner, a hard ~15 minute cap. Longest
+    # wait with no runner: 902s.
+    #
+    # So the failure mode is: macOS runner assignment takes minutes, ordinary push cadence
+    # outruns it, and the previous run never reports. Doubling the queue depth per PR makes that
+    # strictly more likely, which is the argument for moving this to ubuntu-latest once the
+    # CPU/Metal split covers the Metal MSRV on the macOS leg.
+    uses: Gabriel-is/factory-ci/.github/workflows/rust.yml@v1
+    with:
+      runs-on: '"macos-latest"'
+      working-directory: rust
+      toolchain: "1.87"
       fmt: false
-      clippy-args: "-D clippy::correctness -D clippy::suspicious"
+      clippy-args: ""
