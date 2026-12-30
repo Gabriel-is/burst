@@ -140,7 +140,11 @@ pub struct Histogram {
     /// Finite values above `hi`. See [`Histogram::below`]. Not in `counts`.
     pub above: usize,
     /// True when there are no usable bucket edges, so the row labels describe no real bucket and
-    /// nothing was placed in one.
+    /// nothing was placed in one. `lo` and `hi` are then `0.0` and `1.0`.
+    ///
+    /// **Invariant, and the reason this type is safe to read:** `lo` and `hi` are always finite
+    /// and `hi - lo` is always finite, whatever was passed in. Anything deriving a bucket width
+    /// from them can do so without checking.
     ///
     /// Three causes: nothing in the input was finite, so no range could be derived; an explicit
     /// `range` had a non-finite endpoint; or the range was finite at both ends but *wider* than
@@ -165,7 +169,14 @@ impl Histogram {
     /// ASCII bars, one row a bucket, scaled to `width` characters.
     pub fn to_text(&self, width: usize) -> String {
         let peak = self.counts.iter().copied().max().unwrap_or(0).max(1);
+        // Safe to derive without checking: `histogram` guarantees `lo` and `hi` are finite and
+        // `hi - lo` is finite. This line recomputing the width unguarded is what let the
+        // non-finite-range bug print NaN row labels after the bucketing itself had been fixed.
         let span = (self.hi - self.lo) / self.counts.len().max(1) as f32;
+        debug_assert!(
+            span.is_finite(),
+            "Histogram must never hold edges a width cannot come from"
+        );
         let mut s = String::new();
         for (i, &c) in self.counts.iter().enumerate() {
             let from = self.lo + span * i as f32;
@@ -216,37 +227,44 @@ impl Histogram {
 /// is counted in [`Histogram::unplaceable`], and [`Histogram::no_usable_range`] is set.
 pub fn histogram(xs: &[f32], bins: usize, range: Option<(f32, f32)>) -> Histogram {
     let bins = bins.max(1);
-    let mut no_usable_range = false;
-    let (lo, hi) = match range {
-        // A non-finite endpoint has to be caught before anything else. With an infinite or NaN
-        // edge, `span` is infinite or NaN, every `t` is NaN, and `(NaN as isize)` saturates to 0,
-        // so every value lands in bucket 0 with a confident count -- the very bug `below`/`above`
-        // exist to prevent, reintroduced one match arm away from the fix for it.
-        Some((a, b)) if !a.is_finite() || !b.is_finite() => {
-            no_usable_range = true;
-            (0.0, 1.0)
-        }
-        Some((a, b)) if a <= b => (a, b),
+    // Pick candidate edges, then validate them in ONE place. Every earlier version of this
+    // function validated in the arm it had just thought of -- first the clamping, then non-finite
+    // endpoints, then a span too wide to represent -- and a fourth variant was still reachable
+    // because `to_text` derived the bucket width from `lo`/`hi` all over again, with no guard at
+    // all. Four instances of one mistake in four branches. The property is "bucket width is
+    // computed once, after validation", so this function now guarantees that `lo` and `hi` are
+    // finite and that `hi - lo` is finite, and everything downstream -- here and in `to_text` --
+    // can derive a width from them without checking anything.
+    let (mut lo, mut hi) = match range {
         // Reversed: the caller almost certainly swapped the arguments. Sorting beats filing
         // everything as out of range, which is what the comparison below would otherwise do.
-        Some((a, b)) => (b, a),
+        Some((a, b)) if b < a => (b, a),
+        Some((a, b)) => (a, b),
         None => {
             let st = Stats::of(xs);
-            if st.min.is_finite() && st.max.is_finite() {
-                // A flat distribution would otherwise be a single infinitely thin bucket.
-                if st.min == st.max {
-                    (st.min - 0.5, st.max + 0.5)
-                } else {
-                    (st.min, st.max)
-                }
+            // A flat distribution would otherwise be a single infinitely thin bucket. NaN edges
+            // (nothing finite in the input) fall through to the validation below rather than
+            // being special-cased here.
+            if st.min == st.max {
+                (st.min - 0.5, st.max + 0.5)
             } else {
-                // Every value was NaN or infinite, so there is no range to derive. Say so rather
-                // than labelling the rows NaN and leaving the reader to work it out.
-                no_usable_range = true;
-                (0.0, 1.0)
+                (st.min, st.max)
             }
         }
     };
+    let mut no_usable_range = false;
+    if !lo.is_finite() || !hi.is_finite() || !(hi - lo).is_finite() {
+        // No edges worth printing: nothing finite to derive them from, a non-finite endpoint, or
+        // a range wider than f32 can represent (`f32::MAX - -f32::MAX` overflows to infinity).
+        no_usable_range = true;
+        lo = 0.0;
+        hi = 1.0;
+    }
+    let span = hi - lo;
+    debug_assert!(
+        span.is_finite(),
+        "the validation above is what makes every width derivable"
+    );
     let mut counts = vec![0usize; bins];
     let (mut skipped, mut below, mut above, mut unplaceable) = (0usize, 0usize, 0usize, 0usize);
     let mut span = hi - lo;
@@ -330,10 +348,20 @@ fn under(name: &str, prefix: &str) -> bool {
     // Writing the separator is a natural way to spell a path prefix, and segment matching made
     // `only("model.param.")` match nothing at all -- a regression introduced by the fix for bare
     // prefixes. An empty prefix still means everything, as it did before.
-    let prefix = prefix.strip_suffix('.').unwrap_or(prefix);
+    // Order matters here, and it is the whole fix. Stripping first and *then* testing for an
+    // empty prefix meant `only(".")` became `only("")`, which means everything -- so a prefix
+    // naming no path at all returned the entire diff and reported nothing unusual. Testing the
+    // prefix as given first keeps "" meaning everything while "." matches nothing.
+    //
+    // I also wrote two extra guards here (a non-empty filter on the strip, and an all-dots check)
+    // and then found by mutation that neither was load-bearing: with the ordering right, "." and
+    // ".." already match nothing, because `strip_prefix("")` returns the whole name and a name
+    // does not start with ".". They were belt-and-braces over a structural fix, which is dead code
+    // dressed as caution, so they are gone. The test that pins this reds against the old ordering.
     if prefix.is_empty() {
         return true;
     }
+    let prefix = prefix.strip_suffix('.').unwrap_or(prefix);
     name == prefix || name.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('.'))
 }
 
@@ -1379,11 +1407,80 @@ mod tests {
         assert!(h.no_usable_range, "a range this wide has no usable edges");
         assert_eq!(h.unplaceable, 3);
         assert_eq!(h.counts.iter().sum::<usize>(), 0);
-        assert!(h.to_text(10).contains("no usable bucket edges"));
+        let text = h.to_text(10);
+        assert!(text.contains("no usable bucket edges"));
+        // The assertion this test was missing, in the PR about tests that are one assertion away
+        // from the bug: its sibling checks for NaN labels and this one did not, which is exactly
+        // how `to_text`'s unguarded width survived three rounds.
+        assert!(!text.contains("NaN |"), "no NaN row labels: {text}");
+        assert!(!text.contains("inf |"), "and no infinite ones either: {text}");
 
         // A merely enormous but representable span still works.
         let ok = histogram(&[-1e38, 0.0, 1e38], 4, Some((-1e38, 1e38)));
         assert!(!ok.no_usable_range, "2e38 is finite, so these buckets are real");
         assert_eq!(ok.counts.iter().sum::<usize>(), 3);
+    }
+
+    #[test]
+    fn a_prefix_made_only_of_dots_selects_nothing_not_everything() {
+        // only(".") returned the WHOLE diff with selected_nothing = None, because stripping the
+        // trailing dot left an empty string and an empty prefix means everything. A prefix that
+        // is empty only after stripping names no path.
+        //
+        // Mutation: drop the all-dots check in `under` -> only(".") returns every entry.
+        let mut a = Snapshot::new();
+        let mut b = Snapshot::new();
+        a.put_tensor("model.param.0", &Tensor::from_vec(vec![1.0], &[1]));
+        b.put_tensor("model.param.0", &Tensor::from_vec(vec![2.0], &[1]));
+        let d = diff(&a, &b);
+        for p in [".", "..", "..."] {
+            let sel = d.only(p);
+            assert_eq!(sel.changed.len(), 0, "`{p}` names no path");
+            assert_eq!(
+                sel.selected_nothing(),
+                Some(p),
+                "`{p}` selected nothing, and must say so"
+            );
+        }
+        // The genuinely empty prefix still means everything.
+        assert_eq!(d.only("").changed.len(), 1);
+    }
+
+    #[test]
+    fn a_histogram_always_holds_edges_a_width_can_come_from() {
+        // The invariant that makes the type safe to read, and the thing four separate patches were
+        // each a local approximation of. Every path through the range logic, including the ones
+        // that produced the first four bugs, must leave finite edges and a finite span -- so that
+        // nothing downstream, here or in to_text, has to check.
+        //
+        // Mutation: remove the `lo = 0.0; hi = 1.0;` reset in the validation block -> the
+        // non-finite cases below leave NaN or infinite edges and the span assertion fails.
+        let ranges = [
+            None,
+            Some((0.0f32, 1.0f32)),
+            Some((1.0, 0.0)),
+            Some((0.0, f32::INFINITY)),
+            Some((f32::NEG_INFINITY, f32::INFINITY)),
+            Some((f32::NAN, f32::NAN)),
+            Some((f32::NAN, 1.0)),
+            Some((-f32::MAX, f32::MAX)),
+            Some((7.0, 7.0)),
+        ];
+        let inputs: [&[f32]; 4] = [&[0.0, 1.0, 5.0], &[], &[f32::NAN, f32::INFINITY], &[-1e30, 0.0, 1e30]];
+        for xs in inputs {
+            for r in ranges {
+                let h = histogram(xs, 4, r);
+                assert!(h.lo.is_finite(), "{xs:?} {r:?}: lo must be finite, got {}", h.lo);
+                assert!(h.hi.is_finite(), "{xs:?} {r:?}: hi must be finite, got {}", h.hi);
+                assert!((h.hi - h.lo).is_finite(), "{xs:?} {r:?}: the span must be finite");
+                // And the labels that come out of it are real numbers.
+                let text = h.to_text(10);
+                assert!(!text.contains("NaN |"), "{xs:?} {r:?}: NaN row label in {text}");
+                assert!(!text.contains("inf |"), "{xs:?} {r:?}: infinite row label in {text}");
+                // Accounting still balances on every one of these paths.
+                let total = h.counts.iter().sum::<usize>() + h.below + h.above + h.skipped + h.unplaceable;
+                assert_eq!(total, xs.len(), "{xs:?} {r:?}: lost or duplicated a value");
+            }
+        }
     }
 }

@@ -1228,7 +1228,7 @@ A snapshot here is all of it.
 
 ```
 cargo run --release --example snapshot          # resume, branch, and read it back
-cargo test --release --test snapshot            # 40 tests, including the negative control
+cargo test --release --test snapshot            # 42 tests, including the negative control
 ```
 
 ### 1. Resume
@@ -1482,7 +1482,7 @@ viewer.
 
 ```
 cargo run --release --example inspect     # all five, on a real model
-cargo test --release inspect              # 40 tests
+cargo test --release inspect              # 42 tests
 ```
 
 | | |
@@ -1553,15 +1553,36 @@ match bit for bit` — true, and useless, for a run that was already broken befo
 snapshot. `diff` still reports changes rather than state (that is `Stats`'s job), but it now names
 which unchanged entries were never numbers.
 
-**Then the fix for *that* had the same bug a third time.** Guarding the endpoints is not enough:
+**Then the fix for *that* had the same bug a third time, and a fourth.** Guarding the endpoints is not enough:
 both can be finite while the span between them is not, because `f32::MAX - -f32::MAX` overflows to
 infinity. `Some((-f32::MAX, f32::MAX))` put the whole input in bucket 0 with a confident count and
 no notice, exactly as before. The property that has to be finite is the *width*, not the ends. I
 found this one by probing my own fix rather than waiting for review to find it, which is the only
 reason it is in this PR rather than in another follow-up.
 
-Every fix was checked by breaking it and confirming the test goes red — thirteen mutations,
-thirteen failures. That mattered more than it sounds: the original blow-up bug survived a suite that was one
+**The fourth was the one that mattered, because it showed why the first three kept happening.**
+`to_text` derived the bucket width from `lo`/`hi` all over again, with no guard at all, so fixing
+the bucketing left the row labels still printing `NaN`. Four instances of one mistake in four
+branches, each patched where it was found. The actual property is *bucket width is computed once,
+after validation* — so `histogram` now picks candidate edges, validates them in one place, and
+guarantees that `lo` and `hi` are finite and `hi - lo` is finite. Everything downstream can derive
+a width without checking, and there is no longer a branch for a fifth variant to hide in.
+
+That is pinned by a property test rather than an example: 36 combinations of input and range,
+asserting finite edges, no `NaN` or `inf` row labels, and that
+`counts.sum() + below + above + skipped + unplaceable == xs.len()` on every path.
+
+Two smaller ones from the same round. `only(".")` returned the **entire** diff, because the
+trailing dot was stripped before the empty-prefix test and `only("")` means everything — a prefix
+naming no path at all came back as the whole run. The fix is the ordering. And the test for the
+third histogram variant was missing the `NaN`-label assertion its sibling had: one assertion away
+from catching `to_text`, in the change about being one assertion away.
+
+Every fix was checked by breaking it and confirming the test goes red — sixteen mutations, sixteen
+failures. Two *further* mutations came back green, which was the useful part: a pair of guards I
+had added turned out to be dead code, because the real fix was the ordering, and a test passing
+for a different reason than its comment claims is the thing this whole change is about. They came
+back out rather than staying in as caution. That mattered more than it sounds: the original blow-up bug survived a suite that was one
 argument away from exercising the broken path, which is the same reason the explicit-range bug
 survived, and the same reason its own fix shipped with a fresh instance of the bug inside it. Three
 times in one module, twice in a fix for the thing itself.
