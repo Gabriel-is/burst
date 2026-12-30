@@ -1592,7 +1592,15 @@ the change about being one assertion away.
 Every fix is pinned by a test, and every test was checked by breaking the fix and confirming the
 test goes red. Each mutation is named in a comment beside the test that catches it — fourteen of
 them, countable with `grep -c 'Mutation:' src/inspect.rs`, rather than a tally you would have to
-take on trust.
+take on trust. All fourteen were applied one at a time and all fourteen red their named test.
+
+Two of those annotations were wrong until review caught them, and the reason is worth a line: they
+named an endpoint-finiteness check that had stopped being reachable when the validation arms were
+consolidated. Any non-finite endpoint forces a non-finite width, so the width clause alone catches
+every case and the endpoint clause could never fire. It was live before the consolidation and
+nobody re-checked it after — a guard that cannot fire, described by a comment as the thing a test
+catches, which is the same defect as a test that cannot fail. The clause is gone and both
+annotations now name the clause that does the work.
 
 **One of those mutations came back green, and reading it wrongly cost a round.** Deleting the
 all-dots guard left every test passing, so it went out as dead code and this paragraph said the

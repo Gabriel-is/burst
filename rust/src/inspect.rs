@@ -253,12 +253,24 @@ pub fn histogram(xs: &[f32], bins: usize, range: Option<(f32, f32)>) -> Histogra
         }
     };
     let mut no_usable_range = false;
-    if !lo.is_finite() || !hi.is_finite() || !(hi - lo).is_finite() {
-        // No edges worth printing, for any of three reasons: nothing finite to derive them from;
-        // a non-finite endpoint; or a range wider than f32 can represent, where both ends are
-        // finite but `f32::MAX - -f32::MAX` overflows to infinity. The third is why the test is on
-        // the width rather than the endpoints -- guarding the ends was the third variant of this
-        // bug, and the second one that shipped inside a fix for it.
+    // The width alone, because testing the endpoints as well was dead code. Any non-finite
+    // endpoint forces a non-finite difference -- `inf - inf` and `NaN - anything` are NaN,
+    // `±inf - finite` is `±inf` -- so `!lo.is_finite() || !hi.is_finite() ||` could never be the
+    // clause that fired. Checked rather than argued: no pair drawn from NaN, ±inf, ±0.0, ±1.0,
+    // ±f32::MAX, ±f32::MIN_POSITIVE, ±the smallest subnormal and ±1e38 reaches it (225
+    // combinations, zero hits), and deleting it left all 379 tests green.
+    //
+    // It was live before the arms were consolidated and nobody re-checked it afterwards, which is
+    // how two mutation annotations below ended up naming it as the thing their test catches, when
+    // it catches nothing. A guard that cannot fire is the same defect as a test that cannot fail.
+    //
+    // (Written without the literal annotation marker on purpose: the README's claim is that
+    // `grep -c` for it returns the number of mutations, and prose *about* the markers would
+    // inflate the count. The check caught this comment doing exactly that.)
+    if !(hi - lo).is_finite() {
+        // No usable edges, for either of two reasons: nothing finite in the input to derive them
+        // from (`Stats::min`/`max` are NaN then), or a range wider than f32 can represent, where
+        // both ends are finite but `f32::MAX - -f32::MAX` overflows to infinity.
         no_usable_range = true;
         lo = 0.0;
         hi = 1.0;
@@ -349,9 +361,12 @@ fn under(name: &str, prefix: &str) -> bool {
     // I deleted an all-dots guard here once, because mutating it away left every test green. That
     // was wrong, and the mistake is worth keeping written down: a green mutation means dead *under
     // the tests you have*, not dead in general. The corpus simply had no name beginning with a dot.
-    // Give it one -- `.hidden` -- and `only(".")` selects it, because `strip_prefix(".")` leaves
-    // `hidden`, which is not empty and does not start with another dot. So the guard was live all
-    // along and the test was incomplete.
+    // Give it one -- `.hidden` -- and `only(".")` selects it without this guard. The mechanism is
+    // the empty prefix, not a stripped name: `strip_suffix('.')` turns the prefix `"."` into `""`,
+    // and `".hidden".strip_prefix("")` leaves `.hidden`, whose remainder starts with `'.'`, so the
+    // last line matches. (An earlier version of this comment described the strip as happening to
+    // the name, which is not what the code does.) So the guard was live all along and the test was
+    // incomplete.
     //
     // The rule that follows: before deleting a guard a green mutation flagged, construct an input
     // that should reach it. If you cannot, it is dead. If you can and the tests still pass, the
@@ -1115,7 +1130,8 @@ mod tests {
 
     #[test]
     fn a_reversed_range_is_sorted_rather_than_rejecting_everything() {
-        // Mutation: drop the `Some((a, b)) if a <= b` arm so the reversed pair is used as given
+        // Mutation: drop the `Some((a, b)) if b < a => (b, a)` arm so the reversed pair is used as
+        // given
         // -> span is negative, every value reads as below `lo`, and counts sums to 0.
         let h = histogram(&[0.25, 0.75], 4, Some((1.0, 0.0)));
         assert_eq!((h.lo, h.hi), (0.0, 1.0));
@@ -1124,8 +1140,9 @@ mod tests {
 
     #[test]
     fn a_histogram_of_nothing_finite_says_so_instead_of_labelling_rows_nan() {
-        // Mutation: remove the `is_finite` check on the derived range -> lo and hi are NaN and
-        // every row label prints NaN.
+        // Mutation: remove `!(hi - lo).is_finite()` from the validation condition -> lo and hi stay
+        // NaN and every row label prints NaN. (This comment used to name an endpoint check, which
+        // review showed could not fire once the arms were consolidated.)
         let h = histogram(&[f32::NAN, f32::INFINITY], 4, None);
         assert!(h.no_usable_range);
         assert_eq!(h.unplaceable, 0, "nothing finite was there to be unplaceable");
@@ -1262,8 +1279,10 @@ mod tests {
         // no notice whatsoever. Measured before fixing: counts=[3,0,0,0], below=0, above=0,
         // skipped=0.
         //
-        // Mutation: drop the `!a.is_finite() || !b.is_finite()` arm -> counts goes back to
-        // [3,0,0,0] and the NaN-label assertion fails.
+        // Mutation: remove `!(hi - lo).is_finite()` from the validation condition -> counts goes
+        // back to [3,0,0,0] and the NaN-label assertion fails. (This comment used to name a
+        // separate endpoint arm that no longer exists; a non-finite endpoint makes the width
+        // non-finite too, so one clause covers both.)
         for range in [
             (0.0f32, f32::INFINITY),
             (f32::NEG_INFINITY, f32::INFINITY),
