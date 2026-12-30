@@ -1482,7 +1482,7 @@ viewer.
 
 ```
 cargo run --release --example inspect     # all five, on a real model
-cargo test --release inspect              # 39 tests
+cargo test --release inspect              # 40 tests
 ```
 
 | | |
@@ -1553,8 +1553,15 @@ match bit for bit` — true, and useless, for a run that was already broken befo
 snapshot. `diff` still reports changes rather than state (that is `Stats`'s job), but it now names
 which unchanged entries were never numbers.
 
-Every fix was checked by breaking it and confirming the test goes red — twelve mutations, twelve
-failures. That mattered more than it sounds: the original blow-up bug survived a suite that was one
+**Then the fix for *that* had the same bug a third time.** Guarding the endpoints is not enough:
+both can be finite while the span between them is not, because `f32::MAX - -f32::MAX` overflows to
+infinity. `Some((-f32::MAX, f32::MAX))` put the whole input in bucket 0 with a confident count and
+no notice, exactly as before. The property that has to be finite is the *width*, not the ends. I
+found this one by probing my own fix rather than waiting for review to find it, which is the only
+reason it is in this PR rather than in another follow-up.
+
+Every fix was checked by breaking it and confirming the test goes red — thirteen mutations,
+thirteen failures. That mattered more than it sounds: the original blow-up bug survived a suite that was one
 argument away from exercising the broken path, which is the same reason the explicit-range bug
 survived, and the same reason its own fix shipped with a fresh instance of the bug inside it. Three
 times in one module, twice in a fix for the thing itself.

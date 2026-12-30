@@ -139,11 +139,14 @@ pub struct Histogram {
     pub below: usize,
     /// Finite values above `hi`. See [`Histogram::below`]. Not in `counts`.
     pub above: usize,
-    /// True when there are no usable bucket edges, so `lo` and `hi` are placeholders and the row
-    /// labels mean nothing.
+    /// True when there are no usable bucket edges, so the row labels describe no real bucket and
+    /// nothing was placed in one.
     ///
-    /// Two causes: nothing in the input was finite, so no range could be derived; or an explicit
-    /// `range` had a non-finite endpoint. The second was itself an instance of the bug the
+    /// Three causes: nothing in the input was finite, so no range could be derived; an explicit
+    /// `range` had a non-finite endpoint; or the range was finite at both ends but *wider* than
+    /// f32 can represent, so `hi - lo` overflowed to infinity (`Some((-f32::MAX, f32::MAX))`).
+    /// The third was found by probing the fix for the second — the endpoints being finite is not
+    /// the property that matters, the width being finite is. The second was itself an instance of the bug the
     /// `below`/`above` fields exist to fix, introduced by the same commit that fixed the first
     /// one — `Some((0.0, f32::INFINITY))` made `span` infinite, every `t` a NaN, and
     /// `(NaN as isize)` saturates to 0, so **every value landed in bucket 0 with a confident
@@ -246,7 +249,16 @@ pub fn histogram(xs: &[f32], bins: usize, range: Option<(f32, f32)>) -> Histogra
     };
     let mut counts = vec![0usize; bins];
     let (mut skipped, mut below, mut above, mut unplaceable) = (0usize, 0usize, 0usize, 0usize);
-    let span = hi - lo;
+    let mut span = hi - lo;
+    // Both endpoints can be finite while the span between them is not: `f32::MAX - -f32::MAX`
+    // overflows to infinity, every `t` becomes NaN, and `(NaN as isize)` saturates to 0, so the
+    // whole input lands in bucket 0 with a confident count. Found by probing the fix above, which
+    // guarded the endpoints when the thing that actually has to be finite is the width. Third
+    // variant of this same bug, second one inside a fix for it.
+    if !span.is_finite() {
+        no_usable_range = true;
+        span = 1.0;
+    }
     for &x in xs {
         if !x.is_finite() {
             skipped += 1;
@@ -1351,5 +1363,27 @@ mod tests {
         let text = d.to_text(5);
         assert!(text.contains("already broken before the first snapshot"), "got: {text}");
         assert!(text.contains("dead"), "it has to name which one: {text}");
+    }
+
+    #[test]
+    fn a_range_wider_than_f32_has_no_usable_edges_either() {
+        // Both endpoints finite, the span between them not: f32::MAX - -f32::MAX overflows to
+        // infinity, so every t is NaN and `(NaN as isize)` saturates to 0. Measured before fixing:
+        // counts=[3,0,0,0] with no_usable_range false and no notice -- the same bug a third time,
+        // inside the fix for the second variant, because the guard checked the endpoints instead
+        // of the width.
+        //
+        // Mutation: drop the `!span.is_finite()` guard -> counts goes back to [3,0,0,0] and
+        // no_usable_range reads false.
+        let h = histogram(&[-1e30, 0.0, 1e30], 4, Some((-f32::MAX, f32::MAX)));
+        assert!(h.no_usable_range, "a range this wide has no usable edges");
+        assert_eq!(h.unplaceable, 3);
+        assert_eq!(h.counts.iter().sum::<usize>(), 0);
+        assert!(h.to_text(10).contains("no usable bucket edges"));
+
+        // A merely enormous but representable span still works.
+        let ok = histogram(&[-1e38, 0.0, 1e38], 4, Some((-1e38, 1e38)));
+        assert!(!ok.no_usable_range, "2e38 is finite, so these buckets are real");
+        assert_eq!(ok.counts.iter().sum::<usize>(), 3);
     }
 }
