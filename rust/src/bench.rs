@@ -103,7 +103,11 @@ pub fn measure(reps: usize, mut f: impl FnMut()) -> Measured {
     /// So a microsecond-scale operation does not run for ever.
     const MAX_REPS: usize = 20_000;
 
-    let floor = reps.max(1);
+    // `reps` is used as-is, with no `.max(1)`: mutation testing showed that guard could not
+    // change any outcome, because the MIN_SAMPLE condition below already forces at least one
+    // timed run from a cold start (elapsed begins at 0). It was a floor over a floor, and a guard
+    // that cannot fail is the same defect as a test that cannot fail.
+    let floor = reps;
     let warmed = warm_up(&mut f);
     let mut best = f64::INFINITY;
     let mut worst: f64 = 0.0;
@@ -290,4 +294,154 @@ pub fn machine() -> String {
             "  **DEBUG BUILD -- numbers are meaningless**"
         }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m(best: f64, worst: f64) -> Measured {
+        Measured {
+            best,
+            worst,
+            reps: 15,
+            warmed: 2,
+        }
+    }
+
+    #[test]
+    fn spread_is_the_gap_over_the_fastest_run() {
+        assert!((m(0.100, 0.110).spread() - 0.10).abs() < 1e-12);
+        assert_eq!(m(0.100, 0.100).spread(), 0.0);
+    }
+
+    #[test]
+    fn spread_of_an_impossible_measurement_is_zero_not_infinity() {
+        // A zero or negative best would otherwise divide by zero and report an infinite spread,
+        // which `clearly_faster_than` would then read as "nothing is ever clearly faster".
+        assert_eq!(m(0.0, 0.5).spread(), 0.0);
+        assert_eq!(m(-1.0, 0.5).spread(), 0.0);
+    }
+
+    #[test]
+    fn being_faster_is_a_claim_with_a_threshold_not_two_numbers_that_differ() {
+        // The whole point of publishing the spread: a difference smaller than the noise is not a
+        // result. 100ms vs 104ms is 4%, inside a 10% spread, so it is not a finding.
+        let noisy = m(0.100, 0.110);
+        let barely = m(0.104, 0.1144);
+        assert!(
+            !noisy.clearly_faster_than(&barely),
+            "4% inside a 10% spread is not a result"
+        );
+
+        // 100ms vs 150ms is 50%, well outside it, so it is.
+        let clearly = m(0.150, 0.165);
+        assert!(noisy.clearly_faster_than(&clearly));
+    }
+
+    #[test]
+    fn the_threshold_uses_the_noisier_of_the_two_measurements() {
+        // Otherwise a quiet measurement could declare a win over a wildly noisy one on a
+        // difference the noisy one cannot resolve.
+        let quiet = m(0.100, 0.1001);
+        let noisy = m(0.130, 0.260); // 100% spread
+        assert!(
+            !quiet.clearly_faster_than(&noisy),
+            "a 30% difference is not a result against a 100% spread"
+        );
+    }
+
+    #[test]
+    fn two_measurements_cannot_both_be_clearly_faster_than_each_other() {
+        // A comparison that can answer "yes" both ways is not a comparison.
+        let cases = [
+            (m(0.100, 0.110), m(0.150, 0.160)),
+            (m(0.100, 0.100), m(0.100, 0.100)),
+            (m(0.001, 0.002), m(0.5, 0.9)),
+            (m(0.100, 0.300), m(0.101, 0.102)),
+        ];
+        for (a, b) in cases {
+            assert!(
+                !(a.clearly_faster_than(&b) && b.clearly_faster_than(&a)),
+                "both directions true for {a:?} and {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_is_clearly_faster_than_itself() {
+        for best in [0.001f64, 0.1, 10.0] {
+            let x = m(best, best * 1.05);
+            assert!(!x.clearly_faster_than(&x));
+        }
+    }
+
+    #[test]
+    fn a_perfectly_quiet_pair_still_needs_more_than_a_hair_of_difference() {
+        // With both spreads zero the band would be zero, and any difference at all -- including
+        // one float ulp -- would read as a result. The floor is what stops that.
+        let a = m(0.100, 0.100);
+        let b = m(0.1001, 0.1001); // 0.1% apart
+        assert!(!a.clearly_faster_than(&b), "0.1% is below the 1% floor");
+        let c = m(0.102, 0.102); // 2% apart
+        assert!(a.clearly_faster_than(&c));
+    }
+
+    #[test]
+    fn gflops_and_ms_are_derived_from_the_fastest_run() {
+        let x = m(0.002, 0.004);
+        assert!((x.ms() - 2.0).abs() < 1e-12);
+        // 2 GFLOP in 2 ms is 1000 GFLOP/s.
+        assert!((x.gflops(2_000_000_000) - 1000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn measure_takes_at_least_one_run_even_when_asked_for_none() {
+        // Asking for zero reps must still produce a real timing rather than leaving `best` at
+        // infinity. What guarantees that is the MIN_SAMPLE sampling loop, not a floor on `reps`:
+        // an earlier version of this comment credited a `reps.max(1)` that mutation testing then
+        // showed could not change any outcome, so the guard is gone and this pins the property
+        // the loop actually provides.
+        let mut calls = 0usize;
+        let out = measure(0, || calls += 1);
+        assert!(out.reps >= 1);
+        assert!(out.best.is_finite(), "best must be a real timing, not infinity");
+        assert!(calls >= out.reps + out.warmed);
+    }
+
+    #[test]
+    fn a_trivial_operation_is_repped_up_and_then_capped() {
+        // A no-op can never cover MIN_SAMPLE of work, so this pins the cap rather than letting the
+        // loop run until it happens to finish. The floor of 5 must not be the answer.
+        let out = measure(5, || {
+            std::hint::black_box(0u64);
+        });
+        assert!(
+            out.reps > 5,
+            "a fast operation gets more reps than the floor, got {}",
+            out.reps
+        );
+        assert_eq!(out.reps, 20_000, "and is capped rather than running for ever");
+    }
+
+    #[test]
+    fn warming_up_runs_at_least_twice_and_at_most_the_cap() {
+        // It cannot settle on a single run, because settling is defined as two consecutive
+        // timings agreeing, and it must not run away on something that never settles.
+        let out = measure(1, || {
+            std::hint::black_box(0u64);
+        });
+        assert!((2..=8).contains(&out.warmed), "warmed = {}", out.warmed);
+    }
+
+    #[test]
+    fn the_provenance_puts_the_spread_rule_above_every_number() {
+        let md = Provenance::here().to_markdown();
+        let rule = md.find("smaller than the spread").expect("the rule has to be in there");
+        let first_digit = md.find(|c: char| c.is_ascii_digit()).unwrap_or(usize::MAX);
+        assert!(
+            rule < first_digit || first_digit == usize::MAX,
+            "the rule must come before the first number, not in a closing note"
+        );
+    }
 }
