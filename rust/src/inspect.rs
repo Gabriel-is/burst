@@ -267,16 +267,12 @@ pub fn histogram(xs: &[f32], bins: usize, range: Option<(f32, f32)>) -> Histogra
     );
     let mut counts = vec![0usize; bins];
     let (mut skipped, mut below, mut above, mut unplaceable) = (0usize, 0usize, 0usize, 0usize);
-    let mut span = hi - lo;
+    let span = hi - lo;
     // Both endpoints can be finite while the span between them is not: `f32::MAX - -f32::MAX`
     // overflows to infinity, every `t` becomes NaN, and `(NaN as isize)` saturates to 0, so the
     // whole input lands in bucket 0 with a confident count. Found by probing the fix above, which
     // guarded the endpoints when the thing that actually has to be finite is the width. Third
     // variant of this same bug, second one inside a fix for it.
-    if !span.is_finite() {
-        no_usable_range = true;
-        span = 1.0;
-    }
     for &x in xs {
         if !x.is_finite() {
             skipped += 1;
@@ -353,13 +349,22 @@ fn under(name: &str, prefix: &str) -> bool {
     // naming no path at all returned the entire diff and reported nothing unusual. Testing the
     // prefix as given first keeps "" meaning everything while "." matches nothing.
     //
-    // I also wrote two extra guards here (a non-empty filter on the strip, and an all-dots check)
-    // and then found by mutation that neither was load-bearing: with the ordering right, "." and
-    // ".." already match nothing, because `strip_prefix("")` returns the whole name and a name
-    // does not start with ".". They were belt-and-braces over a structural fix, which is dead code
-    // dressed as caution, so they are gone. The test that pins this reds against the old ordering.
+    // I deleted an all-dots guard here once, because mutating it away left every test green. That
+    // was wrong, and the mistake is worth keeping written down: a green mutation means dead *under
+    // the tests you have*, not dead in general. The corpus simply had no name beginning with a dot.
+    // Give it one -- `.hidden` -- and `only(".")` selects it, because `strip_prefix(".")` leaves
+    // `hidden`, which is not empty and does not start with another dot. So the guard was live all
+    // along and the test was incomplete.
+    //
+    // The rule that follows: before deleting a guard a green mutation flagged, construct an input
+    // that should reach it. If you cannot, it is dead. If you can and the tests still pass, the
+    // tests are incomplete and the guard stays.
     if prefix.is_empty() {
         return true;
+    }
+    // A prefix of nothing but separators names no path.
+    if prefix.chars().all(|c| c == '.') {
+        return false;
     }
     let prefix = prefix.strip_suffix('.').unwrap_or(prefix);
     name == prefix || name.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('.'))
@@ -1432,6 +1437,10 @@ mod tests {
         let mut b = Snapshot::new();
         a.put_tensor("model.param.0", &Tensor::from_vec(vec![1.0], &[1]));
         b.put_tensor("model.param.0", &Tensor::from_vec(vec![2.0], &[1]));
+        // A name beginning with a dot is the input the deleted guard needed and the corpus
+        // lacked: without it every mutation of that guard looked green.
+        a.put_tensor(".hidden", &Tensor::from_vec(vec![1.0], &[1]));
+        b.put_tensor(".hidden", &Tensor::from_vec(vec![2.0], &[1]));
         let d = diff(&a, &b);
         for p in [".", "..", "..."] {
             let sel = d.only(p);
@@ -1442,8 +1451,8 @@ mod tests {
                 "`{p}` selected nothing, and must say so"
             );
         }
-        // The genuinely empty prefix still means everything.
-        assert_eq!(d.only("").changed.len(), 1);
+        // The genuinely empty prefix still means everything, including the dotted name.
+        assert_eq!(d.only("").changed.len(), 2);
     }
 
     #[test]

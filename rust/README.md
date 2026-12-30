@@ -1228,7 +1228,7 @@ A snapshot here is all of it.
 
 ```
 cargo run --release --example snapshot          # resume, branch, and read it back
-cargo test --release --test snapshot            # 42 tests, including the negative control
+cargo test --release --test snapshot            # 40 tests, including the negative control
 ```
 
 ### 1. Resume
@@ -1566,7 +1566,17 @@ the bucketing left the row labels still printing `NaN`. Four instances of one mi
 branches, each patched where it was found. The actual property is *bucket width is computed once,
 after validation* — so `histogram` now picks candidate edges, validates them in one place, and
 guarantees that `lo` and `hi` are finite and `hi - lo` is finite. Everything downstream can derive
-a width without checking, and there is no longer a branch for a fifth variant to hide in.
+a width without checking, and there is no longer a branch in `histogram` for a fifth variant to
+hide in.
+
+**Scoped to `histogram` deliberately, because the claim was wrong the first time it was written.**
+It said *"no branch for a fifth variant to hide in"* without qualification, and review showed that
+is true of `histogram` and false of the module: `sparkline` and `line_svg` carry the same
+arithmetic defect, untouched here. `sparkline(&[-f32::MAX, 0.0, f32::MAX])` returns `▁▁▁` — the
+largest representable float drawn as the *lowest* block, because the span overflows and
+`NaN.round() as usize` saturates to 0 — and `line_svg` emits literal `NaN` path coordinates, which
+is invalid SVG rather than a blank chart. Both are pre-existing and are being fixed separately
+rather than widening this change again.
 
 That is pinned by a property test rather than an example: 36 combinations of input and range,
 asserting finite edges, no `NaN` or `inf` row labels, and that
