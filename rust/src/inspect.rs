@@ -254,8 +254,11 @@ pub fn histogram(xs: &[f32], bins: usize, range: Option<(f32, f32)>) -> Histogra
     };
     let mut no_usable_range = false;
     if !lo.is_finite() || !hi.is_finite() || !(hi - lo).is_finite() {
-        // No edges worth printing: nothing finite to derive them from, a non-finite endpoint, or
-        // a range wider than f32 can represent (`f32::MAX - -f32::MAX` overflows to infinity).
+        // No edges worth printing, for any of three reasons: nothing finite to derive them from;
+        // a non-finite endpoint; or a range wider than f32 can represent, where both ends are
+        // finite but `f32::MAX - -f32::MAX` overflows to infinity. The third is why the test is on
+        // the width rather than the endpoints -- guarding the ends was the third variant of this
+        // bug, and the second one that shipped inside a fix for it.
         no_usable_range = true;
         lo = 0.0;
         hi = 1.0;
@@ -267,12 +270,6 @@ pub fn histogram(xs: &[f32], bins: usize, range: Option<(f32, f32)>) -> Histogra
     );
     let mut counts = vec![0usize; bins];
     let (mut skipped, mut below, mut above, mut unplaceable) = (0usize, 0usize, 0usize, 0usize);
-    let span = hi - lo;
-    // Both endpoints can be finite while the span between them is not: `f32::MAX - -f32::MAX`
-    // overflows to infinity, every `t` becomes NaN, and `(NaN as isize)` saturates to 0, so the
-    // whole input lands in bucket 0 with a confident count. Found by probing the fix above, which
-    // guarded the endpoints when the thing that actually has to be finite is the width. Third
-    // variant of this same bug, second one inside a fix for it.
     for &x in xs {
         if !x.is_finite() {
             skipped += 1;

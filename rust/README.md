@@ -1584,15 +1584,26 @@ asserting finite edges, no `NaN` or `inf` row labels, and that
 
 Two smaller ones from the same round. `only(".")` returned the **entire** diff, because the
 trailing dot was stripped before the empty-prefix test and `only("")` means everything — a prefix
-naming no path at all came back as the whole run. The fix is the ordering. And the test for the
-third histogram variant was missing the `NaN`-label assertion its sibling had: one assertion away
-from catching `to_text`, in the change about being one assertion away.
+naming no path at all came back as the whole run. The fix is the ordering **plus** a guard
+rejecting a prefix made only of separators. And the test for the third histogram variant was
+missing the `NaN`-label assertion its sibling had: one assertion away from catching `to_text`, in
+the change about being one assertion away.
 
-Every fix was checked by breaking it and confirming the test goes red — sixteen mutations, sixteen
-failures. Two *further* mutations came back green, which was the useful part: a pair of guards I
-had added turned out to be dead code, because the real fix was the ordering, and a test passing
-for a different reason than its comment claims is the thing this whole change is about. They came
-back out rather than staying in as caution. That mattered more than it sounds: the original blow-up bug survived a suite that was one
+Every fix is pinned by a test, and every test was checked by breaking the fix and confirming the
+test goes red. Each mutation is named in a comment beside the test that catches it — fourteen of
+them, countable with `grep -c 'Mutation:' src/inspect.rs`, rather than a tally you would have to
+take on trust.
+
+**One of those mutations came back green, and reading it wrongly cost a round.** Deleting the
+all-dots guard left every test passing, so it went out as dead code and this paragraph said the
+ordering alone was the fix. It was not: the corpus had no name beginning with a dot, and `.hidden`
+is selected by `only(".")` without that guard. **A green mutation means dead under the tests you
+have, not dead in general.** The guard is back, `.hidden` is in the corpus, and deleting the guard
+now reds the test. Before deleting a guard a green mutation flagged, construct an input that
+should reach it: if you cannot, it is dead; if you can and the tests still pass, the tests are
+incomplete and the guard stays.
+
+That mattered more than it sounds: the original blow-up bug survived a suite that was one
 argument away from exercising the broken path, which is the same reason the explicit-range bug
 survived, and the same reason its own fix shipped with a fresh instance of the bug inside it. Three
 times in one module, twice in a fix for the thing itself.
