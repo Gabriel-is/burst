@@ -206,9 +206,10 @@ fn main() {
     println!("5. The same loss curve as a file");
     // create_dir (not create_dir_all) so this fails rather than adopting a directory that is
     // already there: the old path was temp_dir()/burst-inspect-<pid>, which is guessable, and on a
-    // shared host a pre-planted symlink would have redirected these writes. A counter makes the
-    // name unpredictable enough that a planted path has to be guessed rather than derived, and
-    // create_dir refuses to follow one that exists.
+    // shared host a pre-planted symlink would have redirected these writes. The protection is
+    // create_dir refusing to follow an existing path -- the counter only resolves collisions and
+    // adds no unpredictability, since burst-inspect-<pid>-0 is just as derivable. An earlier
+    // version of this comment claimed otherwise.
     let mut dir = std::env::temp_dir().join(format!("burst-inspect-{}", std::process::id()));
     for attempt in 0.. {
         match std::fs::create_dir(&dir) {

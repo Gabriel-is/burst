@@ -139,9 +139,23 @@ pub struct Histogram {
     pub below: usize,
     /// Finite values above `hi`. See [`Histogram::below`]. Not in `counts`.
     pub above: usize,
-    /// True when no bucket edge could be derived because nothing in the input was finite.
-    /// `lo` and `hi` are then placeholders and the labels mean nothing.
-    pub no_finite_data: bool,
+    /// True when there are no usable bucket edges, so `lo` and `hi` are placeholders and the row
+    /// labels mean nothing.
+    ///
+    /// Two causes: nothing in the input was finite, so no range could be derived; or an explicit
+    /// `range` had a non-finite endpoint. The second was itself an instance of the bug the
+    /// `below`/`above` fields exist to fix, introduced by the same commit that fixed the first
+    /// one — `Some((0.0, f32::INFINITY))` made `span` infinite, every `t` a NaN, and
+    /// `(NaN as isize)` saturates to 0, so **every value landed in bucket 0 with a confident
+    /// count** under row labels reading `NaN`, with no notice at all. Passing
+    /// `Some((st.min, st.max))` to share one range across tensors reaches it as soon as a tensor
+    /// has nothing finite in it, because `Stats::min`/`max` are NaN in that case.
+    pub no_usable_range: bool,
+    /// Finite values that could not be placed because there were no usable edges. Zero unless
+    /// [`Histogram::no_usable_range`] is set. Kept separate so that
+    /// `counts.sum() + below + above + skipped + unplaceable == xs.len()` always holds: a value
+    /// nobody could bucket still has to be accounted for somewhere.
+    pub unplaceable: usize,
 }
 
 impl Histogram {
@@ -172,11 +186,18 @@ impl Histogram {
                 "(above)", self.above, self.hi
             );
         }
-        if self.no_finite_data {
+        if self.unplaceable > 0 {
             let _ = writeln!(
                 s,
-                "{:>10} | nothing finite to bucket; the labels above mean nothing",
-                "(empty)"
+                "{:>10} | {} finite values could not be placed: the range has no usable edges",
+                "(no range)", self.unplaceable
+            );
+        }
+        if self.no_usable_range {
+            let _ = writeln!(
+                s,
+                "{:>10} | no usable bucket edges, so the labels above mean nothing",
+                "(no range)"
             );
         }
         s
@@ -187,11 +208,21 @@ impl Histogram {
 ///
 /// With an explicit `range`, finite values outside it are counted in [`Histogram::below`] and
 /// [`Histogram::above`] rather than squeezed into the edge buckets. A reversed range is sorted
-/// into order first, because the alternative is reporting every value as out of range.
+/// into order first, because the alternative is reporting every value as out of range. A range
+/// with a non-finite endpoint has no usable edges at all: nothing is bucketed, every finite value
+/// is counted in [`Histogram::unplaceable`], and [`Histogram::no_usable_range`] is set.
 pub fn histogram(xs: &[f32], bins: usize, range: Option<(f32, f32)>) -> Histogram {
     let bins = bins.max(1);
-    let mut no_finite_data = false;
+    let mut no_usable_range = false;
     let (lo, hi) = match range {
+        // A non-finite endpoint has to be caught before anything else. With an infinite or NaN
+        // edge, `span` is infinite or NaN, every `t` is NaN, and `(NaN as isize)` saturates to 0,
+        // so every value lands in bucket 0 with a confident count -- the very bug `below`/`above`
+        // exist to prevent, reintroduced one match arm away from the fix for it.
+        Some((a, b)) if !a.is_finite() || !b.is_finite() => {
+            no_usable_range = true;
+            (0.0, 1.0)
+        }
         Some((a, b)) if a <= b => (a, b),
         // Reversed: the caller almost certainly swapped the arguments. Sorting beats filing
         // everything as out of range, which is what the comparison below would otherwise do.
@@ -208,17 +239,22 @@ pub fn histogram(xs: &[f32], bins: usize, range: Option<(f32, f32)>) -> Histogra
             } else {
                 // Every value was NaN or infinite, so there is no range to derive. Say so rather
                 // than labelling the rows NaN and leaving the reader to work it out.
-                no_finite_data = true;
+                no_usable_range = true;
                 (0.0, 1.0)
             }
         }
     };
     let mut counts = vec![0usize; bins];
-    let (mut skipped, mut below, mut above) = (0usize, 0usize, 0usize);
+    let (mut skipped, mut below, mut above, mut unplaceable) = (0usize, 0usize, 0usize, 0usize);
     let span = hi - lo;
     for &x in xs {
         if !x.is_finite() {
             skipped += 1;
+            continue;
+        }
+        if no_usable_range {
+            // Finite, but there is nowhere to put it. Counted rather than dropped into bucket 0.
+            unplaceable += 1;
             continue;
         }
         if x < lo {
@@ -240,7 +276,8 @@ pub fn histogram(xs: &[f32], bins: usize, range: Option<(f32, f32)>) -> Histogra
         skipped,
         below,
         above,
-        no_finite_data,
+        no_usable_range,
+        unplaceable,
     }
 }
 
@@ -278,6 +315,13 @@ pub fn sparkline(xs: &[f32]) -> String {
 /// is considered.
 fn under(name: &str, prefix: &str) -> bool {
     let name = name.split(' ').next().unwrap_or(name);
+    // Writing the separator is a natural way to spell a path prefix, and segment matching made
+    // `only("model.param.")` match nothing at all -- a regression introduced by the fix for bare
+    // prefixes. An empty prefix still means everything, as it did before.
+    let prefix = prefix.strip_suffix('.').unwrap_or(prefix);
+    if prefix.is_empty() {
+        return true;
+    }
     name == prefix || name.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('.'))
 }
 
@@ -344,11 +388,26 @@ pub struct Diff {
 }
 
 impl Diff {
+    /// Nothing differs. False when [`Diff::only`] selected nothing: a filter that looked at no
+    /// entries has not established that anything matches, and saying `true` there was the same
+    /// all-clear-for-a-typo that `to_text` used to print.
     pub fn is_empty(&self) -> bool {
-        self.changed.is_empty() && self.scalars_changed.is_empty() && self.mismatched.is_empty()
+        self.selected_nothing.is_none()
+            && self.changed.is_empty()
+            && self.scalars_changed.is_empty()
+            && self.mismatched.is_empty()
     }
 
-    /// Only the entries whose names start with `prefix`.
+    /// Did a [`Diff::only`] filter match no entries at all? Distinct from "nothing differs".
+    pub fn selected_nothing(&self) -> Option<&str> {
+        self.selected_nothing.as_deref()
+    }
+
+    /// Only the entries at or under the dotted path `prefix`.
+    ///
+    /// Matching is by whole path segment, so `only("model.param")` takes `model.param` itself and
+    /// anything under `model.param.`, but not `model.parameters_backup.0`. One trailing `.` on
+    /// `prefix` is ignored, so `only("model.param.")` means the same thing.
     ///
     /// A diff of a whole run is dominated by optimizer state — AdamW keeps two tensors per
     /// parameter, so `opt.m.*` and `opt.v.*` outnumber and outmove the weights and bury the
@@ -438,11 +497,17 @@ impl Diff {
                 // A row whose difference could not be measured must not print a size for it.
                 if c.unmeasurable > 0 && c.max_abs == 0.0 {
                     "not measurable".to_string()
+                } else if c.unmeasurable > 0 {
+                    // Some elements were measurable and some were not, so this is a floor, not the
+                    // largest change. Printing it bare claimed more than it knew.
+                    format!(">={:.3e}", c.max_abs)
                 } else {
                     format!("{:.3e}", c.max_abs)
                 },
                 if c.unmeasurable > 0 && c.rms == 0.0 {
                     "not measurable".to_string()
+                } else if c.unmeasurable > 0 {
+                    format!(">={:.3e}", c.rms)
                 } else {
                     format!("{:.3e}", c.rms)
                 },
@@ -985,13 +1050,14 @@ mod tests {
         // Mutation: remove the `is_finite` check on the derived range -> lo and hi are NaN and
         // every row label prints NaN.
         let h = histogram(&[f32::NAN, f32::INFINITY], 4, None);
-        assert!(h.no_finite_data);
+        assert!(h.no_usable_range);
+        assert_eq!(h.unplaceable, 0, "nothing finite was there to be unplaceable");
         assert_eq!(h.skipped, 2);
         assert!(
             h.lo.is_finite() && h.hi.is_finite(),
             "placeholder edges must still be printable"
         );
-        assert!(h.to_text(10).contains("nothing finite"));
+        assert!(h.to_text(10).contains("no usable bucket edges"));
         assert!(!h.to_text(10).contains("NaN |"), "no NaN row labels");
     }
 
@@ -1109,5 +1175,123 @@ mod tests {
         assert!(st.mean.is_nan() && st.std.is_nan() && st.rms.is_nan(), "siblings agree");
         // A single finite value still reports normally.
         assert_eq!(Stats::of(&[f32::NAN, -3.5]).abs_max, 3.5);
+    }
+
+    #[test]
+    fn a_non_finite_range_has_no_usable_edges_and_says_so() {
+        // The fix for out-of-range clamping reintroduced the same bug one match arm away: with an
+        // infinite or NaN edge, span is non-finite, every t is NaN, and `(NaN as isize)` saturates
+        // to 0, so every value landed in bucket 0 with a confident count under NaN row labels and
+        // no notice whatsoever. Measured before fixing: counts=[3,0,0,0], below=0, above=0,
+        // skipped=0.
+        //
+        // Mutation: drop the `!a.is_finite() || !b.is_finite()` arm -> counts goes back to
+        // [3,0,0,0] and the NaN-label assertion fails.
+        for range in [
+            (0.0f32, f32::INFINITY),
+            (f32::NEG_INFINITY, f32::INFINITY),
+            (f32::NAN, f32::NAN),
+            (f32::NAN, 1.0),
+        ] {
+            let h = histogram(&[0.0, 1.0, 5.0], 4, Some(range));
+            assert!(h.no_usable_range, "{range:?} has no usable edges");
+            assert_eq!(h.unplaceable, 3, "{range:?}: all three finite values are unplaceable");
+            assert_eq!(h.counts.iter().sum::<usize>(), 0, "{range:?}: nothing may be bucketed");
+            let text = h.to_text(10);
+            assert!(text.contains("no usable bucket edges"), "{range:?}: {text}");
+            assert!(
+                !text.contains("NaN |"),
+                "{range:?} must not print NaN row labels: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shared_range_from_a_dead_tensor_does_not_silently_bucket_everything() {
+        // Not contrived: `Some((st.min, st.max))` is the obvious way to pin one range across
+        // several tensors, and Stats::min/max are NaN as soon as a tensor has nothing finite in
+        // it — which is exactly when you are looking.
+        let dead = Stats::of(&[f32::INFINITY, f32::NAN]);
+        let h = histogram(&[0.0, 1.0, 5.0], 4, Some((dead.min, dead.max)));
+        assert!(h.no_usable_range);
+        assert_eq!(h.counts.iter().sum::<usize>(), 0);
+    }
+
+    #[test]
+    fn every_input_value_is_accounted_for_exactly_once() {
+        // The property that makes the counters trustworthy: nothing is double-counted and nothing
+        // disappears, whichever path the range took.
+        /// Input values, and the range to bucket them with.
+        type Case = (&'static [f32], Option<(f32, f32)>);
+        let cases: [Case; 6] = [
+            (&[0.1, 0.5, 0.9, 1e10, -1e10, f32::NAN], Some((0.0, 1.0))),
+            (&[1.0, 2.0, 3.0], None),
+            (&[f32::NAN, f32::INFINITY], None),
+            (&[], None),
+            (&[0.0, 1.0, 5.0], Some((0.0, f32::INFINITY))),
+            (&[7.0, 7.0], Some((7.0, 7.0))),
+        ];
+        for (xs, range) in cases {
+            let h = histogram(xs, 4, range);
+            let total = h.counts.iter().sum::<usize>() + h.below + h.above + h.skipped + h.unplaceable;
+            assert_eq!(total, xs.len(), "{xs:?} with {range:?} lost or duplicated a value");
+        }
+    }
+
+    #[test]
+    fn a_selection_that_looked_at_nothing_is_not_empty() {
+        // to_text was fixed but is_empty() was not, so a programmatic caller still got an
+        // all-clear for a typo — the same bug one layer down.
+        //
+        // Mutation: drop `self.selected_nothing.is_none() &&` from is_empty -> this reads true.
+        let mut a = Snapshot::new();
+        let mut b = Snapshot::new();
+        a.put_tensor("model.param.0", &Tensor::from_vec(vec![1.0], &[1]));
+        b.put_tensor("model.param.0", &Tensor::from_vec(vec![1.0], &[1]));
+        let d = diff(&a, &b);
+        assert!(d.is_empty(), "genuinely identical, so empty");
+        assert!(
+            !d.only("model.params").is_empty(),
+            "a filter that selected nothing has not established that anything matches"
+        );
+        assert_eq!(d.only("model.params").selected_nothing(), Some("model.params"));
+        assert_eq!(d.only("model.param").selected_nothing(), None);
+    }
+
+    #[test]
+    fn a_trailing_dot_on_a_prefix_means_the_same_thing() {
+        // Segment matching made only("model.param.") match nothing — a regression introduced by
+        // the fix for bare prefixes, which is the shape this whole PR is about.
+        let mut a = Snapshot::new();
+        let mut b = Snapshot::new();
+        a.put_tensor("model.param.0", &Tensor::from_vec(vec![1.0], &[1]));
+        b.put_tensor("model.param.0", &Tensor::from_vec(vec![2.0], &[1]));
+        let d = diff(&a, &b);
+        assert_eq!(
+            d.only("model.param.").changed.len(),
+            1,
+            "a written separator is still a prefix"
+        );
+        assert_eq!(d.only("model.param").changed.len(), 1);
+        assert_eq!(d.only("").changed.len(), 1, "an empty prefix still means everything");
+    }
+
+    #[test]
+    fn a_partly_measurable_change_is_marked_as_a_floor() {
+        // One element unmeasurable and one measurable: max_abs is a lower bound, and printing it
+        // bare claimed to be the largest change when it was only the largest measurable one.
+        //
+        // Mutation: remove the `else if c.unmeasurable > 0` arm -> the table prints 8.000e0 with
+        // no marker.
+        let mut a = Snapshot::new();
+        let mut b = Snapshot::new();
+        a.put_tensor("partly", &Tensor::from_vec(vec![f32::NAN, 1.0], &[2]));
+        b.put_tensor("partly", &Tensor::from_vec(vec![0.5, 9.0], &[2]));
+        let d = diff(&a, &b);
+        let c = &d.changed[0];
+        assert_eq!(c.unmeasurable, 1);
+        assert_eq!(c.max_abs, 8.0, "the measurable element really did move by 8");
+        let text = d.to_text(5);
+        assert!(text.contains(">=8.000e0"), "a floor has to be marked as one: {text}");
     }
 }

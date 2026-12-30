@@ -1482,7 +1482,7 @@ viewer.
 
 ```
 cargo run --release --example inspect     # all five, on a real model
-cargo test --release inspect              # 32 tests
+cargo test --release inspect              # 38 tests
 ```
 
 | | |
@@ -1529,9 +1529,29 @@ exactly this and produced it repeatedly anyway.
 `Stats::abs_max` also stayed `0.0` when nothing was finite, while `mean`, `std` and `rms` all went
 NaN — the most reassuring number available for a tensor with nothing left in it. It goes NaN too.
 
-Each fix was checked by breaking it and confirming the new test goes red. That mattered: the
-original blow-up bug survived a test suite that was one argument away from exercising the broken
-path, which is the same reason the explicit-range bug survived.
+**And then the fix for the histogram reintroduced the bug one match arm away.** Review caught it:
+the new code accepted a non-finite endpoint, so `Some((0.0, f32::INFINITY))` made `span` infinite,
+every `t` a NaN, and `(NaN as isize)` saturates to 0 — **every value landed in bucket 0 with a
+confident count**, under row labels reading `NaN`, with no notice at all. It violated the invariant
+asserted by the test added in the very same commit. That path is not exotic either: passing
+`Some((st.min, st.max))` to share one range across tensors reaches it the moment a tensor has
+nothing finite in it, because `Stats::min`/`max` are NaN exactly then. A range with a non-finite
+endpoint now has no usable edges: nothing is bucketed, every finite value is counted in
+`unplaceable`, and the report says so.
+
+Review also found that `Diff::is_empty()` still returned `true` for a selection that had looked at
+nothing — `to_text` had been fixed but the programmatic path had not, the same bug one layer down —
+and that segment matching had broken `only("model.param.")`, where writing the separator is a
+natural way to spell a path prefix. Both fixed.
+
+The counters now satisfy one property worth stating, because it is what makes them trustworthy:
+`counts.sum() + below + above + skipped + unplaceable == xs.len()`, whichever path the range took.
+
+Every fix was checked by breaking it and confirming the test goes red — eleven mutations, eleven
+failures. That mattered more than it sounds: the original blow-up bug survived a suite that was one
+argument away from exercising the broken path, which is the same reason the explicit-range bug
+survived, and the same reason its own fix shipped with a fresh instance of the bug inside it. Three
+times in one module, twice in a fix for the thing itself.
 
 **A changed scalar is a change, not an incomparability.** The first version lumped "the learning
 rate went from 0.003 to 0.005" in with "these two entries have different shapes" and reported both
