@@ -1482,7 +1482,7 @@ viewer.
 
 ```
 cargo run --release --example inspect     # all five, on a real model
-cargo test --release inspect              # 38 tests
+cargo test --release inspect              # 39 tests
 ```
 
 | | |
@@ -1547,7 +1547,13 @@ natural way to spell a path prefix. Both fixed.
 The counters now satisfy one property worth stating, because it is what makes them trustworthy:
 `counts.sum() + below + above + skipped + unplaceable == xs.len()`, whichever path the range took.
 
-Every fix was checked by breaking it and confirming the test goes red — eleven mutations, eleven
+Review also found the last place `diff` could stay silent: a tensor that is NaN in **both**
+snapshots has no change to report, so it landed in `identical` and the report said `all N entries
+match bit for bit` — true, and useless, for a run that was already broken before the first
+snapshot. `diff` still reports changes rather than state (that is `Stats`'s job), but it now names
+which unchanged entries were never numbers.
+
+Every fix was checked by breaking it and confirming the test goes red — twelve mutations, twelve
 failures. That mattered more than it sounds: the original blow-up bug survived a suite that was one
 argument away from exercising the broken path, which is the same reason the explicit-range bug
 survived, and the same reason its own fix shipped with a fresh instance of the bug inside it. Three

@@ -376,6 +376,14 @@ pub struct Diff {
     /// for a filter that selected nothing — a typo in the prefix came back as an all-clear.
     pub selected_nothing: Option<String>,
     pub changed: Vec<Change>,
+    /// Entries that are bit-identical in both but hold a NaN or an infinity in both.
+    ///
+    /// The last place this module could stay silent about a dead tensor: a run that was already
+    /// broken before the first of the two snapshots has nothing to *report as a change*, so it
+    /// landed in `identical` and `to_text` said `all N entries match bit for bit` with no mention
+    /// of the NaN. True, and useless. `diff` still reports changes rather than state -- that is
+    /// `Stats`'s job -- but it can at least say which of the unchanged entries were never numbers.
+    pub identical_but_not_numbers: Vec<String>,
     /// Entries that are bit-identical in both.
     pub identical: Vec<String>,
     /// Scalars that differ: the name, and the two values as text. These are *changes*, not
@@ -429,6 +437,12 @@ impl Diff {
                 .cloned()
                 .collect(),
             mismatched: self.mismatched.iter().filter(|n| under(n, prefix)).cloned().collect(),
+            identical_but_not_numbers: self
+                .identical_but_not_numbers
+                .iter()
+                .filter(|n| under(n, prefix))
+                .cloned()
+                .collect(),
             selected_nothing: None,
         };
         if out.changed.is_empty()
@@ -456,6 +470,15 @@ impl Diff {
         }
         if self.is_empty() {
             let _ = writeln!(s, "identical: all {} entries match bit for bit", self.identical.len());
+            if !self.identical_but_not_numbers.is_empty() {
+                let _ = writeln!(
+                    s,
+                    "...but {} of them are NaN or infinite in both, so \"unchanged\" here means \
+                     the run was already broken before the first snapshot: {}",
+                    self.identical_but_not_numbers.len(),
+                    self.identical_but_not_numbers.join(", ")
+                );
+            }
             return s;
         }
         let _ = writeln!(
@@ -466,6 +489,15 @@ impl Diff {
             self.identical.len(),
             self.mismatched.len()
         );
+        if !self.identical_but_not_numbers.is_empty() {
+            let _ = writeln!(
+                s,
+                "\n**{} unchanged entries are NaN or infinite in both snapshots.** They are not \
+                 changes, so they are not in the table below; they were already not numbers: {}",
+                self.identical_but_not_numbers.len(),
+                self.identical_but_not_numbers.join(", ")
+            );
+        }
         let unmeasured: usize = self
             .changed
             .iter()
@@ -584,6 +616,9 @@ pub fn diff(a: &Snapshot, b: &Snapshot) -> Diff {
                     }
                 }
                 if moved == 0 {
+                    if nonfinite > 0 {
+                        out.identical_but_not_numbers.push(name.to_string());
+                    }
                     out.identical.push(name.to_string());
                 } else {
                     let n = xs.len().max(1) as f64;
@@ -1293,5 +1328,28 @@ mod tests {
         assert_eq!(c.max_abs, 8.0, "the measurable element really did move by 8");
         let text = d.to_text(5);
         assert!(text.contains(">=8.000e0"), "a floor has to be marked as one: {text}");
+    }
+
+    #[test]
+    fn a_tensor_that_was_already_dead_is_not_reported_as_merely_identical() {
+        // The last place this module could stay silent: a run broken before the first snapshot has
+        // no change to report, so it landed in `identical` and to_text said "all N entries match
+        // bit for bit" with no mention of the NaN. True, and useless.
+        //
+        // Mutation: drop the `if nonfinite > 0` push -> both assertions on
+        // identical_but_not_numbers fail and the text says only "match bit for bit".
+        let mut a = Snapshot::new();
+        let mut b = Snapshot::new();
+        a.put_tensor("dead", &Tensor::from_vec(vec![f32::NAN, 1.0], &[2]));
+        b.put_tensor("dead", &Tensor::from_vec(vec![f32::NAN, 1.0], &[2]));
+        a.put_tensor("fine", &Tensor::from_vec(vec![1.0, 2.0], &[2]));
+        b.put_tensor("fine", &Tensor::from_vec(vec![1.0, 2.0], &[2]));
+        let d = diff(&a, &b);
+
+        assert_eq!(d.identical.len(), 2, "both really are bit-identical");
+        assert_eq!(d.identical_but_not_numbers, vec!["dead".to_string()]);
+        let text = d.to_text(5);
+        assert!(text.contains("already broken before the first snapshot"), "got: {text}");
+        assert!(text.contains("dead"), "it has to name which one: {text}");
     }
 }
