@@ -25,6 +25,8 @@
 //!   training step in one command buffer (macOS only).
 //! - [`hooks`]: surgical tweaking — read and change what a model is thinking, mid-forward-pass.
 //!   Named taps that cost one thread-local read when nothing is attached.
+//! - [`inspect`]: seeing what is going on — tensor stats, histograms, snapshot diffs and a
+//!   dependency-free SVG chart. Text first, a static image second, no web app.
 //! - [`determinism`]: same state in, same bits out. Names every source of non-determinism in
 //!   burst, pins what can be pinned, refuses what cannot, and measures the rest
 //!   ([`determinism::audit`]).
@@ -49,6 +51,7 @@ pub mod gpt;
 pub mod gpu_backprop;
 pub mod grok;
 pub mod hooks;
+pub mod inspect;
 pub mod kernels;
 #[cfg(target_os = "macos")]
 pub mod metal;
