@@ -78,7 +78,10 @@ impl Stats {
             zeros,
             nans,
             infs,
-            abs_max,
+            // NaN when nothing was finite, like its siblings above. It used to stay 0.0, so the
+            // "largest absolute value" of an all-infinity tensor read as zero — the most
+            // reassuring number available, for a tensor with nothing left in it.
+            abs_max: if finite == 0 { f32::NAN } else { abs_max },
         }
     }
 
@@ -125,6 +128,20 @@ pub struct Histogram {
     pub counts: Vec<usize>,
     /// Values that could not be placed: NaN and infinity.
     pub skipped: usize,
+    /// Finite values below `lo`, when `lo` came from an explicit `range`.
+    ///
+    /// These are **not** in `counts`. They used to be: an out-of-range value was clamped into the
+    /// nearest edge bucket and counted there, so `histogram(&[0.1, 0.5, 0.9, 1e10], 4,
+    /// Some((0.0, 1.0)))` reported the 1e10 as an ordinary top-bucket value with `skipped = 0`,
+    /// indistinguishable from data that was actually in the window. A module whose subject is
+    /// noticing when numbers go wrong should not quietly file an off-the-chart value as a normal
+    /// one.
+    pub below: usize,
+    /// Finite values above `hi`. See [`Histogram::below`]. Not in `counts`.
+    pub above: usize,
+    /// True when no bucket edge could be derived because nothing in the input was finite.
+    /// `lo` and `hi` are then placeholders and the labels mean nothing.
+    pub no_finite_data: bool,
 }
 
 impl Histogram {
@@ -141,28 +158,75 @@ impl Histogram {
         if self.skipped > 0 {
             let _ = writeln!(s, "{:>10} | {} values were NaN or infinite", "(skipped)", self.skipped);
         }
+        if self.below > 0 {
+            let _ = writeln!(
+                s,
+                "{:>10} | {} finite values fall below {:.4}",
+                "(below)", self.below, self.lo
+            );
+        }
+        if self.above > 0 {
+            let _ = writeln!(
+                s,
+                "{:>10} | {} finite values fall above {:.4}",
+                "(above)", self.above, self.hi
+            );
+        }
+        if self.no_finite_data {
+            let _ = writeln!(
+                s,
+                "{:>10} | nothing finite to bucket; the labels above mean nothing",
+                "(empty)"
+            );
+        }
         s
     }
 }
 
 /// Bucket some numbers. The range comes from the data unless you pass one.
+///
+/// With an explicit `range`, finite values outside it are counted in [`Histogram::below`] and
+/// [`Histogram::above`] rather than squeezed into the edge buckets. A reversed range is sorted
+/// into order first, because the alternative is reporting every value as out of range.
 pub fn histogram(xs: &[f32], bins: usize, range: Option<(f32, f32)>) -> Histogram {
     let bins = bins.max(1);
-    let (lo, hi) = range.unwrap_or_else(|| {
-        let st = Stats::of(xs);
-        // A flat distribution would otherwise be a single infinitely thin bucket.
-        if st.min == st.max {
-            (st.min - 0.5, st.max + 0.5)
-        } else {
-            (st.min, st.max)
+    let mut no_finite_data = false;
+    let (lo, hi) = match range {
+        Some((a, b)) if a <= b => (a, b),
+        // Reversed: the caller almost certainly swapped the arguments. Sorting beats filing
+        // everything as out of range, which is what the comparison below would otherwise do.
+        Some((a, b)) => (b, a),
+        None => {
+            let st = Stats::of(xs);
+            if st.min.is_finite() && st.max.is_finite() {
+                // A flat distribution would otherwise be a single infinitely thin bucket.
+                if st.min == st.max {
+                    (st.min - 0.5, st.max + 0.5)
+                } else {
+                    (st.min, st.max)
+                }
+            } else {
+                // Every value was NaN or infinite, so there is no range to derive. Say so rather
+                // than labelling the rows NaN and leaving the reader to work it out.
+                no_finite_data = true;
+                (0.0, 1.0)
+            }
         }
-    });
+    };
     let mut counts = vec![0usize; bins];
-    let mut skipped = 0;
+    let (mut skipped, mut below, mut above) = (0usize, 0usize, 0usize);
     let span = hi - lo;
     for &x in xs {
         if !x.is_finite() {
             skipped += 1;
+            continue;
+        }
+        if x < lo {
+            below += 1;
+            continue;
+        }
+        if x > hi {
+            above += 1;
             continue;
         }
         let t = if span > 0.0 { (x - lo) / span } else { 0.0 };
@@ -174,6 +238,9 @@ pub fn histogram(xs: &[f32], bins: usize, range: Option<(f32, f32)>) -> Histogra
         hi,
         counts,
         skipped,
+        below,
+        above,
+        no_finite_data,
     }
 }
 
@@ -202,6 +269,18 @@ pub fn sparkline(xs: &[f32]) -> String {
         .collect()
 }
 
+/// Does `name` sit under the dotted path `prefix`?
+///
+/// Segment-aware on purpose: a raw `starts_with` made `only("model.param")` also select
+/// `model.parameters_backup.0`, quietly answering a question the caller had not asked. Names in a
+/// snapshot are dotted paths, so `prefix` matches the whole name or a name that continues with a
+/// `.`. `mismatched` entries carry trailing prose (`"w ([1] vs [2])"`), so only the leading token
+/// is considered.
+fn under(name: &str, prefix: &str) -> bool {
+    let name = name.split(' ').next().unwrap_or(name);
+    name == prefix || name.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('.'))
+}
+
 /// How one entry changed between two snapshots.
 #[derive(Clone, Debug)]
 pub struct Change {
@@ -221,6 +300,15 @@ pub struct Change {
     /// first claim is that a NaN is the commonest way a run quietly stops meaning anything, the
     /// diff was the one place that did not say so.
     pub nonfinite: usize,
+    /// How many of the differences could not be measured at all, in either direction.
+    ///
+    /// `nonfinite` only looks at the *new* value, which left the mirror image of the bug it was
+    /// added to fix: a tensor recovering from NaN (`[NaN, 1.0] -> [0.5, 1.0]`) has a difference of
+    /// NaN, contributes nothing to `max_abs` or `rms`, and so reported `0.000e0` — a confident
+    /// zero for a change nobody could measure, sorted below a tensor that moved by 1e-3. This
+    /// counts `(p - q)` that is not finite whichever side the trouble is on, so the table can say
+    /// it does not know instead of saying nothing happened.
+    pub unmeasurable: usize,
     pub count: usize,
 }
 
@@ -238,6 +326,11 @@ impl Change {
 /// What changed between two snapshots, biggest mover first.
 #[derive(Clone, Debug, Default)]
 pub struct Diff {
+    /// Set by [`Diff::only`] when the prefix matched no entry at all. Distinct from an empty diff:
+    /// one means "nothing differs", the other means "nothing was looked at". `to_text` used to
+    /// print `identical: all 0 entries match bit for bit` for both, which reads as reassurance
+    /// for a filter that selected nothing — a typo in the prefix came back as an all-clear.
+    pub selected_nothing: Option<String>,
     pub changed: Vec<Change>,
     /// Entries that are bit-identical in both.
     pub identical: Vec<String>,
@@ -262,36 +355,46 @@ impl Diff {
     /// question you usually asked, which is *which parameters did this continuation touch*.
     /// `diff.only("model.param")` is that question.
     pub fn only(&self, prefix: &str) -> Diff {
-        Diff {
+        let out = Diff {
             changed: self
                 .changed
                 .iter()
-                .filter(|c| c.name.starts_with(prefix))
+                .filter(|c| under(&c.name, prefix))
                 .cloned()
                 .collect(),
-            identical: self
-                .identical
-                .iter()
-                .filter(|n| n.starts_with(prefix))
-                .cloned()
-                .collect(),
+            identical: self.identical.iter().filter(|n| under(n, prefix)).cloned().collect(),
             scalars_changed: self
                 .scalars_changed
                 .iter()
-                .filter(|(n, _, _)| n.starts_with(prefix))
+                .filter(|(n, _, _)| under(n, prefix))
                 .cloned()
                 .collect(),
-            mismatched: self
-                .mismatched
-                .iter()
-                .filter(|n| n.starts_with(prefix))
-                .cloned()
-                .collect(),
+            mismatched: self.mismatched.iter().filter(|n| under(n, prefix)).cloned().collect(),
+            selected_nothing: None,
+        };
+        if out.changed.is_empty()
+            && out.identical.is_empty()
+            && out.scalars_changed.is_empty()
+            && out.mismatched.is_empty()
+        {
+            // Not the same thing as "everything matched", which is what to_text used to say.
+            return Diff {
+                selected_nothing: Some(prefix.to_string()),
+                ..out
+            };
         }
+        out
     }
 
     pub fn to_text(&self, top: usize) -> String {
         let mut s = String::new();
+        if let Some(prefix) = &self.selected_nothing {
+            let _ = writeln!(
+                s,
+                "no entry is named `{prefix}` or starts with `{prefix}.` — nothing was compared"
+            );
+            return s;
+        }
         if self.is_empty() {
             let _ = writeln!(s, "identical: all {} entries match bit for bit", self.identical.len());
             return s;
@@ -304,6 +407,19 @@ impl Diff {
             self.identical.len(),
             self.mismatched.len()
         );
+        let unmeasured: usize = self
+            .changed
+            .iter()
+            .filter(|c| c.unmeasurable > 0 && !c.blew_up())
+            .count();
+        if unmeasured > 0 {
+            let _ = writeln!(
+                s,
+                "\n**{unmeasured} entries changed by an amount that could not be measured** (a \
+                 difference of NaN, usually a value recovering from one). They are listed above \
+                 the measurable changes, not below them."
+            );
+        }
         let blew_up: usize = self.changed.iter().filter(|c| c.blew_up()).count();
         if blew_up > 0 {
             let _ = writeln!(
@@ -317,10 +433,19 @@ impl Diff {
         for c in self.changed.iter().take(top) {
             let _ = writeln!(
                 s,
-                "| {} | {:.3e} | {:.3e} | {}/{} ({:.0}%) | {} |",
+                "| {} | {} | {} | {}/{} ({:.0}%) | {} |",
                 c.name,
-                c.max_abs,
-                c.rms,
+                // A row whose difference could not be measured must not print a size for it.
+                if c.unmeasurable > 0 && c.max_abs == 0.0 {
+                    "not measurable".to_string()
+                } else {
+                    format!("{:.3e}", c.max_abs)
+                },
+                if c.unmeasurable > 0 && c.rms == 0.0 {
+                    "not measurable".to_string()
+                } else {
+                    format!("{:.3e}", c.rms)
+                },
                 c.moved,
                 c.count,
                 c.fraction_moved() * 100.0,
@@ -373,6 +498,7 @@ pub fn diff(a: &Snapshot, b: &Snapshot) -> Diff {
                 let mut sum_sq = 0.0f64;
                 let mut moved = 0usize;
                 let mut nonfinite = 0usize;
+                let mut unmeasurable = 0usize;
                 for (p, q) in xs.iter().zip(ys) {
                     if p.to_bits() != q.to_bits() {
                         moved += 1;
@@ -386,6 +512,10 @@ pub fn diff(a: &Snapshot, b: &Snapshot) -> Diff {
                     if d.is_finite() {
                         max_abs = max_abs.max(d);
                         sum_sq += (d as f64) * (d as f64);
+                    } else if p.to_bits() != q.to_bits() {
+                        // The numbers differ but the difference is not a number. Counted so the
+                        // row can report "not measurable" rather than a change of size zero.
+                        unmeasurable += 1;
                     }
                 }
                 if moved == 0 {
@@ -398,6 +528,7 @@ pub fn diff(a: &Snapshot, b: &Snapshot) -> Diff {
                         rms: (sum_sq / n).sqrt(),
                         moved,
                         nonfinite,
+                        unmeasurable,
                         count: xs.len(),
                     });
                 }
@@ -422,7 +553,15 @@ pub fn diff(a: &Snapshot, b: &Snapshot) -> Diff {
     // Anything that stopped being a number comes first, however small its measurable change.
     // Sorting by rms alone put a blown-up tensor *below* one that had moved by 1e-3.
     out.changed
-        .sort_by(|p, q| q.blew_up().cmp(&p.blew_up()).then(q.rms.total_cmp(&p.rms)));
+        // Blown up first, then anything whose change could not be measured, then by size. Both of
+        // the first two would otherwise sort on an `rms` of zero and fall off the end of a
+        // truncated table — a confident number standing in for an answer nobody has.
+        .sort_by(|p, q| {
+            q.blew_up()
+                .cmp(&p.blew_up())
+                .then((q.unmeasurable > 0).cmp(&(p.unmeasurable > 0)))
+                .then(q.rms.total_cmp(&p.rms))
+        });
     out
 }
 
@@ -798,5 +937,177 @@ mod tests {
         let svg = line_svg(&[("none", &[f32::NAN])], 300, 150, "none");
         assert!(svg.starts_with("<svg"));
         assert!(!svg.contains("NaN"));
+    }
+
+    // ---- Reporting "I cannot tell you" instead of a confident number ----------------------
+    //
+    // Every test below pins a case where this module used to answer with a number, or with
+    // reassurance, for a question it had no answer to. Each was verified by breaking its fix and
+    // watching the test go red; the mutation is named in each comment.
+
+    #[test]
+    fn an_explicit_range_counts_outliers_instead_of_filing_them_in_the_edge_buckets() {
+        // Mutation: restore the old `.clamp(0, bins - 1)` placement so out-of-range values fall
+        // into the edge buckets -> `below`/`above` go to 0 and `counts` becomes [2, 0, 1, 2].
+        let h = histogram(&[0.1, 0.5, 0.9, 1e10, -1e10], 4, Some((0.0, 1.0)));
+        assert_eq!(h.below, 1, "-1e10 is below the window, not in its first bucket");
+        assert_eq!(h.above, 1, "1e10 is above the window, not in its last bucket");
+        assert_eq!(h.skipped, 0, "both are finite, so neither is 'skipped'");
+        assert_eq!(
+            h.counts.iter().sum::<usize>(),
+            3,
+            "only the three in-window values are bucketed"
+        );
+        let text = h.to_text(10);
+        assert!(text.contains("below"), "the report has to say they were there: {text}");
+        assert!(text.contains("above"), "the report has to say they were there: {text}");
+    }
+
+    #[test]
+    fn an_explicit_range_still_includes_both_endpoints() {
+        // The guard is `x < lo` / `x > hi`, so a value sitting exactly on an edge is in range.
+        let h = histogram(&[0.0, 1.0], 4, Some((0.0, 1.0)));
+        assert_eq!((h.below, h.above), (0, 0));
+        assert_eq!(h.counts.iter().sum::<usize>(), 2);
+    }
+
+    #[test]
+    fn a_reversed_range_is_sorted_rather_than_rejecting_everything() {
+        // Mutation: drop the `Some((a, b)) if a <= b` arm so the reversed pair is used as given
+        // -> span is negative, every value reads as below `lo`, and counts sums to 0.
+        let h = histogram(&[0.25, 0.75], 4, Some((1.0, 0.0)));
+        assert_eq!((h.lo, h.hi), (0.0, 1.0));
+        assert_eq!(h.counts.iter().sum::<usize>(), 2);
+    }
+
+    #[test]
+    fn a_histogram_of_nothing_finite_says_so_instead_of_labelling_rows_nan() {
+        // Mutation: remove the `is_finite` check on the derived range -> lo and hi are NaN and
+        // every row label prints NaN.
+        let h = histogram(&[f32::NAN, f32::INFINITY], 4, None);
+        assert!(h.no_finite_data);
+        assert_eq!(h.skipped, 2);
+        assert!(
+            h.lo.is_finite() && h.hi.is_finite(),
+            "placeholder edges must still be printable"
+        );
+        assert!(h.to_text(10).contains("nothing finite"));
+        assert!(!h.to_text(10).contains("NaN |"), "no NaN row labels");
+    }
+
+    #[test]
+    fn a_difference_that_cannot_be_measured_is_not_reported_as_zero() {
+        // The mirror of the blow-up bug: a tensor RECOVERING from NaN has a difference of NaN,
+        // which contributes nothing to max_abs or rms, so it used to print 0.000e0 and sort below
+        // a tensor that moved by 1e-3 -- the row a truncated table drops.
+        //
+        // Mutation: delete the `else if p.to_bits() != q.to_bits()` arm that counts it -> the
+        // recovering tensor sorts second and prints 0.000e0.
+        let mut a = Snapshot::new();
+        let mut b = Snapshot::new();
+        a.put_tensor("recovered", &Tensor::from_vec(vec![f32::NAN, 1.0], &[2]));
+        b.put_tensor("recovered", &Tensor::from_vec(vec![0.5, 1.0], &[2]));
+        a.put_tensor("small_mover", &Tensor::from_vec(vec![1.0, 1.0], &[2]));
+        b.put_tensor("small_mover", &Tensor::from_vec(vec![1.001, 1.0], &[2]));
+        let d = diff(&a, &b);
+
+        let rec = d.changed.iter().find(|c| c.name == "recovered").expect("present");
+        assert_eq!(rec.unmeasurable, 1, "the NaN - 0.5 difference is not a number");
+        assert!(!rec.blew_up(), "it recovered; nothing here is non-finite afterwards");
+        assert_eq!(rec.max_abs, 0.0, "there is genuinely no measurable change to report");
+
+        assert_eq!(
+            d.changed[0].name, "recovered",
+            "an unmeasurable change sorts above a measured one"
+        );
+
+        // And it survives the truncation that hid the original bug.
+        let text = d.to_text(1);
+        assert!(text.contains("recovered"), "must survive to_text(1): {text}");
+        assert!(
+            text.contains("not measurable"),
+            "must not print a size it does not have: {text}"
+        );
+        assert!(
+            !text.contains("0.000e0"),
+            "0.000e0 is the lie this test exists to catch: {text}"
+        );
+    }
+
+    #[test]
+    fn a_blow_up_still_outranks_an_unmeasurable_change() {
+        // Ordering between the two new categories: becoming a NaN is worse than recovering from
+        // one, so blew_up stays the first sort key.
+        let mut a = Snapshot::new();
+        let mut b = Snapshot::new();
+        a.put_tensor("recovered", &Tensor::from_vec(vec![f32::NAN, 1.0], &[2]));
+        b.put_tensor("recovered", &Tensor::from_vec(vec![0.5, 1.0], &[2]));
+        a.put_tensor("blew_up", &Tensor::from_vec(vec![1.0, 1.0], &[2]));
+        b.put_tensor("blew_up", &Tensor::from_vec(vec![f32::NAN, 1.0], &[2]));
+        let d = diff(&a, &b);
+        assert_eq!(d.changed[0].name, "blew_up");
+        assert_eq!(d.changed[1].name, "recovered");
+    }
+
+    #[test]
+    fn a_filter_that_selected_nothing_does_not_report_an_all_clear() {
+        // Mutation: drop the `selected_nothing` branch in to_text -> this prints
+        // "identical: all 0 entries match bit for bit", which is reassurance for a typo.
+        let mut a = Snapshot::new();
+        let mut b = Snapshot::new();
+        a.put_tensor("model.param.0", &Tensor::from_vec(vec![1.0], &[1]));
+        b.put_tensor("model.param.0", &Tensor::from_vec(vec![2.0], &[1]));
+        let d = diff(&a, &b);
+
+        let typo = d.only("model.params");
+        assert_eq!(typo.selected_nothing.as_deref(), Some("model.params"));
+        let text = typo.to_text(5);
+        assert!(text.contains("nothing was compared"), "got: {text}");
+        assert!(
+            !text.contains("match bit for bit"),
+            "an empty selection is not an all-clear: {text}"
+        );
+
+        // A prefix that does match must not be marked as selecting nothing.
+        let real = d.only("model.param");
+        assert_eq!(real.selected_nothing, None);
+        assert_eq!(real.changed.len(), 1);
+    }
+
+    #[test]
+    fn only_matches_whole_path_segments_not_bare_prefixes() {
+        // Mutation: put `starts_with` back in `under` -> model.parameters_backup.0 is selected by
+        // only("model.param") and the count below becomes 2.
+        let mut a = Snapshot::new();
+        let mut b = Snapshot::new();
+        a.put_tensor("model.param.0", &Tensor::from_vec(vec![1.0], &[1]));
+        b.put_tensor("model.param.0", &Tensor::from_vec(vec![2.0], &[1]));
+        a.put_tensor("model.parameters_backup.0", &Tensor::from_vec(vec![1.0], &[1]));
+        b.put_tensor("model.parameters_backup.0", &Tensor::from_vec(vec![9.0], &[1]));
+        let d = diff(&a, &b);
+
+        let only = d.only("model.param");
+        assert_eq!(
+            only.changed.len(),
+            1,
+            "parameters_backup is a different path, not a longer one"
+        );
+        assert_eq!(only.changed[0].name, "model.param.0");
+        // The exact name is still its own match.
+        assert_eq!(d.only("model.param.0").changed.len(), 1);
+    }
+
+    #[test]
+    fn abs_max_of_nothing_finite_is_not_zero() {
+        // Mutation: return plain `abs_max` -> this reads 0.0, the most reassuring number
+        // available, for a tensor with nothing left in it. Its siblings all go NaN.
+        let st = Stats::of(&[f32::INFINITY, f32::NEG_INFINITY, f32::NAN]);
+        assert!(
+            st.abs_max.is_nan(),
+            "largest absolute value of nothing finite is not 0.0"
+        );
+        assert!(st.mean.is_nan() && st.std.is_nan() && st.rms.is_nan(), "siblings agree");
+        // A single finite value still reports normally.
+        assert_eq!(Stats::of(&[f32::NAN, -3.5]).abs_max, 3.5);
     }
 }

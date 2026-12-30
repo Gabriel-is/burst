@@ -1482,7 +1482,7 @@ viewer.
 
 ```
 cargo run --release --example inspect     # all five, on a real model
-cargo test --release inspect              # 23 tests
+cargo test --release inspect              # 32 tests
 ```
 
 | | |
@@ -1504,6 +1504,34 @@ parameters did this continuation touch" was there, under eighty rows of optimize
 `Diff::only("model.param")`.
 
 **A tensor that blew up was reported as a change of size zero.** A non-finite difference contributes nothing to `max_abs` or `rms`, so a parameter going to NaN came out as `0.000e0`, sorted *below* one that had moved by 1e-3, and vanished entirely once the list was truncated to five rows. In a module whose first claim is that a NaN is the commonest way a run quietly stops meaning anything, the diff was the one place that did not say so. `Change` now carries a non-finite count, those rows sort first, and the table says how many.
+
+**And then review found four more of the same bug.** Fixing the blow-up case did not fix the class
+it belonged to: *reporting a confident number, or an all-clear, for a question this module has no
+answer to*. Review found four more, which is worth recording because `inspect` exists to catch
+exactly this and produced it repeatedly anyway.
+
+- A **histogram given an explicit range clamped out-of-range values into the edge buckets** and
+  counted them there, so `histogram(&[0.1, 0.5, 0.9, 1e10], 4, Some((0.0, 1.0)))` filed the 1e10 as
+  an ordinary top-bucket value with `skipped = 0`. The deeper problem was that *the explicit-range
+  path had no test at all* — the bug was downstream of the missing test. Out-of-range values are
+  now counted in `below`/`above`, outside `counts`, and reported.
+- **`diff` printed zero for the mirror case, NaN → finite.** A tensor recovering from NaN has a
+  difference of NaN, which contributes nothing to `max_abs` or `rms`, so it read `0.000e0` and
+  sorted below a 1e-3 mover — the row a truncated table drops. `Change::unmeasurable` now counts
+  differences that are not numbers in either direction, those rows sort above measurable ones, and
+  the table prints *not measurable* rather than a size it does not have.
+- **`Diff::only` with a prefix that matched nothing printed `identical: all 0 entries match bit for
+  bit`** — reassurance for a typo. "Nothing differs" and "nothing was looked at" are now different
+  sentences.
+- **`Diff::only` matched bare prefixes**, so `only("model.param")` also selected
+  `model.parameters_backup.0`. Names are dotted paths, so matching is now segment-aware.
+
+`Stats::abs_max` also stayed `0.0` when nothing was finite, while `mean`, `std` and `rms` all went
+NaN — the most reassuring number available for a tensor with nothing left in it. It goes NaN too.
+
+Each fix was checked by breaking it and confirming the new test goes red. That mattered: the
+original blow-up bug survived a test suite that was one argument away from exercising the broken
+path, which is the same reason the explicit-range bug survived.
 
 **A changed scalar is a change, not an incomparability.** The first version lumped "the learning
 rate went from 0.003 to 0.005" in with "these two entries have different shapes" and reported both
