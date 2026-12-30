@@ -1482,7 +1482,7 @@ viewer.
 
 ```
 cargo run --release --example inspect     # all five, on a real model
-cargo test --release inspect              # 23 tests
+cargo test --release inspect              # 42 tests
 ```
 
 | | |
@@ -1504,6 +1504,117 @@ parameters did this continuation touch" was there, under eighty rows of optimize
 `Diff::only("model.param")`.
 
 **A tensor that blew up was reported as a change of size zero.** A non-finite difference contributes nothing to `max_abs` or `rms`, so a parameter going to NaN came out as `0.000e0`, sorted *below* one that had moved by 1e-3, and vanished entirely once the list was truncated to five rows. In a module whose first claim is that a NaN is the commonest way a run quietly stops meaning anything, the diff was the one place that did not say so. `Change` now carries a non-finite count, those rows sort first, and the table says how many.
+
+**And then review found four more of the same bug.** Fixing the blow-up case did not fix the class
+it belonged to: *reporting a confident number, or an all-clear, for a question this module has no
+answer to*. Review found four more, which is worth recording because `inspect` exists to catch
+exactly this and produced it repeatedly anyway.
+
+- A **histogram given an explicit range clamped out-of-range values into the edge buckets** and
+  counted them there, so `histogram(&[0.1, 0.5, 0.9, 1e10], 4, Some((0.0, 1.0)))` filed the 1e10 as
+  an ordinary top-bucket value with `skipped = 0`. The deeper problem was that *the explicit-range
+  path had no test at all* — the bug was downstream of the missing test. Out-of-range values are
+  now counted in `below`/`above`, outside `counts`, and reported.
+- **`diff` printed zero for the mirror case, NaN → finite.** A tensor recovering from NaN has a
+  difference of NaN, which contributes nothing to `max_abs` or `rms`, so it read `0.000e0` and
+  sorted below a 1e-3 mover — the row a truncated table drops. `Change::unmeasurable` now counts
+  differences that are not numbers in either direction, those rows sort above measurable ones, and
+  the table prints *not measurable* rather than a size it does not have.
+- **`Diff::only` with a prefix that matched nothing printed `identical: all 0 entries match bit for
+  bit`** — reassurance for a typo. "Nothing differs" and "nothing was looked at" are now different
+  sentences.
+- **`Diff::only` matched bare prefixes**, so `only("model.param")` also selected
+  `model.parameters_backup.0`. Names are dotted paths, so matching is now segment-aware.
+
+`Stats::abs_max` also stayed `0.0` when nothing was finite, while `mean`, `std` and `rms` all went
+NaN — the most reassuring number available for a tensor with nothing left in it. It goes NaN too.
+
+**And then the fix for the histogram reintroduced the bug one match arm away.** Review caught it:
+the new code accepted a non-finite endpoint, so `Some((0.0, f32::INFINITY))` made `span` infinite,
+every `t` a NaN, and `(NaN as isize)` saturates to 0 — **every value landed in bucket 0 with a
+confident count**, under row labels reading `NaN`, with no notice at all. It violated the invariant
+asserted by the test added in the very same commit. That path is not exotic either: passing
+`Some((st.min, st.max))` to share one range across tensors reaches it the moment a tensor has
+nothing finite in it, because `Stats::min`/`max` are NaN exactly then. A range with a non-finite
+endpoint now has no usable edges: nothing is bucketed, every finite value is counted in
+`unplaceable`, and the report says so.
+
+Review also found that `Diff::is_empty()` still returned `true` for a selection that had looked at
+nothing — `to_text` had been fixed but the programmatic path had not, the same bug one layer down —
+and that segment matching had broken `only("model.param.")`, where writing the separator is a
+natural way to spell a path prefix. Both fixed.
+
+The counters now satisfy one property worth stating, because it is what makes them trustworthy:
+`counts.sum() + below + above + skipped + unplaceable == xs.len()`, whichever path the range took.
+
+Review also found the last place `diff` could stay silent: a tensor that is NaN in **both**
+snapshots has no change to report, so it landed in `identical` and the report said `all N entries
+match bit for bit` — true, and useless, for a run that was already broken before the first
+snapshot. `diff` still reports changes rather than state (that is `Stats`'s job), but it now names
+which unchanged entries were never numbers.
+
+**Then the fix for *that* had the same bug a third time, and a fourth.** Guarding the endpoints is not enough:
+both can be finite while the span between them is not, because `f32::MAX - -f32::MAX` overflows to
+infinity. `Some((-f32::MAX, f32::MAX))` put the whole input in bucket 0 with a confident count and
+no notice, exactly as before. The property that has to be finite is the *width*, not the ends. I
+found this one by probing my own fix rather than waiting for review to find it, which is the only
+reason it is in this PR rather than in another follow-up.
+
+**The fourth was the one that mattered, because it showed why the first three kept happening.**
+`to_text` derived the bucket width from `lo`/`hi` all over again, with no guard at all, so fixing
+the bucketing left the row labels still printing `NaN`. Four instances of one mistake in four
+branches, each patched where it was found. The actual property is *bucket width is computed once,
+after validation* — so `histogram` now picks candidate edges, validates them in one place, and
+guarantees that `lo` and `hi` are finite and `hi - lo` is finite. Everything downstream can derive
+a width without checking, and there is no longer a branch in `histogram` for a fifth variant to
+hide in.
+
+**Scoped to `histogram` deliberately, because the claim was wrong the first time it was written.**
+It said *"no branch for a fifth variant to hide in"* without qualification, and review showed that
+is true of `histogram` and false of the module: `sparkline` and `line_svg` carry the same
+arithmetic defect, untouched here. `sparkline(&[-f32::MAX, 0.0, f32::MAX])` returns `▁▁▁` — the
+largest representable float drawn as the *lowest* block, because the span overflows and
+`NaN.round() as usize` saturates to 0 — and `line_svg` emits literal `NaN` path coordinates, which
+is invalid SVG rather than a blank chart. Both are pre-existing and are being fixed separately
+rather than widening this change again.
+
+That is pinned by a property test rather than an example: 36 combinations of input and range,
+asserting finite edges, no `NaN` or `inf` row labels, and that
+`counts.sum() + below + above + skipped + unplaceable == xs.len()` on every path.
+
+Two smaller ones from the same round. `only(".")` returned the **entire** diff, because the
+trailing dot was stripped before the empty-prefix test and `only("")` means everything — a prefix
+naming no path at all came back as the whole run. The fix is the ordering **plus** a guard
+rejecting a prefix made only of separators. And the test for the third histogram variant was
+missing the `NaN`-label assertion its sibling had: one assertion away from catching `to_text`, in
+the change about being one assertion away.
+
+Every fix is pinned by a test, and every test was checked by breaking the fix and confirming the
+test goes red. Each mutation is named in a comment beside the test that catches it — fourteen of
+them, countable with `grep -c 'Mutation:' src/inspect.rs`, rather than a tally you would have to
+take on trust. All fourteen were applied one at a time and all fourteen red their named test.
+
+Two of those annotations were wrong until review caught them, and the reason is worth a line: they
+named an endpoint-finiteness check that had stopped being reachable when the validation arms were
+consolidated. Any non-finite endpoint forces a non-finite width, so the width clause alone catches
+every case and the endpoint clause could never fire. It was live before the consolidation and
+nobody re-checked it after — a guard that cannot fire, described by a comment as the thing a test
+catches, which is the same defect as a test that cannot fail. The clause is gone and both
+annotations now name the clause that does the work.
+
+**One of those mutations came back green, and reading it wrongly cost a round.** Deleting the
+all-dots guard left every test passing, so it went out as dead code and this paragraph said the
+ordering alone was the fix. It was not: the corpus had no name beginning with a dot, and `.hidden`
+is selected by `only(".")` without that guard. **A green mutation means dead under the tests you
+have, not dead in general.** The guard is back, `.hidden` is in the corpus, and deleting the guard
+now reds the test. Before deleting a guard a green mutation flagged, construct an input that
+should reach it: if you cannot, it is dead; if you can and the tests still pass, the tests are
+incomplete and the guard stays.
+
+That mattered more than it sounds: the original blow-up bug survived a suite that was one
+argument away from exercising the broken path, which is the same reason the explicit-range bug
+survived, and the same reason its own fix shipped with a fresh instance of the bug inside it. Three
+times in one module, twice in a fix for the thing itself.
 
 **A changed scalar is a change, not an incomparability.** The first version lumped "the learning
 rate went from 0.003 to 0.005" in with "these two entries have different shapes" and reported both

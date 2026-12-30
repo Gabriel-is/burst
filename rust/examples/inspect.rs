@@ -204,8 +204,22 @@ fn main() {
 
     // ---------- 5. an SVG ----------
     println!("5. The same loss curve as a file");
-    let dir = std::env::temp_dir().join(format!("burst-inspect-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
+    // create_dir (not create_dir_all) so this fails rather than adopting a directory that is
+    // already there: the old path was temp_dir()/burst-inspect-<pid>, which is guessable, and on a
+    // shared host a pre-planted symlink would have redirected these writes. The protection is
+    // create_dir refusing to follow an existing path -- the counter only resolves collisions and
+    // adds no unpredictability, since burst-inspect-<pid>-0 is just as derivable. An earlier
+    // version of this comment claimed otherwise.
+    let mut dir = std::env::temp_dir().join(format!("burst-inspect-{}", std::process::id()));
+    for attempt in 0.. {
+        match std::fs::create_dir(&dir) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 64 => {
+                dir = std::env::temp_dir().join(format!("burst-inspect-{}-{attempt}", std::process::id()));
+            }
+            Err(e) => panic!("could not make a scratch directory at {}: {e}", dir.display()),
+        }
+    }
     let path = dir.join("loss.svg");
     let gentle_losses: Vec<f32> = losses.iter().map(|l| l * 0.9).collect();
     let svg = inspect::line_svg(
@@ -222,5 +236,9 @@ fn main() {
 
     // Leave it behind only if someone wants to look; say so either way.
     println!("\n   Removing it again. Pass a path of your own if you want to keep one.");
-    std::fs::remove_dir_all(&dir).ok();
+    // Say so rather than leaving it behind silently: `.ok()` here meant a failed cleanup looked
+    // exactly like a successful one.
+    if let Err(e) = std::fs::remove_dir_all(&dir) {
+        eprintln!("note: could not remove {}: {e}", dir.display());
+    }
 }
