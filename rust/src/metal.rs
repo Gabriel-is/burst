@@ -201,7 +201,9 @@ impl Gpu {
                 })
             })();
             objc_autoreleasePoolPop(pool);
-            result
+            // EVERY error path, not just the null device: a GPU that cannot compile the kernel
+            // means the Metal tests did not run either, which is the thing being policed.
+            result.map_err(|why| crate::device::gpu_unavailable(&why))
         }
     }
 

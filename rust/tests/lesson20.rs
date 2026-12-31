@@ -1,5 +1,6 @@
 //! Lesson 20: AdamW on the GPU, its running averages kept next to the weights. Every test
-//! skips (passes, with a note) if there's no GPU; the whole file is macOS only.
+//! skips (passes, with a note) if there's no GPU; the whole file is macOS only. Under
+//! `BURST_REQUIRE_GPU` the missing device is a failure instead.
 #![cfg(target_os = "macos")]
 
 use burst::compare::rel_error;

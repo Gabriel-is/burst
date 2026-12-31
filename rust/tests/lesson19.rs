@@ -1,5 +1,6 @@
 //! Lesson 19: backward and SGD on the GPU. Every test skips (passes, with a note) if there's
-//! no GPU; the whole file is macOS only.
+//! no GPU; the whole file is macOS only. Under `BURST_REQUIRE_GPU` the missing device is a
+//! failure instead.
 #![cfg(target_os = "macos")]
 
 use burst::compare::rel_error;

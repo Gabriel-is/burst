@@ -1,5 +1,7 @@
 //! Lesson 17: tensors that stay on the GPU, and queued GPU work. Every test skips (passes, with
-//! a note) if there's no GPU; the whole file is macOS only.
+//! a note) if there's no GPU; the whole file is macOS only. Under `BURST_REQUIRE_GPU` the missing
+//! device is a failure instead -- these tests reach Metal through `resident::Device::new`, which
+//! refuses rather than reports when a run was promised a GPU.
 #![cfg(target_os = "macos")]
 
 use burst::compare::rel_error;

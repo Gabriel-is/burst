@@ -312,7 +312,9 @@ impl Device {
                 Ok(Device(Rc::new(inner)))
             })();
             objc_autoreleasePoolPop(pool);
-            result
+            // Same single decision as metal::Gpu::new: this is the other of the two callers of
+            // MTLCreateSystemDefaultDevice, and lessons 17-20 reach the GPU through this one.
+            result.map_err(|why| crate::device::gpu_unavailable(&why))
         }
     }
 

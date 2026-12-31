@@ -1,5 +1,7 @@
 //! Lesson 13: training with the matmuls on the GPU. Every test skips (passes, with a note) if
-//! there's no GPU, e.g. off macOS.
+//! there's no GPU, e.g. off macOS -- unless `BURST_REQUIRE_GPU` is set, which makes the missing
+//! device a failure instead. Nothing sets it yet: the CI split is what will, on the macOS leg, so
+//! that a skip there cannot read as a pass.
 
 use burst::autograd::gradcheck;
 use burst::device::{self, take_stats, use_gpu};
