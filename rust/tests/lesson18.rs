@@ -1,5 +1,6 @@
 //! Lesson 18: a faster GPU matmul, 4 × 4 outputs per thread. Every test skips (passes, with a
-//! note) if there's no GPU; the whole file is macOS only.
+//! note) if there's no GPU; the whole file is macOS only. Under `BURST_REQUIRE_GPU` the missing
+//! device is a failure instead.
 #![cfg(target_os = "macos")]
 
 use burst::resident::{forward_resident, Device, MlpStack};

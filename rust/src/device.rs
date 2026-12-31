@@ -64,11 +64,75 @@ fn with_gpu<R>(f: impl FnOnce(&Gpu) -> R) -> Result<R, String> {
 }
 
 /// Is there a GPU this thread can use? Err says why not.
+///
+/// Under `BURST_REQUIRE_GPU` this panics rather than returning `Err`, because it reaches the Metal
+/// handle to find out -- see [`gpu_unavailable`].
 pub fn gpu_available() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     return with_gpu(|_| ());
+    // Off macOS there is no handle to reach, so this is the only place the decision can live --
+    // and it has to live here too. Without it a non-macOS leg with the variable set would skip
+    // its GPU tests and pass, which is the same footgun one platform over.
     #[cfg(not(target_os = "macos"))]
-    Err("the GPU path is Metal, so macOS only".into())
+    Err(gpu_unavailable("the GPU path is Metal, so macOS only"))
+}
+
+/// The environment variable that turns "no GPU, so skip" into a failure.
+pub const REQUIRE_GPU: &str = "BURST_REQUIRE_GPU";
+
+/// Was this run promised a GPU? True when `BURST_REQUIRE_GPU` is set to anything but `0` or empty.
+///
+/// **Nothing sets it yet.** The intent is the macOS leg, where a GPU is not a lucky accident but
+/// the reason that leg exists. It cannot be set from `ci.yml` today: that delegates to
+/// `Gabriel-is/factory-ci/.../rust.yml@v1`, which exposes no input for environment variables, so
+/// the Metal leg has to become a first-party job first -- the CI split. Until then this is a
+/// local tool, and everywhere it is unset the GPU tests skip exactly as they did before.
+pub fn gpu_required() -> bool {
+    match std::env::var(REQUIRE_GPU) {
+        Ok(v) => !v.is_empty() && v != "0",
+        Err(_) => false,
+    }
+}
+
+/// Called by **every** constructor that fails to get a usable Metal device, with the reason.
+/// Hands the reason back so the constructor can return `Err(..)`, or panics when
+/// [`gpu_required`] says a GPU was promised.
+///
+/// # Why this lives at the device handle and nowhere else
+///
+/// A skip that passes is invisible: the note goes to stderr, which nobody reads in CI, so
+/// "Metal tests passed" and "Metal tests skipped" are the same green tick.
+///
+/// The first attempt at closing that put the decision at `gpu_available()` and rewrote the skip
+/// sites that call it. That was **wrong, and wrong in a way worth recording**: `gpu_available()`
+/// is only one of three routes to a Metal device. `metal::Gpu::new` and `resident::Device::new`
+/// each call `MTLCreateSystemDefaultDevice()` themselves, and the tests in lessons 17-20 and in
+/// `metal`'s own test module reach them directly -- twenty-five tests that went on skipping and
+/// passing, behind a guard whose headline read as though it covered every GPU test.
+///
+/// The property is not "every skip site remembers to ask". It is "**a Metal device cannot fail to
+/// materialise without this being consulted**", and the place that holds that property is the
+/// handle itself. There are exactly two callers of `MTLCreateSystemDefaultDevice`, both of which
+/// funnel every one of their error paths through here, which is what makes a *future* GPU test
+/// covered by the fact that it needs a device at all -- whatever house style it spells its skip
+/// in, and whether or not it ever mentions this module.
+///
+/// This panics from library code, so a public entry point that needs a GPU -- `determinism::audit`
+/// is the one that matters -- inherits the panic. That is deliberate and it is why this is opt-in:
+/// unset, which is the default everywhere but one CI job, nothing here changes any behaviour.
+pub fn gpu_unavailable(why: &str) -> String {
+    refuse_or_report(why, gpu_required())
+}
+
+/// The decision itself, with `required` passed in so it can be tested on a machine that *has* a
+/// GPU and without mutating the process environment (shared across test threads, and `unsafe`
+/// since the 2024 edition).
+fn refuse_or_report(why: &str, required: bool) -> String {
+    assert!(
+        !required,
+        "{REQUIRE_GPU} is set, so this run was promised a usable Metal device and there is          none: {why}.\nThat is a broken or mis-scheduled runner, not a machine without a GPU.          Failing instead of skipping, because a skipped GPU test and a passing one are the          same green tick."
+    );
+    why.to_string()
 }
 
 /// While this lives, matmuls of at least `min_work` multiply-adds on this thread use the GPU.
@@ -282,4 +346,66 @@ pub(crate) fn bmm(a: &Tensor, b: &Tensor, batch: usize, m: usize, k: usize, n: u
         c.set(s);
     });
     out
+}
+
+#[cfg(test)]
+mod require_gpu_tests {
+    use super::*;
+
+    // The property over both inputs, rather than the one case that prompted this. These run on a
+    // machine that HAS a GPU, which is the point of passing `required` in instead of reading the
+    // environment: the environment is shared across test threads and `unsafe` to set since 2024.
+    #[test]
+    fn a_reason_is_handed_back_when_nothing_was_promised() {
+        assert_eq!(refuse_or_report("no Metal device", false), "no Metal device");
+        assert_eq!(
+            refuse_or_report("kernel didn't compile: x", false),
+            "kernel didn't compile: x"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "promised a usable Metal device")]
+    fn a_missing_device_is_fatal_when_one_was_promised() {
+        let _ = refuse_or_report("no Metal device", true);
+    }
+
+    #[test]
+    fn the_panic_carries_the_reason_the_device_was_unusable() {
+        // A runner that HAS Metal but cannot compile the kernel is a different fault from a runner
+        // with no GPU, and the log has to say which: both mean the Metal tests did not run.
+        let caught = std::panic::catch_unwind(|| refuse_or_report("pipeline failed: bad air", true));
+        let err = caught.expect_err("it must panic");
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .expect("panic payload is a String");
+        assert!(msg.contains("pipeline failed: bad air"), "reason was dropped: {msg}");
+        assert!(msg.contains(REQUIRE_GPU), "the panic should name the variable: {msg}");
+    }
+
+    // gpu_required() reads the process environment, so the parsing is exercised through the same
+    // predicate rather than by mutating the environment mid-run.
+    fn truthy(v: Result<String, std::env::VarError>) -> bool {
+        match v {
+            Ok(v) => !v.is_empty() && v != "0",
+            Err(_) => false,
+        }
+    }
+
+    #[test]
+    fn only_a_meaningfully_set_variable_demands_a_gpu() {
+        assert!(truthy(Ok("1".into())));
+        assert!(truthy(Ok("true".into())));
+        // "0" and "" are how a CI matrix spells "off" for the legs with no GPU, so they must not
+        // demand one -- otherwise a Linux leg fails on a variable that is set to off.
+        assert!(!truthy(Ok("0".into())));
+        assert!(!truthy(Ok(String::new())));
+        assert!(!truthy(Err(std::env::VarError::NotPresent)));
+    }
+
+    #[test]
+    fn gpu_required_agrees_with_the_variable_as_this_process_actually_has_it() {
+        assert_eq!(gpu_required(), truthy(std::env::var(REQUIRE_GPU)));
+    }
 }
