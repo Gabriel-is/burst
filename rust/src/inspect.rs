@@ -122,6 +122,10 @@ impl Stats {
 
 /// A distribution, in buckets.
 #[derive(Clone, Debug)]
+/// `#[non_exhaustive]`: this is an *output* type and it has already gained public fields once --
+/// `below`, `above`, `no_usable_range` and `unplaceable` all arrived in one PR. Marking it says so in the type system, so the next
+/// field is not a breaking change for anyone downstream.
+#[non_exhaustive]
 pub struct Histogram {
     pub lo: f32,
     pub hi: f32,
@@ -267,10 +271,29 @@ pub fn histogram(xs: &[f32], bins: usize, range: Option<(f32, f32)>) -> Histogra
     // (Written without the literal annotation marker on purpose: the README's claim is that
     // `grep -c` for it returns the number of mutations, and prose *about* the markers would
     // inflate the count. The check caught this comment doing exactly that.)
-    if !(hi - lo).is_finite() {
-        // No usable edges, for either of two reasons: nothing finite in the input to derive them
-        // from (`Stats::min`/`max` are NaN then), or a range wider than f32 can represent, where
-        // both ends are finite but `f32::MAX - -f32::MAX` overflows to infinity.
+    if classify_span(lo, hi) != Span::Usable {
+        // No usable edges, for any of four reasons:
+        //   1. an explicit range with a non-finite endpoint, e.g. `Some((0.0, f32::INFINITY))` --
+        //      the caller named it; the data may be perfectly finite;
+        //   2. nothing finite in the input to derive them from (`Stats::min`/`max` are NaN then);
+        //   3. a range wider than f32 can represent, where both ends are finite but
+        //      `f32::MAX - -f32::MAX` overflows to infinity;
+        //   4. a range of zero width, `Some((5.0, 5.0))`. `hi - lo` is 0.0, which IS finite, so a
+        //      width-only test passed it: the result was four rows all labelled `5.0000`, three of
+        //      them phantoms, and every value in bucket 0 under `no_usable_range = false`. A finite
+        //      width is not the same property as a usable one. Reached from the derived path too,
+        //      when the flat-range expansion cannot expand: `f32::MAX - 0.5 == f32::MAX`.
+        //
+        // Reason 1 is NOT the clause deleted above. What was dead there was the redundant test
+        // `!lo.is_finite() || !hi.is_finite()`, which `!(hi - lo).is_finite()` already subsumes --
+        // the *case* is still live and still arrives here, which is what the field doc on
+        // `no_usable_range` and this function's own doc comment both say. An earlier version of
+        // this comment said "either of two reasons" and omitted it, which reads as though that
+        // case were unhandled and invites adding back the fourth special-case arm the
+        // consolidation exists to prevent. All four are pinned by
+        // `four_distinct_reasons_reach_the_guard`, and the classification itself by
+        // `the_span_classification_names_each_case_once` -- shared with `sparkline` and `line_svg`,
+        // which each normalise against their own `hi - lo` and each got this wrong separately.
         no_usable_range = true;
         lo = 0.0;
         hi = 1.0;
@@ -326,6 +349,13 @@ pub fn sparkline(xs: &[f32]) -> String {
     }
     let lo = finite.iter().copied().fold(f32::INFINITY, f32::min);
     let hi = finite.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    if classify_span(lo, hi) == Span::TooWide {
+        // Both ends finite, the width between them not. Before this, every block came out as
+        // BLOCKS[0]: two points divided by an infinite span and underflowed to 0, and the largest
+        // float gave `inf / inf` = NaN, which `as usize` saturates to 0 as well. So
+        // `sparkline(&[-f32::MAX, 0.0, f32::MAX])` drew the biggest float as the lowest bar.
+        return "(range too wide to plot)".into();
+    }
     let span = hi - lo;
     xs.iter()
         .map(|&x| {
@@ -384,6 +414,10 @@ fn under(name: &str, prefix: &str) -> bool {
 
 /// How one entry changed between two snapshots.
 #[derive(Clone, Debug)]
+/// `#[non_exhaustive]`: this is an *output* type and it has already gained public fields once --
+/// `unmeasurable` arrived after the fact. Marking it says so in the type system, so the next
+/// field is not a breaking change for anyone downstream.
+#[non_exhaustive]
 pub struct Change {
     pub name: String,
     /// Largest absolute change in any one number, over the differences that *are* a number.
@@ -426,6 +460,10 @@ impl Change {
 
 /// What changed between two snapshots, biggest mover first.
 #[derive(Clone, Debug, Default)]
+/// `#[non_exhaustive]`: this is an *output* type and it has already gained public fields once --
+/// `selected_nothing` and `identical_but_not_numbers` arrived after the fact. Marking it says so in the type system, so the next
+/// field is not a breaking change for anyone downstream.
+#[non_exhaustive]
 pub struct Diff {
     /// Set by [`Diff::only`] when the prefix matched no entry at all. Distinct from an empty diff:
     /// one means "nothing differs", the other means "nothing was looked at". `to_text` used to
@@ -744,13 +782,34 @@ pub fn line_svg(series: &[(&str, &[f32])], width: usize, height: usize, title: &
         .flat_map(|(_, xs)| finite(xs))
         .fold(f32::NEG_INFINITY, f32::max);
     let n = series.iter().map(|(_, xs)| xs.len()).max().unwrap_or(0);
-    let (lo, hi) = if lo.is_finite() && hi.is_finite() && hi > lo {
-        (lo, hi)
-    } else if lo.is_finite() {
-        (lo - 1.0, lo + 1.0)
-    } else {
-        (0.0, 1.0)
+    // `representable_span`, not `lo.is_finite() && hi.is_finite()`: the endpoints being finite is
+    // not the property this needs. `-f32::MAX` and `f32::MAX` are both finite and their difference
+    // is not, which made `(v - lo) / (hi - lo)` evaluate to `inf / inf` = NaN for the top point and
+    // put a literal `NaN` into a path coordinate -- `<path d="M56.00,12.00 L-10.00,NaN ">`, which
+    // is not a valid SVG document at all rather than a chart that happens to look wrong.
+    //
+    // When it is too wide there is nothing honest to draw: any scale that fits both ends collapses
+    // every point onto one of them. The curve is dropped and a notice says so, which beats a
+    // confident flat line at the bottom.
+    // `drawable` is None when no scale exists that every point can be placed on. The widening of
+    // a flat range is CHECKED rather than assumed: `f32::MAX + 1.0 == f32::MAX`, because 1.0 is far
+    // below the ULP up there, so `(lo - 1.0, lo + 1.0)` does not widen a flat range at the limit of
+    // the type at all. A single point at f32::MAX then divided 0.0 by 0.0 and wrote `M123.00,NaN`.
+    // Found by the property test over nasty values, not by thinking about it.
+    let drawable: Option<(f32, f32)> = match classify_span(lo, hi) {
+        Span::Usable => Some((lo, hi)),
+        // A flat series still gets a readable chart: one point, centred, with a unit of room --
+        // but only if that unit survives being added.
+        Span::Flat => {
+            let widened = (lo - 1.0, hi + 1.0);
+            (classify_span(widened.0, widened.1) == Span::Usable).then_some(widened)
+        }
+        Span::TooWide | Span::NothingFinite => None,
     };
+    // Finite data that cannot be placed on any scale. All-NaN input needs no notice: there is
+    // nothing to draw and the path loop skips every point anyway.
+    let no_scale = drawable.is_none() && lo.is_finite() && hi.is_finite();
+    let (lo, hi) = drawable.unwrap_or((0.0, 1.0));
 
     let xf = |i: usize| {
         pad_l
@@ -788,13 +847,26 @@ pub fn line_svg(series: &[(&str, &[f32])], width: usize, height: usize, title: &
         lo,
     );
 
+    if no_scale {
+        let _ = writeln!(
+            s,
+            "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" fill=\"#9b2c2c\">\
+             no usable range to plot</text>",
+            pad_l + plot_w / 2.0,
+            pad_t + plot_h / 2.0,
+        );
+    }
+
     for (si, (label, xs)) in series.iter().enumerate() {
         let colour = COLOURS[si % COLOURS.len()];
         // Break the path at each non-finite point, so a gap is a gap.
         let mut path = String::new();
         let mut pen_down = false;
         for (i, &v) in xs.iter().enumerate() {
-            if !v.is_finite() {
+            // `no_scale` drops every point rather than emitting a coordinate derived from an
+            // infinite span. Checked here as well as at the range, because this is the line that
+            // actually writes the number into the document.
+            if !v.is_finite() || no_scale {
                 pen_down = false;
                 continue;
             }
@@ -816,6 +888,48 @@ pub fn line_svg(series: &[(&str, &[f32])], width: usize, height: usize, title: &
 
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// What kind of range `lo .. hi` is, as one classification both plotters share.
+///
+/// The property is about the **width**, not the endpoints. That distinction is the whole lesson of
+/// `histogram`, which cost four rounds to learn: `-f32::MAX` and `f32::MAX` are both perfectly
+/// finite and their difference overflows to infinity, so a guard reading
+/// `lo.is_finite() && hi.is_finite()` passes and every value derived from the span is then NaN.
+///
+/// This is an enum rather than a pair of predicates because the first attempt here *was* two
+/// predicates, and `!representable_span(..)` immediately read a flat range as a too-wide one --
+/// `sparkline(&[3.0, 3.0])` started reporting "range too wide to plot". A fix for a defect class
+/// that contains a fresh instance of the same class is the thing this module keeps being caught
+/// by, so the four cases are named once and matched exhaustively instead.
+///
+/// `histogram` does its own validation in one place and guarantees finiteness downstream;
+/// `sparkline` and `line_svg` each normalise against their own `hi - lo`, so they share this.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Span {
+    /// `hi > lo` and `hi - lo` is finite: everything downstream can divide by it.
+    Usable,
+    /// Both ends finite with no positive width (`hi <= lo`): a real range, just nothing to scale
+    /// against. Callers differ on what to draw, so this is reported rather than decided here.
+    /// Reversed is folded in here too -- both plotters derive `lo`/`hi` from a min/max pass so it
+    /// should not arise, and classifying it as usable would mean dividing by a negative span.
+    Flat,
+    /// Both ends finite, their difference not. No scale fits both, so there is nothing to draw.
+    TooWide,
+    /// No finite ends to begin with.
+    NothingFinite,
+}
+
+fn classify_span(lo: f32, hi: f32) -> Span {
+    if !lo.is_finite() || !hi.is_finite() {
+        Span::NothingFinite
+    } else if hi <= lo {
+        Span::Flat
+    } else if !(hi - lo).is_finite() {
+        Span::TooWide
+    } else {
+        Span::Usable
+    }
 }
 
 #[cfg(test)]
@@ -1440,6 +1554,181 @@ mod tests {
         let ok = histogram(&[-1e38, 0.0, 1e38], 4, Some((-1e38, 1e38)));
         assert!(!ok.no_usable_range, "2e38 is finite, so these buckets are real");
         assert_eq!(ok.counts.iter().sum::<usize>(), 3);
+    }
+
+    #[test]
+    fn the_span_classification_names_each_case_once() {
+        // The four cases, including the two that a single `is_finite` test on the endpoints
+        // cannot tell apart. Flat and TooWide are the pair that a negated predicate collapsed.
+        assert_eq!(classify_span(0.0, 1.0), Span::Usable);
+        assert_eq!(classify_span(-1e38, 1e38), Span::Usable, "2e38 is representable");
+        assert_eq!(classify_span(3.0, 3.0), Span::Flat);
+        assert_eq!(classify_span(5.0, 4.0), Span::Flat, "reversed has no positive width");
+        assert_eq!(classify_span(-f32::MAX, f32::MAX), Span::TooWide);
+        assert_eq!(classify_span(f32::NAN, 1.0), Span::NothingFinite);
+        assert_eq!(classify_span(0.0, f32::INFINITY), Span::NothingFinite);
+    }
+
+    #[test]
+    fn sparkline_refuses_a_range_wider_than_f32_rather_than_drawing_it_lowest() {
+        // Measured before the fix: "\u{2581}\u{2581}\u{2581}" -- the largest finite float drawn as the
+        // lowest bar. Two points underflowed to 0 against an infinite span and the top one gave
+        // `inf / inf` = NaN, which `as usize` saturates to 0 as well, so all three agreed.
+        assert_eq!(sparkline(&[-f32::MAX, 0.0, f32::MAX]), "(range too wide to plot)");
+
+        // The controls, which are what the first version of this fix broke: a flat series is not
+        // a too-wide one, and an ordinary series must be untouched.
+        assert_eq!(sparkline(&[3.0, 3.0]), "\u{2581}\u{2581}", "flat is not too wide");
+        assert_eq!(sparkline(&[0.0, 1.0, 2.0]), "\u{2581}\u{2585}\u{2588}");
+        assert_eq!(sparkline(&[f32::NAN]), "(nothing finite to plot)");
+        // A merely enormous but representable span still draws.
+        assert_eq!(sparkline(&[-1e38, 0.0, 1e38]), "\u{2581}\u{2585}\u{2588}");
+    }
+
+    #[test]
+    fn a_sparkline_is_always_one_character_per_point_or_an_honest_message() {
+        // The same property sweep as line_svg, because sparkline normalises against its own
+        // `hi - lo` and so can fail the same way. Either every point gets a glyph, or the result
+        // is a parenthesised message -- never a glyph that misrepresents the value.
+        let nasty = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::MAX,
+            -f32::MAX,
+            f32::MIN_POSITIVE,
+            1e38,
+            -1e38,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for &a in &nasty {
+            for &b in &nasty {
+                let xs = [a, b, a];
+                let out = sparkline(&xs);
+                if out.starts_with('(') {
+                    assert!(out.ends_with(')'), "a message must be a whole message: {out:?}");
+                } else {
+                    assert_eq!(
+                        out.chars().count(),
+                        xs.len(),
+                        "one character per point for {xs:?}, got {out:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn line_svg_never_writes_a_non_finite_coordinate() {
+        // The property, not the one input that prompted it. Every coordinate in the document has
+        // to be a number, because `<path d="M56.00,12.00 L-10.00,NaN">` is not a chart that looks
+        // wrong -- it is not a valid SVG document, which is a different and worse failure than the
+        // "blank chart" this was first described as.
+        let nasty = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::MAX,
+            -f32::MAX,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            1e38,
+            -1e38,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let mut checked = 0;
+        for &a in &nasty {
+            for &b in &nasty {
+                for series in [vec![a], vec![a, b], vec![a, b, a]] {
+                    let svg = line_svg(&[("s", &series[..])], 300, 120, "t");
+                    assert!(!svg.contains("NaN"), "NaN coordinate from {series:?}:\n{svg}");
+                    // "inf" would also be invalid, and `escape` does not touch numbers.
+                    assert!(!svg.contains("inf"), "infinite coordinate from {series:?}:\n{svg}");
+                    assert!(svg.ends_with("</svg>\n"));
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, nasty.len() * nasty.len() * 3);
+    }
+
+    #[test]
+    fn line_svg_says_why_the_curve_is_missing_when_it_cannot_scale() {
+        let wide = line_svg(&[("s", &[-f32::MAX, f32::MAX][..])], 300, 120, "t");
+        assert!(wide.contains("no usable range to plot"), "{wide}");
+        // The curve is dropped rather than drawn at an invented scale.
+        assert!(!wide.contains("<path d=\"M"), "a path was still emitted: {wide}");
+
+        // The other way in, which is not a wide range at all: one point at the top of the type,
+        // where the flat-range widening cannot widen anything.
+        let at_limit = line_svg(&[("s", &[f32::MAX][..])], 300, 120, "t");
+        assert!(at_limit.contains("no usable range to plot"), "{at_limit}");
+        assert!(!at_limit.contains("NaN"), "{at_limit}");
+
+        // And the notice must not appear on a chart that is perfectly drawable, or it would be
+        // noise on every ordinary plot.
+        let fine = line_svg(&[("s", &[0.0, 1.0, 2.0][..])], 300, 120, "t");
+        assert!(!fine.contains("no usable range"), "{fine}");
+        assert!(
+            fine.contains("<path d=\"M"),
+            "the ordinary chart lost its curve: {fine}"
+        );
+    }
+
+    #[test]
+    fn four_distinct_reasons_reach_the_guard() {
+        // The guard is one line with one condition, but four different situations arrive at it,
+        // and a comment above it once named only two. This pins the count so the prose cannot
+        // drift from the code again: if a fifth way in appears, or one of these stops arriving,
+        // this test is the thing that notices.
+        //
+        // They are distinct in what is wrong, not just in how they are spelled: in (1) the data
+        // is entirely finite and the caller supplied the bad edge, and in (3) both edges are
+        // finite and only their difference is not. Neither reduces to (2).
+
+        // 1. Explicit range, non-finite endpoint. The values are ordinary finite numbers.
+        let explicit = histogram(&[1.0, 2.0], 4, Some((0.0, f32::INFINITY)));
+        assert!(explicit.no_usable_range, "an infinite endpoint leaves no usable edges");
+        assert_eq!(
+            explicit.unplaceable, 2,
+            "both values are finite and both are unplaceable"
+        );
+        assert_eq!(explicit.skipped, 0, "nothing in the input was non-finite");
+
+        // 2. Derived range with nothing finite to derive it from.
+        let derived = histogram(&[f32::NAN, f32::INFINITY], 4, None);
+        assert!(derived.no_usable_range, "Stats::min/max are NaN here");
+        assert_eq!(derived.skipped, 2, "both values are non-finite, so both are skipped");
+        assert_eq!(derived.unplaceable, 0, "nothing finite was left to be unplaceable");
+
+        // 3. Finite endpoints whose difference overflows.
+        let wide = histogram(&[0.0], 4, Some((-f32::MAX, f32::MAX)));
+        assert!(wide.no_usable_range, "the span overflows even though the ends do not");
+        assert_eq!(wide.unplaceable, 1);
+
+        // 4. Zero width. `hi - lo` is 0.0 and therefore finite, so a width-only test let this
+        // through: measured before the fix as counts=[3,0,0,0] with four rows all labelled
+        // `5.0000` and no_usable_range reading false.
+        let flat = histogram(&[5.0, 5.0, 5.0], 4, Some((5.0, 5.0)));
+        assert!(flat.no_usable_range, "a zero-width range has no usable edges");
+        assert_eq!(flat.unplaceable, 3);
+        let text = flat.to_text(10);
+        assert!(
+            text.lines().filter(|l| l.contains("5.0000")).count() <= 1,
+            "phantom rows are back: {text}"
+        );
+
+        // In every case nothing is bucketed and the text says so rather than inventing a bucket.
+        for h in [&explicit, &derived, &wide, &flat] {
+            assert_eq!(h.counts.iter().sum::<usize>(), 0);
+            assert!(h.to_text(10).contains("no usable bucket edges"));
+        }
     }
 
     #[test]
