@@ -1380,7 +1380,8 @@ file.
 
 ```
 cargo run --release --example trajectory    # cost, what it records, and a killed run
-cargo test --release --test trajectory      # 6 integration tests, 17 unit
+cargo test --release --test trajectory      # 6 integration tests
+cargo test --release --lib trajectory::     # 19 unit tests
 ```
 
 ```rust
