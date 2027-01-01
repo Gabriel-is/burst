@@ -180,6 +180,15 @@ pub enum Error {
     ImpossibleDropoutRate {
         found_bits: u32,
     },
+    /// An optimizer setting that cannot be one. The raw bits, not an `f32`, for the same two
+    /// reasons as [`Error::ImpossibleDropoutRate`]: `Error` stays `Eq`, and which NaN it was
+    /// survives the report. `must` says what the setting had to satisfy, because "lr is NaN" and
+    /// "beta2 is 1.0" are refused for different arithmetic reasons.
+    ImpossibleSetting {
+        name: &'static str,
+        found_bits: u32,
+        must: &'static str,
+    },
     /// A varint with more continuation bytes than a u64 can hold. Its own variant rather than
     /// `Truncated`: a number that does not fit and a file that ends early are different failures,
     /// and reporting one as the other with invented byte counts helps nobody.
@@ -247,6 +256,12 @@ impl fmt::Display for Error {
                  Dropout::new refuses anything outside 0..=1 for a reason: above 1 the 1/(1 - p) \
                  scale goes negative, and NaN makes the p == 0.0 fast path false so every mask \
                  scales to NaN — in both cases the model trains, wrongly and quietly",
+                f32::from_bits(*found_bits)
+            ),
+            Error::ImpossibleSetting { name, found_bits, must } => write!(
+                f,
+                "snapshot says this optimizer's {name} is {}, but it must be {must}. Restoring it \
+                 would not fail: training would carry on and quietly produce nothing usable",
                 f32::from_bits(*found_bits)
             ),
             Error::BadVarint { at } => write!(
@@ -662,19 +677,59 @@ impl Snapshot {
     /// is atomic on the same filesystem, so the old file is intact until the new one is complete.
     pub fn save(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
         let path = path.as_ref();
-        // Beside the target, not in /tmp: rename is only atomic within one filesystem.
-        let mut tmp = path.as_os_str().to_os_string();
-        tmp.push(format!(".{}.tmp", std::process::id()));
-        let tmp = std::path::PathBuf::from(tmp);
-        std::fs::write(&tmp, self.to_bytes())?;
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                // Do not leave the temporary file behind if the rename failed.
+        let bytes = self.to_bytes();
+        // The temporary name was the process id alone, which is not unique enough to be a
+        // temporary name. Two threads of ONE process checkpointing the same path -- which is what
+        // `branches` invites -- picked the same file, and then interleaved `write`s produced a
+        // file that is neither snapshot, with a digest over neither. The rename made the result
+        // atomic and wrong rather than torn and wrong.
+        //
+        // And `fs::write` creates-or-truncates and follows symlinks, so anything that could
+        // predict the name -- trivial, given a pid -- could leave a symlink there first and have
+        // the snapshot written through it, wherever it pointed.
+        //
+        // So: a per-process counter for uniqueness, and `create_new` so the open FAILS on a name
+        // that already exists instead of writing through it. Retry, because a collision is now a
+        // reason to pick another name rather than an error for the caller.
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        let pid = std::process::id();
+        let mut last = None;
+        for _ in 0..32 {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let mut tmp = path.as_os_str().to_os_string();
+            // Beside the target, not in /tmp: rename is only atomic within one filesystem.
+            tmp.push(format!(".{pid}.{n}.tmp"));
+            let tmp = std::path::PathBuf::from(tmp);
+
+            let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(f) => f,
+                // Taken already, by another thread or a planted file. Try the next name rather
+                // than writing through whatever is there.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            // Clean up the temporary file on every failure after it exists, not just a failed
+            // rename: an interrupted write used to leave one behind for ever.
+            let wrote = f.write_all(&bytes).and_then(|()| f.sync_all());
+            drop(f);
+            if let Err(e) = wrote.and_then(|()| std::fs::rename(&tmp, path)) {
                 let _ = std::fs::remove_file(&tmp);
-                Err(e)
+                return Err(e);
             }
+            return Ok(());
         }
+        Err(last.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "no free temporary name beside the target",
+            )
+        }))
     }
 
     /// Read a snapshot from disk. An IO failure and a bad snapshot are different problems, so
@@ -751,6 +806,55 @@ fn key(prefix: &str, name: &str) -> String {
 /// The check is deliberately "the same weights", not "weights of the same shape". Restoring an
 /// optimizer onto weights it never saw gives an `m` and `v` that are averages of someone else's
 /// gradients, there is no shape mismatch to catch it, and training carries on looking healthy.
+/// Read an f32 setting and refuse one that cannot be a setting.
+///
+/// **Restore is a second constructor, and it has to uphold what the first one does.** That is
+/// already the stated reason `dropout.p` is range-checked on the way in: `Dropout::new` asserts
+/// `0..=1` and the restore path bypassed it, so a crafted snapshot could install a rate the
+/// constructor would have refused. The digest does not help -- the module says so itself, FNV-1a
+/// is trivial to forge -- and nothing downstream looks at these again.
+///
+/// `AdamW::new` and `Sgd::new` asserting nothing is why this checks the *arithmetic* rather than
+/// a constructor's opinion. Every rule below is read off `AdamW::step` and `Sgd::step`:
+///
+///   - `lr`, `weight_decay` and `momentum` are plain multipliers, so sign and magnitude are the
+///     caller's choice and only a non-finite value is impossible. It is not a harmless one: a NaN
+///     lr turns every weight into NaN on the next step, with no error anywhere.
+///   - `beta1` and `beta2` must be in `[0, 1)`. `step` divides by `1 - beta.powi(t)`, so `1.0`
+///     divides by zero, and outside the range the bias correction is not a correction.
+///   - `eps` must be finite and `> 0`. It is the denominator guard in
+///     `(v / fix2).sqrt() + eps`; at zero the guard is gone and below zero it can cancel the
+///     square root and *create* the division by zero it exists to prevent.
+///
+/// Not range-checked beyond that on purpose: refusing a finite-but-unwise `lr` would stop a
+/// deliberately odd setting from round-tripping, and "a value I would not choose" is a different
+/// claim from "a value this cannot be".
+fn setting(
+    from: &Snapshot,
+    prefix: &str,
+    name: &'static str,
+    must: &'static str,
+    ok: impl Fn(f32) -> bool,
+) -> Result<f32, Error> {
+    let v = from.f32(&key(prefix, name))?;
+    if ok(v) {
+        Ok(v)
+    } else {
+        Err(Error::ImpossibleSetting {
+            name,
+            found_bits: v.to_bits(),
+            must,
+        })
+    }
+}
+
+/// A multiplier: any finite value, because its sign and size are the caller's business.
+const FINITE: &str = "a finite number";
+/// A decay rate, used as `1 - beta^t` in a divisor.
+const UNIT_INTERVAL: &str = "finite and in [0, 1)";
+/// The denominator guard, which has to actually guard.
+const POSITIVE: &str = "finite and greater than zero";
+
 fn put_params_digest(into: &mut Snapshot, prefix: &str, params: &[Var]) {
     into.put_u64(key(prefix, "params.count"), params.len() as u64);
     into.put_u64(key(prefix, "params.digest"), digest_of(params).0);
@@ -982,11 +1086,12 @@ impl Snapshotable for crate::optim::AdamW {
             .ok()
             .filter(|t| *t >= 0)
             .ok_or(Error::ImpossibleStepCount { found: stored_t })?;
-        let lr = from.f32(&key(prefix, "lr"))?;
-        let b1 = from.f32(&key(prefix, "beta1"))?;
-        let b2 = from.f32(&key(prefix, "beta2"))?;
-        let eps = from.f32(&key(prefix, "eps"))?;
-        let wd = from.f32(&key(prefix, "weight_decay"))?;
+        let unit = |v: f32| v.is_finite() && (0.0..1.0).contains(&v);
+        let lr = setting(from, prefix, "lr", FINITE, f32::is_finite)?;
+        let b1 = setting(from, prefix, "beta1", UNIT_INTERVAL, unit)?;
+        let b2 = setting(from, prefix, "beta2", UNIT_INTERVAL, unit)?;
+        let eps = setting(from, prefix, "eps", POSITIVE, |v| v.is_finite() && v > 0.0)?;
+        let wd = setting(from, prefix, "weight_decay", FINITE, f32::is_finite)?;
         let decay = from.tensor(&key(prefix, "decay"), &[count])?;
 
         self.set_state(m, v, t);
@@ -1042,8 +1147,8 @@ impl Snapshotable for crate::optim::Sgd {
                 vel.push(Some(from.tensor(&key(prefix, &format!("velocity.{i}")), shape)?));
             }
         }
-        let lr = from.f32(&key(prefix, "lr"))?;
-        let momentum = from.f32(&key(prefix, "momentum"))?;
+        let lr = setting(from, prefix, "lr", FINITE, f32::is_finite)?;
+        let momentum = setting(from, prefix, "momentum", FINITE, f32::is_finite)?;
         self.set_velocity(vel);
         self.lr = lr;
         self.momentum = momentum;
@@ -1316,5 +1421,193 @@ mod tests {
             digest_of(std::slice::from_ref(&flat)),
             digest_of(std::slice::from_ref(&square))
         );
+    }
+
+    // ---------- the deferred set ----------
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("burst-snap-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("temp dir");
+        d
+    }
+
+    #[test]
+    fn two_threads_saving_the_same_path_do_not_share_a_temporary_file() {
+        // The defect: the temporary name was the pid alone, so every thread of one process chose
+        // the SAME name. `branches` invites exactly this shape. Interleaved writes produced a file
+        // that was neither snapshot, and the rename made it atomically wrong.
+        //
+        // The property is "whatever ends up at the path is one complete snapshot", so that is what
+        // is asserted -- not the shape of the temporary name, which is an implementation detail
+        // that could change without the bug coming back.
+        let dir = tmp_dir("threads");
+        let path = dir.join("ckpt.bbsnap");
+        let mut a = Snapshot::new();
+        a.put_u64("which", 1);
+        a.put_tensor("big", &Tensor::zeros(&[64, 64]));
+        let mut b = Snapshot::new();
+        b.put_u64("which", 2);
+        b.put_tensor("big", &Tensor::ones(&[64, 64]));
+
+        for _ in 0..8 {
+            std::thread::scope(|sc| {
+                for s in [&a, &b] {
+                    sc.spawn(|| s.save(&path).expect("save"));
+                }
+            });
+            // Must be one of the two, whole and digest-clean -- never a blend of both.
+            let got = Snapshot::load(&path).expect("io").expect("a complete snapshot");
+            let which = got.u64("which").expect("which");
+            assert!(which == 1 || which == 2, "got {which}");
+            let shape = if which == 1 { 0.0 } else { 1.0 };
+            let t = got.tensor("big", &[64, 64]).expect("the tensor of whichever won");
+            assert!(
+                t.to_vec().iter().all(|&x| x == shape),
+                "the file mixes two snapshots: which={which} but the tensor disagrees"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_does_not_write_through_a_file_planted_at_the_temporary_name() {
+        // `fs::write` creates-or-truncates and follows symlinks, and the old name was predictable
+        // from the pid alone. A symlink planted there had the snapshot written wherever it
+        // pointed. `create_new` makes the open fail instead, and save moves to the next name.
+        let dir = tmp_dir("plant");
+        let path = dir.join("ckpt.bbsnap");
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, b"untouched").expect("write");
+
+        // Plant at every name save could try first, for this pid, at the counter's current value.
+        #[cfg(unix)]
+        for n in 0..4u64 {
+            let mut planted = path.as_os_str().to_os_string();
+            planted.push(format!(".{}.{}.tmp", std::process::id(), n));
+            let planted = std::path::PathBuf::from(planted);
+            let _ = std::os::unix::fs::symlink(&elsewhere, &planted);
+        }
+
+        let mut snap = Snapshot::new();
+        snap.put_u64("v", 7);
+        snap.save(&path).expect("save should find a free name");
+
+        assert_eq!(
+            std::fs::read(&elsewhere).expect("read"),
+            b"untouched",
+            "the snapshot was written through a planted symlink"
+        );
+        let got = Snapshot::load(&path).expect("io").expect("snapshot");
+        assert_eq!(got.u64("v").expect("v"), 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_save_leaves_no_temporary_file_behind() {
+        let dir = tmp_dir("leftover");
+        let path = dir.join("sub").join("ckpt.bbsnap"); // parent does not exist
+        let mut snap = Snapshot::new();
+        snap.put_u64("v", 1);
+        assert!(snap.save(&path).is_err(), "saving into a missing directory should fail");
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(left.is_empty(), "left behind: {left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every optimizer setting, and what each one may be. Derived from the arithmetic in
+    /// `AdamW::step` / `Sgd::step`, not from taste -- see `setting`.
+    #[test]
+    fn an_optimizer_setting_that_cannot_be_one_is_refused() {
+        use crate::optim::{AdamW, Sgd};
+
+        let params = || vec![Var::param(Tensor::zeros(&[2, 2]))];
+
+        // The bad value is put into the optimizer and snapshotted from there, rather than poked
+        // into the snapshot afterwards: that is the path a real file takes, and `put` refuses a
+        // duplicate key anyway.
+        let adam_bad: &[(&str, &[f32])] = &[
+            ("lr", &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]),
+            // 1.0 makes `1 - beta^t` zero, which `step` divides by.
+            ("beta1", &[f32::NAN, 1.0, 1.5, -0.1, f32::INFINITY]),
+            ("beta2", &[f32::NAN, 1.0, 1.5, -0.1, f32::INFINITY]),
+            // eps is the denominator guard; at zero there is none.
+            ("eps", &[f32::NAN, 0.0, -1e-8, f32::INFINITY]),
+            ("weight_decay", &[f32::NAN, f32::INFINITY]),
+        ];
+        for (name, bad) in adam_bad {
+            for &v in *bad {
+                let mut opt = AdamW::new(params(), 1e-3);
+                match *name {
+                    "lr" => opt.lr = v,
+                    "beta1" => opt.betas.0 = v,
+                    "beta2" => opt.betas.1 = v,
+                    "eps" => opt.eps = v,
+                    "weight_decay" => opt.weight_decay = v,
+                    other => panic!("unhandled setting {other}"),
+                }
+                let snap = opt.snapshot();
+                let mut into = AdamW::new(params(), 1e-3);
+                let err = into.restore(&snap).expect_err(&format!("{name} = {v} must be refused"));
+                assert!(
+                    matches!(err, Error::ImpossibleSetting { name: n, .. } if n == *name),
+                    "{name} = {v} gave {err:?}"
+                );
+                // And the subject is untouched, which is the per-impl contract.
+                assert_eq!(into.lr, 1e-3, "{name} = {v} partially restored the optimizer");
+            }
+        }
+
+        // Sgd's two are plain multipliers: only non-finite is impossible.
+        for name in ["lr", "momentum"] {
+            for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut opt = Sgd::new(params(), 0.1, 0.9);
+                match name {
+                    "lr" => opt.lr = v,
+                    _ => opt.momentum = v,
+                }
+                let snap = opt.snapshot();
+                let mut into = Sgd::new(params(), 0.1, 0.9);
+                let err = into.restore(&snap).expect_err("must be refused");
+                assert!(
+                    matches!(err, Error::ImpossibleSetting { name: n, .. } if n == name),
+                    "{name} = {v} gave {err:?}"
+                );
+                assert_eq!((into.lr, into.momentum), (0.1, 0.9), "{name} partially restored");
+            }
+        }
+    }
+
+    #[test]
+    fn a_setting_that_is_merely_unusual_still_round_trips() {
+        // The control, and the reason the checks stop where they do. "A value I would not choose"
+        // is a different claim from "a value this cannot be": a negative or enormous lr is a
+        // deliberate choice and must survive a save/load, or validation has broken the format.
+        use crate::optim::{AdamW, Sgd};
+        let params = || vec![Var::param(Tensor::zeros(&[2, 2]))];
+
+        let mut opt = AdamW::new(params(), 1e-3);
+        opt.lr = -5.0;
+        opt.weight_decay = -1.0;
+        opt.betas = (0.0, 0.999_999);
+        opt.eps = 1e-30;
+        let snap = opt.snapshot();
+        let mut back = AdamW::new(params(), 1e-3);
+        back.restore(&snap).expect("an odd but possible AdamW must round-trip");
+        assert_eq!(back.lr, -5.0);
+        assert_eq!(back.weight_decay, -1.0);
+        assert_eq!(back.betas, (0.0, 0.999_999));
+        assert_eq!(back.eps, 1e-30);
+
+        let sgd = Sgd::new(params(), -2.0, 1.5);
+        let snap = sgd.snapshot();
+        let mut back = Sgd::new(params(), 0.1, 0.9);
+        back.restore(&snap)
+            .expect("momentum above 1 diverges, but it is a choice, not an impossibility");
+        assert_eq!((back.lr, back.momentum), (-2.0, 1.5));
     }
 }
